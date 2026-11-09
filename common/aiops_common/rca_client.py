@@ -15,6 +15,9 @@ log = logging.getLogger(__name__)
 TOOL_REPORT_EVIDENCE = "report_evidence"          # 문서 표기 rca.report_evidence (7번 안건: 등록 이름은 점 없이)
 TOOL_REPORT_VERIFICATION = "report_verification"  # 문서 표기 rca.report_verification
 
+MAX_CALL_S = 10  # 호출 상한
+TOOL_TIMEOUT_S = {TOOL_REPORT_EVIDENCE: 1, TOOL_REPORT_VERIFICATION: 1}  # 명세 3절 도구별 값
+
 
 class RcaTransport(Protocol):
     async def call(self, tool: str, card: dict[str, Any]) -> dict[str, Any]: ...
@@ -60,15 +63,21 @@ class IncidentTracker:
 
 
 class RcaClient:
-    def __init__(self, transport: RcaTransport, timeout_s: float = 10, incidents: IncidentTracker | None = None):
+    def __init__(
+        self,
+        transport: RcaTransport,
+        timeouts_s: dict[str, float] | None = None,
+        incidents: IncidentTracker | None = None,
+    ):
         self.transport = transport
-        self.timeout_s = timeout_s
+        self.timeouts_s = {**TOOL_TIMEOUT_S, **(timeouts_s or {})}
         self.incidents = incidents or IncidentTracker()
 
     async def _call(self, tool: str, card: dict[str, Any]) -> dict[str, Any] | None:
+        timeout = min(self.timeouts_s.get(tool, MAX_CALL_S), MAX_CALL_S)
         for attempt in (1, 2):  # 같은 msg_id 로 1회 재시도. RCA는 중복을 한 번만 처리한다.
             try:
-                return await asyncio.wait_for(self.transport.call(tool, card), self.timeout_s)
+                return await asyncio.wait_for(self.transport.call(tool, card), timeout)
             except Exception as e:  # noqa: BLE001 — 실패 이유와 상관없이 같은 규칙
                 log.warning("%s 실패 (%d/2) msg_id=%s: %r", tool, attempt, card["msg_id"], e)
         log.error("확인 불가: %s msg_id=%s", tool, card["msg_id"])

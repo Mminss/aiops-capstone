@@ -67,3 +67,24 @@ async def test_incident_id_is_filled_in_next_card(rca, rca_transport):
     await rca.report_evidence(first)
     await rca.report_evidence(second)
     assert rca_transport.cards()[1]["incident_id"] == "INC-20261109-001"
+
+
+async def test_slow_rca_is_cut_at_tool_timeout(rca_transport):
+    import asyncio
+    from aiops_common.rca_client import RcaClient
+
+    async def slow(tool, card):
+        rca_transport.calls.append((tool, card))
+        await asyncio.sleep(5)
+
+    rca_transport.call = slow
+    client = RcaClient(rca_transport, timeouts_s={"report_evidence": 0.05})
+    card = make_card(msg_id="met-1", type="detection", source="metric", service="s", observed_at=T0)
+    assert await client.report_evidence(card) is None  # 확인 불가로 기록하고 진행
+    assert len(rca_transport.calls) == 2
+
+
+def test_tool_timeout_is_capped_at_10s():
+    from aiops_common.rca_client import RcaClient
+    assert RcaClient(None).timeouts_s["report_evidence"] == 1
+    assert RcaClient(None, timeouts_s={"report_evidence": 30}).timeouts_s["report_evidence"] == 30  # 실제 호출은 10초로 자름

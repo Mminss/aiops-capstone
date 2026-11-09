@@ -28,6 +28,18 @@ common/
 - MCP: 에이전트마다 서버 1개, streamable HTTP
 - 정상일 때 주기적 카드를 보내지 않음. 생존 여부는 MCP 서버 상태로 확인
 
+## 11/9 킥오프 결정 (통합 연동 명세 v1 추천안 전부 채택)
+
+- 일정: 11/13 mock 서버로 1차 통합, 11/16 실환경 통합
+- 봉투 v2: `verification` type · `burn_rate` · `ev_code` · evidence `data` 객체. 모르는 필드는 오류
+- 구조화 객체 이름 `data` 로 통일, basis 는 `trend` · `pattern` · `case` · `null`
+- 증거 ID는 에이전트 안에서 계속 증가 (`met-ev-516`)
+- 봉투는 카드와 응답만, 조회·명령 도구 입력은 인자만. 등록 이름은 점 없이 (`report_evidence`)
+- 도구별 타임아웃, 호출 상한 10초, 같은 `msg_id` 로 1회 재시도, 넘으면 "확인 불가"로 기록하고 진행
+- Trace `check_action_impact` 는 1차에서 RCA 대체 규칙(남은 replica CPU < 60%), 사건 요약에서 조치 결과 제외
+- 1차 통과 기준: RCA 메모리 누수 통합 테스트 대본
+- mock 서버는 `common/mocks/` 에 두고 전원 사용
+
 ## 작업 규칙
 
 - `main` 직접 푸시 금지, PR 리뷰 1명 이상

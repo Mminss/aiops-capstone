@@ -53,7 +53,7 @@ def rca_transport():
 
 @pytest.fixture
 def rca(rca_transport):
-    return RcaClient(rca_transport, timeout_s=1)
+    return RcaClient(rca_transport)
 
 
 @pytest.fixture
