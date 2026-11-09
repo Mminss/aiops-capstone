@@ -1,0 +1,83 @@
+# RCA 액션 카탈로그 + 원인 코드 (v3, 2026-10-04)
+# - 조치의 "고유 속성"(적용 단계, 되돌릴 수 있는지, 실행 방법, 검증 기준)은 여기 한 곳에만 둔다.
+# - 정책 파일(action_policy.yaml)은 이 파일을 참조해 자동/승인만 정한다.
+# - 내용 출처: RCA 에이전트 설계서 — 3주차 피드백 반영 (9/22) 1장 액션 카탈로그, 3장 원인 규칙표
+# - 1차 구현 6종 + A18(1차 제외)만 상세를 적었다. 나머지 13종은 같은 형식으로 추가한다.
+catalog_version: "2026-10-04"
+implemented_first: [A1, A3, A6, A7, A11, A12]
+
+actions:
+  A1:
+    name: scale_out            # 스케일 아웃 (replica 증가)
+    category: resource
+    levels: [1, 2, 3]
+    reversible: true
+    execute: "kubectl scale deployment/<name> --replicas=<current+2>"
+    effect_sec: [20, 60]
+    side_effects: ["DB 커넥션 증가로 풀 고갈 가능", "비용 증가"]
+    precondition: "병목이 하위 서비스(DB 등)가 아님 - Trace 확인"
+    rollback: "replica 원복"
+  A3:
+    name: raise_memory_limit   # 메모리 limit 상향
+    category: resource
+    levels: [2, 3]
+    reversible: true
+    execute: "kubectl set resources deployment/<name> --limits=memory=<value>"
+    effect_sec: [30, 300]      # 롤링 교체 시간
+    side_effects: ["누수라면 시간만 벌어줌"]
+    rollback: "이전 limit으로 재설정"
+  A6:
+    name: restart_pod          # 파드 재시작 (단일)
+    category: pod_node
+    levels: [2, 3, 4]
+    reversible: false
+    execute: "kubectl delete pod <pod>"
+    effect_sec: [10, 60]
+    side_effects: ["처리 중이던 요청 유실 가능"]
+    precondition: "replica 2개 이상, 상태를 저장하지 않는 서비스"
+  A7:
+    name: rolling_restart      # 롤링 재시작 (전체)
+    category: pod_node
+    levels: [3, 4]
+    reversible: false
+    execute: "kubectl rollout restart deployment/<name>"
+    effect_sec: [30, 300]
+    side_effects: ["교체 중 일시적 용량 감소", "원인은 그대로 남음"]
+    precondition: "replica 2개 이상, 상태를 저장하지 않는 서비스"
+  A11:
+    name: rollback             # 이전 버전으로 롤백
+    category: deploy
+    levels: [2, 3, 4]
+    reversible: true
+    execute: "kubectl rollout undo deployment/<name>"
+    effect_sec: [30, 300]
+    side_effects: ["DB 스키마가 바뀐 배포였다면 이전 버전이 동작하지 않을 수 있음"]
+    precondition: "증상 시작이 배포 시각과 일치(배포 후 10분 이내), 이전 버전 존재"
+  A12:
+    name: pause_rollout        # 배포 중단
+    category: deploy
+    levels: [1, 2, 3]
+    reversible: true
+    execute: "kubectl rollout pause deployment/<name>"
+    effect_sec: [0, 5]
+    side_effects: ["신구 버전이 섞인 채로 멈춤"]
+    rollback: "kubectl rollout resume deployment/<name>"
+  A18:
+    name: block_traffic        # NetworkPolicy로 의심 트래픽 차단 (1차 구현 제외)
+    category: security
+    levels: [3, 4]
+    reversible: true
+    execute: "kubectl apply -f deny-<source>.yaml"
+    side_effects: ["오탐이면 정상 트래픽까지 차단"]
+
+# 원인 코드 8종 - Knowledge·RCA·평가에서 같은 이름을 쓴다
+# main_actions = 원인 규칙표의 "주 조치". 후보 = main_actions ∩ 현재 단계에서 허용된 조치
+causes:
+  resource_shortage:        {ko: 서비스 자원 부족,   main_actions: [A1, A2, A4]}
+  memory_leak:              {ko: 메모리 누수,        main_actions: [A11, A7, A3]}
+  deploy_regression:        {ko: 배포 회귀,          main_actions: [A11, A12, A13]}
+  downstream_dependency:    {ko: 하위 의존성 장애,   main_actions: [A15, A17, A16]}
+  connection_pool_exhaustion: {ko: 커넥션 풀 고갈,   main_actions: [A1]}
+  node_issue:               {ko: 노드 문제,          main_actions: [A8, A9, A10]}
+  abnormal_traffic:         {ko: 비정상 트래픽,      main_actions: [A14, A18]}
+  config_error:             {ko: 설정 오류,          main_actions: [A19]}
