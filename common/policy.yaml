@@ -1,0 +1,16 @@
+# 공용 정책. 파일이 바뀌면 각 에이전트가 다시 읽는다.
+# 자동/승인 규칙은 RCA 전용 action_policy.yaml 에 둔다.
+
+burn_rate_levels:      # 소진율 경계 → 단계
+  "1h": 14.4           # L3
+  "6h": 6              # L2
+  "3d": 1              # L1
+
+prediction:
+  min_probability: 0.3   # 0.3~0.6 은 보강 증거
+  level_probability: 0.6 # ≥0.6 이면 10분 → L2, 20분 → L1
+
+normal:                # 정상 기준 (30초 창)
+  window_s: 30
+  max_error_rate: 0.001
+  max_p99_ms: 500
