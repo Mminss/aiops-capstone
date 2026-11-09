@@ -1,5 +1,58 @@
 # EV-01 ~ EV-18. RCA가 정의를 올린다 (안건 3번).
-# 형식 예:
-# EV-05:
-#   source: metric
-#   name: ""
+# 형식: EV-xx: {source, name}. source는 그 증거를 주는 쪽 — 여럿이면 리스트.
+# 원본: agents/rca/rules/cause_rules.yaml 의 ev_codes (RCA 설계서 v3 3장).
+
+EV-01:
+  source: metric
+  name: p99 지연 급증
+EV-02:
+  source: metric
+  name: 에러율 상승
+EV-03:
+  source: metric
+  name: 요청 수 급증
+EV-04:
+  source: metric
+  name: CPU 포화·스로틀링
+EV-05:
+  source: metric
+  name: 메모리 우상향
+EV-06:
+  source: [metric, k8s, log]
+  name: OOMKilled·재시작 증가
+EV-07:
+  source: metric
+  name: 커넥션 풀 포화
+EV-08:
+  source: k8s
+  name: 노드 압박·Evicted
+EV-09:
+  source: log
+  name: 처음 보는 에러 로그
+EV-10:
+  source: log
+  name: 타임아웃·연결 실패 로그 급증
+EV-11:
+  source: log
+  name: 설정·기동 실패 로그
+EV-12:
+  source: trace
+  name: 구간 지연 급증
+EV-13:
+  source: trace
+  name: 장애 전파 경로
+EV-14:
+  source: k8s
+  name: 최근 배포·설정 변경
+EV-15:
+  source: knowledge
+  name: 유사 과거 사례
+EV-16:
+  source: [log, knowledge]
+  name: 전조 패턴 일치
+EV-17:
+  source: [metric, trace]
+  name: SLO 위반 예측
+EV-18:
+  source: [metric, log]
+  name: 특정 출처 트래픽 집중

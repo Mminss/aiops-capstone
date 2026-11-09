@@ -1,0 +1,10 @@
+{
+  "accepted": false,
+  "msg_id": "rca-res-20261109-052200-1",
+  "reply_to": "met-20261109-052200-ts-order",
+  "error": {
+    "code": "unknown_field",
+    "field": "severity",
+    "message": "Extra inputs are not permitted"
+  }
+}

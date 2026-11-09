@@ -1,0 +1,7 @@
+{ "msg_id": "tr-res-ev-1", "reply_to": null, "type": "none", "source": "trace",
+  "incident_id": "INC-20261109-001", "service": "ts-order-service", "observed_at": "2026-11-09T05:22:10.000Z",
+  "context": { "propagation_path": ["ts-order-service", "ts-order-mysql"] },
+  "evidence": [
+    { "id": "tr-ev-1", "ev_code": null, "detail": "ts-order-service → ts-order-mysql 구간 p99 640ms (평소 90ms)",
+      "data": { "span": "ts-order-service→ts-order-mysql", "p99_ms": 640, "baseline_ms": 90 } }
+  ] }

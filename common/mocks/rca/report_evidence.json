@@ -1,0 +1,9 @@
+{
+  "accepted": true,
+  "msg_id": "rca-res-20261109-052100-1",
+  "reply_to": "met-20261109-052100-ts-order",
+  "incident_id": "INC-20261109-001",
+  "service": "ts-order-service",
+  "level": 2,
+  "attached": false
+}

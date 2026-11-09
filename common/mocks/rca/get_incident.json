@@ -1,0 +1,12 @@
+{
+  "found": true,
+  "incident_id": "INC-20261109-001",
+  "service": "ts-order-service",
+  "status": "received",
+  "level": 2,
+  "cause": null,
+  "confidence": null,
+  "actions": [],
+  "opened_at": "2026-11-09T05:21:00.000Z",
+  "closed_at": null
+}

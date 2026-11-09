@@ -7,3 +7,7 @@ venv/
 node_modules/
 .idea/
 .vscode/
+.pytest_cache/
+data/
+agents/rca/deploy/rca-kubeconfig.yaml
+agents/rca/deploy/rca-token.txt
