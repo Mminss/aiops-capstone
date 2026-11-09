@@ -1,0 +1,106 @@
+"""Metric MCP 서버 (:8101). 실행: python -m metric_agent.server
+
+환경 변수
+  METRIC_SOURCE            fake(기본) | prometheus
+  PROMETHEUS_URL           METRIC_SOURCE=prometheus 일 때
+  RCA_MCP_URL              카드를 보낼 RCA 서버 (기본 http://localhost:8105/mcp)
+  METRIC_SERVICES          감시할 서비스, 쉼표로 구분 (기본 ts-order-service)
+  METRIC_FIXED_PREDICTION  mock 예측 'ts-order-service:10:0.78' (비우면 예측 카드 없음)
+  METRIC_HOST / METRIC_PORT  기본 0.0.0.0 / 8101
+  DATA_DIR                 증거 ID 번호를 남길 곳 (기본 data)
+"""
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+from typing import Annotated, Any
+
+import anyio
+from pydantic import Field
+
+from aiops_common.envelope import IdGen
+from aiops_common.mcp_util import env_list, every, from_alias
+from aiops_common.rca_client import McpRcaTransport, RcaClient
+from mcp.server.mcpserver import MCPServer
+
+from .agent import FixedPredictor, MetricAgent
+from .source import FakeMetricSource, PrometheusMetricSource
+
+DETECT_INTERVAL_S = 10
+PREDICT_INTERVAL_S = 60
+
+
+def build_server(agent: MetricAgent) -> MCPServer:
+    mcp = MCPServer("metric", instructions="Metric 에이전트: SLO 소진율 · 지표 시계열 · 파드 작업 유형 · 조치 검증")
+
+    @mcp.tool(name="get_burn_rate", description="SLO 소진율 배수. {availability: {1h,6h,3d}, latency: {...}}")
+    async def get_burn_rate(service: str, msg_id: str | None = None) -> dict:
+        return await agent.get_burn_rate(service, msg_id)
+
+    @mcp.tool(name="get_series", description="[from, to) 시계열, 최대 1시간. metrics: rps · error_rate · p99_ms · cpu_cores · mem_mib")
+    @from_alias
+    async def get_series(
+        service: str,
+        metrics: list[str],
+        from_: Annotated[str, Field(alias="from")],
+        to: str,
+        step_s: int = 5,
+        msg_id: str | None = None,
+    ) -> dict:
+        return await agent.get_series(service, metrics, from_, to, step_s, msg_id)
+
+    @mcp.tool(name="get_job_type", description="파드별 service | training | inference (파드 라벨 job_type)")
+    async def get_job_type(service: str | None = None, pod: str | None = None, msg_id: str | None = None) -> dict:
+        return await agent.get_job_type(service, pod, msg_id)
+
+    @mcp.tool(name="start_verification", description="조치 검증 시작. 결과는 120초 안에 rca.report_verification 으로 보낸다")
+    async def start_verification(
+        incident_id: str,
+        service: str,
+        action_id: str,
+        target: str,
+        t0: str,
+        parameters: dict[str, Any] | None = None,
+        affected_services: list[str] | None = None,
+        level: int | None = None,
+    ) -> dict:
+        return agent.start_verification(
+            incident_id, service, action_id, target, parameters or {}, t0, affected_services or [service], level or 0)
+
+    return mcp
+
+
+def build_agent() -> MetricAgent:
+    if os.environ.get("METRIC_SOURCE", "fake") == "prometheus":
+        source = PrometheusMetricSource(os.environ["PROMETHEUS_URL"])
+    else:
+        source = FakeMetricSource()
+    rca = RcaClient(McpRcaTransport(os.environ.get("RCA_MCP_URL", "http://localhost:8105/mcp")))
+    ids = IdGen("metric", Path(os.environ.get("DATA_DIR", "data")) / "metric_ids.json")
+    return MetricAgent(source, rca, ids=ids, predictor=FixedPredictor(os.environ.get("METRIC_FIXED_PREDICTION", "")))
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    agent = build_agent()
+    mcp = build_server(agent)
+    services = env_list("METRIC_SERVICES", "ts-order-service")
+
+    async def detect_all():
+        for s in services:
+            await agent.detect(s)
+
+    async def predict_all():
+        for s in services:
+            await agent.predict(s)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(every, DETECT_INTERVAL_S, detect_all, "detection")
+        tg.start_soon(every, PREDICT_INTERVAL_S, predict_all, "prediction")
+        await mcp.run_streamable_http_async(
+            host=os.environ.get("METRIC_HOST", "0.0.0.0"), port=int(os.environ.get("METRIC_PORT", 8101)))
+
+
+if __name__ == "__main__":
+    anyio.run(main)

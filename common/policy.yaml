@@ -1,16 +1,33 @@
 # 공용 정책. 파일이 바뀌면 각 에이전트가 다시 읽는다.
 # 자동/승인 규칙은 RCA 전용 action_policy.yaml 에 둔다.
 
-burn_rate_levels:      # 소진율 경계 → 단계
+slo:
+  availability_target: 0.999   # 오류 예산 0.1%
+  latency_threshold_ms: 500
+  latency_target: 0.99         # p99 ≤ 500ms
+
+burn_rate_levels:      # 소진율 경계 → 단계 (하나라도 넘으면 그 단계)
   "1h": 14.4           # L3
   "6h": 6              # L2
   "3d": 1              # L1
 
-prediction:
-  min_probability: 0.3   # 0.3~0.6 은 보강 증거
-  level_probability: 0.6 # ≥0.6 이면 10분 → L2, 20분 → L1
+send_floor:            # 전송 하한
+  metric_prediction: 0.3   # 0.3~0.6 은 RCA가 보강 증거로만 씀
+  log_prediction: 0.5      # θ 초안
+
+prediction_level_probability: 0.6  # ≥0.6 이면 10분 → L2, 20분 → L1 (RCA 판정)
 
 normal:                # 정상 기준 (30초 창)
   window_s: 30
   max_error_rate: 0.001
   max_p99_ms: 500
+
+log_detection:         # ERROR · FATAL 템플릿 10분 횟수가 평소의 3배 이상
+  window_min: 10
+  ratio: 3
+  baseline_window_min: 60
+  min_count: 5         # 임시. 평소 0회인 템플릿이 1~2회 나올 때 카드가 나가지 않게
+
+verification:
+  checkpoints_s: [30, 60, 120]   # t0 기준, 연속 2회 정상이면 성공
+  max_wait_s: 120
