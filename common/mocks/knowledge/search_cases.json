@@ -9,10 +9,10 @@
   "evidence": [
     { "id": "kn-ev-1", "ev_code": "EV-15",
       "detail": "유사 사례 INC-20261020-002: 커넥션 풀 고갈 → A1 스케일 아웃 성공(+1), 95초 회복",
-      "case": {
+      "data": {
         "knowledge_id": "KN-0031", "past_incident_id": "INC-20261020-002",
         "validation_status": "validated",
-        "cause": "connection_pool_exhaustion", "refuted_causes": ["service_resource_shortage"],
+        "cause": "connection_pool_exhaustion", "refuted_causes": ["resource_shortage"],
         "action_id": "A1", "outcome": 1, "recovery_s": 95,
         "template_ids": ["T0042"],
         "context_match": { "version": true, "config_version": false } } }
