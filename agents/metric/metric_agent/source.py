@@ -102,7 +102,7 @@ class FakeMetricSource:
 class PrometheusMetricSource:
     def __init__(self, base_url: str, queries_path: str | Path | None = None, timeout_s: float = 5):
         path = Path(queries_path or Path(__file__).with_name("promql.yaml"))
-        self.q = yaml.safe_load(path.read_text())
+        self.q = yaml.safe_load(path.read_text(encoding="utf-8"))
         self.http = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout_s)
 
     def _render(self, name: str, service: str, window_s: int) -> str:

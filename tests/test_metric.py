@@ -9,7 +9,7 @@ from aiops_common.policy import Policy
 from metric_agent.agent import FixedPredictor, MetricAgent
 from metric_agent.server import build_server
 from metric_agent.source import FakeMetricSource
-from mcp import Client
+from mcp.shared.memory import create_connected_server_and_client_session as Client
 from conftest import T0
 
 SVC = "ts-order-service"
@@ -107,10 +107,10 @@ async def test_verification_revised_when_relapse(agent, source):
 
 async def test_policy_reload(tmp_path, source, rca):
     p = tmp_path / "policy.yaml"
-    p.write_text(Policy().path.read_text())
+    p.write_text(Policy().path.read_text(encoding="utf-8"), encoding="utf-8")
     policy = Policy(p)
     assert policy["burn_rate_levels"]["1h"] == 14.4
-    p.write_text(p.read_text().replace("14.4", "10"))
+    p.write_text(p.read_text(encoding="utf-8").replace("14.4", "10"), encoding="utf-8")
     import os
     os.utime(p, (1, 1))
     assert policy["burn_rate_levels"]["1h"] == 10
@@ -124,7 +124,7 @@ async def test_mcp_tools_registered_without_dots(agent):
             "service": SVC, "metrics": ["mem_mib"], "from": to_iso(T0), "to": to_iso(T0 + timedelta(seconds=30)),
             "msg_id": "rca-req-9",
         })
-        assert not r.is_error and '"reply_to": "rca-req-9"' in r.content[0].text
+        assert not r.isError and '"reply_to": "rca-req-9"' in r.content[0].text
         r = await c.call_tool("start_verification", {
             "incident_id": "INC-1", "service": SVC, "action_id": "A3", "target": "deployment/x", "t0": to_iso(T0),
             "parameters": {"memory_limit": "2Gi -> 3Gi"}, "affected_services": [SVC], "level": 2,

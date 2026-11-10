@@ -21,7 +21,7 @@ class Policy:
     def data(self) -> dict[str, Any]:
         mtime = self.path.stat().st_mtime
         if mtime != self._mtime:
-            self._data = yaml.safe_load(self.path.read_text()) or {}
+            self._data = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
             self._mtime = mtime
         return {**self._data, **self._overrides}
 

@@ -11,13 +11,12 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
-import anyio
-from mcp.server.mcpserver import MCPServer
+from mcp.server.fastmcp import FastMCP
 
 from aiops_common.envelope import validate_card
 
 log = logging.getLogger("mock-rca")
-mcp = MCPServer("rca")
+mcp = FastMCP("rca", host="0.0.0.0", port=int(os.environ.get("RCA_PORT", 8105)))
 _open: dict[str, str] = {}  # 서비스 → 열린 incident_id
 _seen: dict[str, dict] = {}  # msg_id → 앞 결과 (중복은 한 번만 처리)
 _n = 0
@@ -48,29 +47,15 @@ def _handle(card: dict[str, Any], tool: str) -> dict:
 
 
 @mcp.tool(name="report_evidence")
-async def report_evidence(
-    msg_id: str, type: str, source: str, service: str, observed_at: str,
-    reply_to: str | None = None, incident_id: str | None = None, basis: str | None = None,
-    burn_rate: dict | None = None, context: dict | None = None, evidence: list[dict] | None = None,
-    hypothesis: Any = None, recommendation: Any = None,
-    horizon_min: int | None = None, probability: float | None = None,
-) -> dict:
-    card = dict(locals())
-    if type != "prediction":
-        card.pop("horizon_min"), card.pop("probability")
+async def report_evidence(card: dict[str, Any]) -> dict:
     return _handle(card, "report_evidence")
 
 
 @mcp.tool(name="report_verification")
-async def report_verification(
-    msg_id: str, type: str, source: str, service: str, observed_at: str,
-    reply_to: str | None = None, incident_id: str | None = None, basis: str | None = None,
-    burn_rate: dict | None = None, context: dict | None = None, evidence: list[dict] | None = None,
-    hypothesis: Any = None, recommendation: Any = None,
-) -> dict:
-    return _handle(dict(locals()), "report_verification")
+async def report_verification(card: dict[str, Any]) -> dict:
+    return _handle(card, "report_verification")
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
-    anyio.run(lambda: mcp.run_streamable_http_async(host="0.0.0.0", port=int(os.environ.get("RCA_PORT", 8105))))
+    mcp.run(transport="streamable-http")

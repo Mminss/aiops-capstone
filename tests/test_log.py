@@ -9,7 +9,7 @@ from log_agent.agent import FixedLogPredictor, LogAgent
 from log_agent.server import build_server
 from log_agent.source import FakeLogSource
 from log_agent.templates import TemplateBook, level_of
-from mcp import Client
+from mcp.shared.memory import create_connected_server_and_client_session as Client
 from conftest import T0
 
 SVC = "ts-order-service"
@@ -101,4 +101,4 @@ async def test_mcp_tools(agent, source):
         r = await c.call_tool("get_evidence", {
             "service": SVC, "incident_id": "INC-1", "from": to_iso(T0 - timedelta(minutes=10)), "to": to_iso(T0),
         })
-        assert not r.is_error and "OutOfMemoryError" in r.content[0].text
+        assert not r.isError and "OutOfMemoryError" in r.content[0].text

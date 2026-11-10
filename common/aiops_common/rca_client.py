@@ -24,18 +24,24 @@ class RcaTransport(Protocol):
 
 
 class McpRcaTransport:
-    """RCA MCP 서버(streamable HTTP)를 부른다. 봉투 필드를 그대로 도구 인자로 넘긴다."""
+    """RCA MCP 서버(streamable HTTP)를 부른다. RCA 도구는 인자 하나 `card` 로 봉투를 받는다."""
 
     def __init__(self, url: str):
         self.url = url
 
     async def call(self, tool: str, card: dict[str, Any]) -> dict[str, Any]:
-        from mcp import Client
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
 
-        async with Client(self.url) as client:
-            result = await client.call_tool(tool, card)
-        if result.structured_content is not None:
-            return result.structured_content
+        # terminate_on_close=False: 닫을 때 세션 삭제 요청이 5초쯤 걸려 1초 상한에 걸린다. 세션은 RCA 쪽 유휴 만료로 정리됨
+        async with (
+            streamablehttp_client(self.url, terminate_on_close=False) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(tool, {"card": card})
+        if result.structuredContent is not None:
+            return result.structuredContent
         text = "".join(getattr(c, "text", "") for c in result.content)
         return json.loads(text)
 

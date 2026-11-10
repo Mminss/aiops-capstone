@@ -3,7 +3,7 @@
 환경 변수
   LOG_SOURCE            fake(기본) | loki
   LOKI_URL / LOKI_SELECTOR  LOG_SOURCE=loki 일 때. 선택자 기본 {app="$service"}
-  RCA_MCP_URL           카드를 보낼 RCA 서버 (기본 http://localhost:8105/mcp)
+  RCA_MCP_URL           카드를 보낼 RCA 서버 (기본 http://127.0.0.1:8105/mcp)
   LOG_SERVICES          감시할 서비스, 쉼표로 구분 (기본 ts-order-service)
   LOG_FIXED_PREDICTION  mock 예측 'ts-order-service:15:0.82' (비우면 예측 카드 없음)
   LOG_HOST / LOG_PORT   기본 0.0.0.0 / 8102
@@ -22,7 +22,7 @@ from pydantic import Field
 from aiops_common.envelope import IdGen
 from aiops_common.mcp_util import env_list, every, from_alias
 from aiops_common.rca_client import McpRcaTransport, RcaClient
-from mcp.server.mcpserver import MCPServer
+from mcp.server.fastmcp import FastMCP
 
 from .agent import FixedLogPredictor, LogAgent
 from .source import FakeLogSource, LokiLogSource
@@ -32,8 +32,8 @@ DETECT_INTERVAL_S = 60
 PREDICT_INTERVAL_S = 60
 
 
-def build_server(agent: LogAgent) -> MCPServer:
-    mcp = MCPServer("log", instructions="Log 에이전트: 로그 템플릿(Drain3) 빈도 증거 · 템플릿 원문")
+def build_server(agent: LogAgent) -> FastMCP:
+    mcp = FastMCP("log", instructions="Log 에이전트: 로그 템플릿(Drain3) 빈도 증거 · 템플릿 원문")
 
     @mcp.tool(name="get_evidence", description="[from, to) 에서 평소 대비 늘어난 템플릿 상위 N")
     @from_alias
@@ -60,7 +60,7 @@ def build_agent() -> LogAgent:
     else:
         source = FakeLogSource()
     data = Path(os.environ.get("DATA_DIR", "data"))
-    rca = RcaClient(McpRcaTransport(os.environ.get("RCA_MCP_URL", "http://localhost:8105/mcp")))
+    rca = RcaClient(McpRcaTransport(os.environ.get("RCA_MCP_URL", "http://127.0.0.1:8105/mcp")))
     return LogAgent(
         source, rca,
         ids=IdGen("log", data / "log_ids.json"),
@@ -86,8 +86,9 @@ async def main() -> None:
     async with anyio.create_task_group() as tg:
         tg.start_soon(every, DETECT_INTERVAL_S, detect_all, "detection")
         tg.start_soon(every, PREDICT_INTERVAL_S, predict_all, "prediction")
-        await mcp.run_streamable_http_async(
-            host=os.environ.get("LOG_HOST", "0.0.0.0"), port=int(os.environ.get("LOG_PORT", 8102)))
+        mcp.settings.host = os.environ.get("LOG_HOST", "0.0.0.0")
+        mcp.settings.port = int(os.environ.get("LOG_PORT", 8102))
+        await mcp.run_streamable_http_async()
 
 
 if __name__ == "__main__":
