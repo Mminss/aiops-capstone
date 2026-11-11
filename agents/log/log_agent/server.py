@@ -33,7 +33,7 @@ PREDICT_INTERVAL_S = 60
 
 
 def build_server(agent: LogAgent) -> FastMCP:
-    mcp = FastMCP("log", instructions="Log 에이전트: 로그 템플릿(Drain3) 빈도 증거 · 템플릿 원문")
+    mcp = FastMCP("log", instructions="Log 에이전트: 로그 템플릿(Drain3) 빈도 증거 · 템플릿 원문", stateless_http=True)
 
     @mcp.tool(name="get_evidence", description="[from, to) 에서 평소 대비 늘어난 템플릿 상위 N")
     @from_alias
@@ -48,8 +48,8 @@ def build_server(agent: LogAgent) -> FastMCP:
         return await agent.get_evidence(service, incident_id, from_, to, top_n, msg_id)
 
     @mcp.tool(name="get_templates", description="템플릿 번호 → 원문. 모르는 번호는 null")
-    async def get_templates(template_ids: list[str], msg_id: str | None = None) -> dict:
-        return agent.get_templates(template_ids, msg_id)
+    async def get_templates(template_ids: list[str]) -> dict:
+        return agent.get_templates(template_ids)
 
     return mcp
 

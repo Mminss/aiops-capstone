@@ -4,6 +4,10 @@
   "type": "none", "source": "log", "incident_id": "INC-20261103-003",
   "service": "ts-order-service",
   "evidence": [
-    { "id": "log-ev-1", "template_id": "T0042", "text": "Connection pool exhausted <*>", "count": 52, "baseline": 3 },
-    { "id": "log-ev-2", "template_id": "T0311", "text": "OOMKilled container <*>", "count": 1, "baseline": 0 }
+    { "id": "log-ev-1", "ev_code": "EV-10",
+      "detail": "T0042 \"Connection pool exhausted <*>\" 10분 52회 (평소 3회)",
+      "data": { "template_id": "T0042", "text": "Connection pool exhausted <*>", "count": 52, "baseline": 3 } },
+    { "id": "log-ev-2", "ev_code": "EV-06",
+      "detail": "T0311 \"OOMKilled container <*>\" 10분 1회 (평소 0회)",
+      "data": { "template_id": "T0311", "text": "OOMKilled container <*>", "count": 1, "baseline": 0 } }
   ] }

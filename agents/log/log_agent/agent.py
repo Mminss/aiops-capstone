@@ -32,6 +32,24 @@ class TemplateCount:
         return (self.count + 1) / (self.baseline + 1)
 
 
+# common/evidence_codes.yaml 의 Log 코드. 앞에서부터 처음 맞는 것.
+# ponytail: 원문 키워드 매칭, 2차 모델(CNN) 들어오면 분류 결과로 교체
+EV_KEYWORDS = (
+    ("EV-06", ("oomkilled", "outofmemory", "out of memory", "back-off restarting")),
+    ("EV-10", ("timeout", "timed out", "connection refused", "connection reset", "unreachable",
+               "pool exhausted", "broken pipe")),
+    ("EV-11", ("config", "failed to start", "startup", "bean creation", "missing property", "invalid value")),
+)
+
+
+def ev_code_for(tc: TemplateCount) -> str | None:
+    text = tc.text.lower()
+    for code, words in EV_KEYWORDS:
+        if any(w in text for w in words):
+            return code
+    return "EV-09" if tc.baseline == 0 else None  # 평소에 없던 템플릿 = 처음 보는 에러
+
+
 class FixedLogPredictor:
     """1차 mock: 서비스별 고정 확률. 'ts-order-service:15:0.82'"""
 
@@ -118,11 +136,12 @@ class LogAgent:
 
     # ------------------------------------------------------------ 탐지 · 예측
 
-    def _evidence(self, tc: TemplateCount, window_min: int) -> dict:
+    def _evidence(self, tc: TemplateCount, window_min: int, ev_code: str | None = None) -> dict:
         return evidence(
             self.ids.evidence_id(),
             f"{tc.template_id} \"{tc.text[:80]}\" {window_min}분 {tc.count}회 (평소 {tc.baseline:g}회)",
             {"template_id": tc.template_id, "count": tc.count, "baseline": tc.baseline},
+            ev_code=ev_code or ev_code_for(tc),
         )
 
     async def detect(self, service: str) -> dict | None:
@@ -161,7 +180,7 @@ class LogAgent:
         card = make_card(
             msg_id=self.ids.msg_id(service, at), type="prediction", source="log", service=service,
             observed_at=at, basis="pattern", context={"model_ver": "fixed-v0"},
-            evidence=[self._evidence(tc, self.policy["log_detection"]["window_min"]) for tc in rising[:3]],
+            evidence=[self._evidence(tc, self.policy["log_detection"]["window_min"], "EV-16") for tc in rising[:3]],
             horizon_min=horizon, probability=prob,
         )
         await self.rca.report_evidence(card)
@@ -200,8 +219,6 @@ class LogAgent:
             incident_id=incident_id, evidence=items,
         )
 
-    def get_templates(self, template_ids: list[str], msg_id: str | None = None) -> dict:
-        return response(
-            msg_id=self.ids.msg_id("templates"), reply_to=msg_id, source="log",
-            templates={tid: self.book.text(tid) for tid in template_ids},
-        )
+    def get_templates(self, template_ids: list[str]) -> dict:
+        """{T0042: "원문"} 사전 그대로 (RCA mock · Knowledge 명세 모양). 모르는 번호는 null."""
+        return {tid: self.book.text(tid) for tid in template_ids}

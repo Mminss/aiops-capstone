@@ -90,8 +90,9 @@ async def test_get_evidence_and_templates(agent, source):
     top = res["evidence"][0]["data"]
     assert "OutOfMemoryError" in top["text"] and top["count"] == 10 and top["baseline"] == 0
     assert all(set(e) == {"id", "ev_code", "detail", "data"} for e in res["evidence"])
+    assert res["evidence"][0]["ev_code"] == "EV-06"  # OutOfMemoryError → OOMKilled·재시작
     t = agent.get_templates([top["template_id"], "T9999"])
-    assert "OutOfMemoryError" in t["templates"][top["template_id"]] and t["templates"]["T9999"] is None
+    assert "OutOfMemoryError" in t[top["template_id"]] and t["T9999"] is None
 
 
 async def test_mcp_tools(agent, source):
@@ -99,6 +100,6 @@ async def test_mcp_tools(agent, source):
     async with Client(build_server(agent)) as c:
         assert {t.name for t in (await c.list_tools()).tools} == {"get_evidence", "get_templates"}
         r = await c.call_tool("get_evidence", {
-            "service": SVC, "incident_id": "INC-1", "from": to_iso(T0 - timedelta(minutes=10)), "to": to_iso(T0),
+            "service": SVC, "incident_id": "INC-20261109-001", "from": to_iso(T0 - timedelta(minutes=10)), "to": to_iso(T0),
         })
         assert not r.isError and "OutOfMemoryError" in r.content[0].text

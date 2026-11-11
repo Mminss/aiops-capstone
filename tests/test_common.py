@@ -41,9 +41,10 @@ def test_spec_sample_prediction_card_is_valid():
 def test_unknown_field_is_rejected():
     with pytest.raises(ValueError, match="unknown_field: severity"):
         make_card(msg_id="x", type="detection", source="metric", service="s", observed_at=T0, severity="high")
-    # detection 카드에는 probability 가 없다
+    # 검사는 RCA 의 common/envelope.py 와 같다
     card = make_card(msg_id="x", type="detection", source="log", service="s", observed_at=T0)
-    assert validate_card({**card, "probability": 0.5}) == ["unknown_field: probability"]
+    assert validate_card(card) == []
+    assert validate_card({**card, "incident_id": "INC-1"})[0].startswith("invalid_envelope: incident_id")
 
 
 async def test_rca_client_retries_once_with_same_msg_id(rca, rca_transport):

@@ -56,8 +56,10 @@ python3.11 -m venv .venv            # 3.11 이상
 
 ## Log · Metric 실행 (공용 서버 없이 가짜 데이터로)
 
+레포 루트에서 실행한다 (`common/envelope.py` 를 import).
+
 ```bash
-.venv/bin/python common/mocks/rca/simple_rca.py                                    # 가짜 RCA :8105
+(cd agents/rca && PYTHONPATH=../.. ../../.venv/bin/python -m rca.server)               # 진짜 RCA :8105 (레포 루트 venv)
 METRIC_FIXED_PREDICTION=ts-order-service:10:0.78 .venv/bin/python -m metric_agent.server   # :8101
 LOG_FIXED_PREDICTION=ts-order-service:15:0.82 .venv/bin/python -m log_agent.server         # :8102
 ```

@@ -40,6 +40,7 @@ async def test_detection_sent_once_per_new_level(agent, source, clock, rca_trans
     card = await agent.detect(SVC)
     assert card["type"] == "detection" and card["burn_rate"]["availability"]["1h"] >= 14.4
     assert card["evidence"][0]["data"]["metric"] == "burn_rate_availability_1h"
+    assert card["evidence"][0]["ev_code"] == "EV-02"
     clock.now += timedelta(seconds=10)
     assert await agent.detect(SVC) is None  # 같은 단계면 다시 안 보냄
     assert len(rca_transport.cards()) == 1
@@ -65,8 +66,9 @@ async def test_prediction_only_above_floor(agent, source, rca_transport):
 async def test_get_series_shape_and_limits(agent):
     res = await agent.get_series(SVC, ["mem_mib", "cpu_cores"], to_iso(T0), to_iso(T0 + timedelta(minutes=1)), 5, "rca-req-1")
     assert res["reply_to"] == "rca-req-1"
-    assert len(res["timestamps"]) == 12 and len(res["series"]["mem_mib"]) == 12
-    assert res["missing"] == {"mem_mib": [], "cpu_cores": []}
+    ctx = res["context"]  # RCA mock metric/get_series.json 모양
+    assert ctx["step_s"] == 5 and ctx["start"] == to_iso(T0)
+    assert len(ctx["mem_mib"]) == 12 and len(ctx["cpu_cores"]) == 12 and ctx["missing"] == []
     with pytest.raises(ValueError):
         await agent.get_series(SVC, ["mem_mib"], to_iso(T0), to_iso(T0 + timedelta(hours=2)))
     with pytest.raises(ValueError):
@@ -88,20 +90,20 @@ async def test_verification_success_after_two_normals(agent, rca_transport):
 
 async def test_verification_dry_run_stays_abnormal_gives_zero(agent, source):
     source.inject(SVC, "error_spike", T0 - timedelta(minutes=5))  # 조치가 아무것도 안 바꿈 (dry-run)
-    cards = await agent.verify("INC-1", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 2)
+    cards = await agent.verify("INC-20261109-001", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 2)
     assert [c["context"]["outcome"] for c in cards] == [0]
     assert cards[0]["context"]["decided_at_s"] == 120
 
 
 async def test_verification_worse_gives_minus_one(agent, source):
     source.inject(SVC, "error_spike", T0 + timedelta(seconds=10))  # 조치 직후 나빠짐
-    cards = await agent.verify("INC-1", SVC, "A6", "pod/x", {}, to_iso(T0), [SVC], 2)
+    cards = await agent.verify("INC-20261109-001", SVC, "A6", "pod/x", {}, to_iso(T0), [SVC], 2)
     assert cards[-1]["context"]["outcome"] == -1
 
 
 async def test_verification_revised_when_relapse(agent, source):
     source.inject(SVC, "latency_spike", T0 + timedelta(seconds=100))  # 60초엔 성공, 120초에 다시 나빠짐
-    cards = await agent.verify("INC-1", SVC, "A7", "deployment/x", {}, to_iso(T0), [SVC, "ts-order-mysql"], 2)
+    cards = await agent.verify("INC-20261109-001", SVC, "A7", "deployment/x", {}, to_iso(T0), [SVC, "ts-order-mysql"], 2)
     assert [(c["context"]["outcome"], c["context"]["revised"]) for c in cards] == [(1, False), (-1, True)]
 
 
@@ -126,7 +128,7 @@ async def test_mcp_tools_registered_without_dots(agent):
         })
         assert not r.isError and '"reply_to": "rca-req-9"' in r.content[0].text
         r = await c.call_tool("start_verification", {
-            "incident_id": "INC-1", "service": SVC, "action_id": "A3", "target": "deployment/x", "t0": to_iso(T0),
+            "incident_id": "INC-20261109-001", "service": SVC, "action_id": "A3", "target": "deployment/x", "t0": to_iso(T0),
             "parameters": {"memory_limit": "2Gi -> 3Gi"}, "affected_services": [SVC], "level": 2,
         })
         assert '"max_wait_s": 120' in r.content[0].text

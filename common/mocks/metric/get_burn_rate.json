@@ -1,1 +1,4 @@
-{ "availability": { "1h": 1.4, "6h": 0.6, "3d": 0.3 } }
+{ "msg_id": "met-20261103-052000-ts-order-1", "reply_to": null, "type": "none", "source": "metric",
+  "service": "ts-order-service", "observed_at": "2026-11-03T05:20:00.000Z",
+  "availability": { "1h": 1.4, "6h": 0.6, "3d": 0.3 },
+  "latency": { "1h": 2.1, "6h": 0.9, "3d": 0.4 } }

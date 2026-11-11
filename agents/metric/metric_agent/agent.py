@@ -109,6 +109,7 @@ class MetricAgent:
                 self.ids.evidence_id(),
                 f"{label} {w} 소진율 {v}배 (경계 {bound})",
                 {"metric": f"burn_rate_{name}_{w}", "value": v, "baseline": bound},
+                ev_code="EV-02" if name == "availability" else "EV-01",  # 에러율 상승 / p99 지연 급증
             ))
         card = make_card(
             msg_id=self.ids.msg_id(service, at), type="detection", source="metric", service=service,
@@ -122,7 +123,7 @@ class MetricAgent:
     async def trend_evidence(self, service: str, at: datetime) -> list[dict]:
         """최근 20분 동안 눈에 띄게 오른 지표를 증거로 붙인다 (RCA가 증상 문장으로 씀)."""
         out = []
-        for metric, unit in (("mem_mib", "MiB"), ("cpu_cores", "코어"), ("p99_ms", "ms")):
+        for metric, unit, code in (("mem_mib", "MiB", "EV-05"), ("cpu_cores", "코어", "EV-04"), ("p99_ms", "ms", "EV-01")):
             now_v = await self.source.instant(service, metric, 60, at)
             before = await self.source.instant(service, metric, 60, at - timedelta(minutes=20))
             if now_v is None or not before or now_v < before * 1.2:
@@ -131,6 +132,7 @@ class MetricAgent:
                 self.ids.evidence_id(),
                 f"{metric} {before:.0f}{unit} → {now_v:.0f}{unit}, 20분간 우상향",
                 {"metric": metric, "value": round(now_v, 2), "baseline": round(before, 2)},
+                ev_code=code,
             ))
         return out
 
@@ -160,7 +162,7 @@ class MetricAgent:
         at = self.clock()
         return response(
             msg_id=self.ids.msg_id(service, at), reply_to=msg_id, source="metric", service=service,
-            observed_at=to_iso(at), burn_rate=await self.burn_rate(service, at),
+            observed_at=to_iso(at), **await self.burn_rate(service, at),  # availability · latency 최상위 (RCA mock 모양)
         )
 
     async def get_series(
@@ -173,15 +175,15 @@ class MetricAgent:
         if bad:
             raise ValueError(f"모르는 지표 {bad}. 가능: {list(SERIES_METRICS)}")
         n = int((end - start).total_seconds() // step_s)
-        timestamps = [to_iso(start + timedelta(seconds=step_s * i)) for i in range(n)]
-        series, missing = {}, {}
+        context: dict = {"step_s": step_s, "start": to_iso(start)}
+        missing: set[int] = set()
         for m in metrics:
             values = (await self.source.series(service, m, start, end, step_s))[:n]
-            series[m] = [None if v is None else round(v, 4) for v in values]
-            missing[m] = [i for i, v in enumerate(values) if v is None]
+            context[m] = [None if v is None else round(v, 4) for v in values]
+            missing.update(i for i, v in enumerate(values) if v is None)
+        context["missing"] = sorted(missing)  # 어느 지표든 값이 빈 칸 번호
         return response(
-            msg_id=self.ids.msg_id(service), reply_to=msg_id, source="metric", service=service,
-            step_s=step_s, timestamps=timestamps, series=series, missing=missing,
+            msg_id=self.ids.msg_id(service), reply_to=msg_id, source="metric", service=service, context=context,
         )
 
     async def get_job_type(self, service: str | None = None, pod: str | None = None, msg_id: str | None = None) -> dict:

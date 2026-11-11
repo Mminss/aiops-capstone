@@ -32,7 +32,7 @@ PREDICT_INTERVAL_S = 60
 
 
 def build_server(agent: MetricAgent) -> FastMCP:
-    mcp = FastMCP("metric", instructions="Metric 에이전트: SLO 소진율 · 지표 시계열 · 파드 작업 유형 · 조치 검증")
+    mcp = FastMCP("metric", instructions="Metric 에이전트: SLO 소진율 · 지표 시계열 · 파드 작업 유형 · 조치 검증", stateless_http=True)
 
     @mcp.tool(name="get_burn_rate", description="SLO 소진율 배수. {availability: {1h,6h,3d}, latency: {...}}")
     async def get_burn_rate(service: str, msg_id: str | None = None) -> dict:
