@@ -10,3 +10,5 @@ node_modules/
 data/
 *.egg-info/
 .pytest_cache/
+agents/rca/deploy/rca-kubeconfig.yaml
+agents/rca/deploy/rca-token.txt

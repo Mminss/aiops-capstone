@@ -1,0 +1,61 @@
+# RCA 에이전트 — 1차 통합(11/9)용 뼈대
+
+캡스톤디자인 2026-2 AIOps 프로젝트. 다섯 에이전트(Metric · Log · Trace · Knowledge · RCA)가
+MCP(Streamable HTTP)로 메시지를 주고받고, RCA가 장애 원인·조치를 판단한다. 이 저장소는 RCA 담당 코드다.
+
+이번 주말 목표는 **배관**이다. 판단 로직은 최소로 두고, 다른 에이전트가 보낸 메시지가 RCA에 도착하고
+RCA가 보낸 요청이 응답을 받는지만 확인한다. 규격은 `docs/SPEC.md`가 유일한 기준이다 — 코드와 SPEC.md가
+다르면 SPEC.md가 맞다. 모르는 것은 추측하지 말고 물어볼 것.
+
+## 구조
+
+```
+rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 공용, from common.envelope import ...)
+  incidents.py   장애 묶기, incident_id 발급(INC-YYYYMMDD-NNN), 상태, msg_id 중복 제거
+  level.py       품질 단계 판정기 (이미 있음, 수정하지 말 것 — 호출만)
+  server.py      RCA MCP 서버 :8105  도구 3개: report_evidence, report_verification, get_incident
+  clients.py     다른 에이전트 도구를 부르는 쪽. 주소는 환경변수(METRIC_MCP_URL …, .env.example), 기본 localhost
+  adapters.py    다른 에이전트 응답 읽기 (extra="ignore"). evidence_data()로 data/case/Log 최상위 키 통일
+../../common/mocks/
+  mock_server.py 공통 mock 서버. 레포 루트에서 `python common/mocks/mock_server.py metric 8101` 처럼 실행
+  <agent>/<tool>.json   파일 하나 = 도구 하나, 내용이 그대로 응답
+tests/           pytest. 서버를 띄우지 않고 도구 함수를 직접 호출해 검증
+```
+
+## 규칙
+
+- Python 3.11+, `mcp>=1.10,<2` (FastMCP. 2.x는 FastMCP가 없어 안 됨), pydantic v2, pytest. 다른 라이브러리는 추가 전에 물어볼 것.
+- MCP 도구 등록 이름에는 점이 없다. 문서의 `rca.report_evidence` = 코드의 `report_evidence`.
+- 봉투는 카드(먼저 보내는 것)와 응답(돌려주는 것)에만 쓴다. 조회·명령 도구의 **입력은 인자만**.
+  → `report_evidence(card: dict)`, `report_verification(card: dict)`는 봉투를 받고,
+    `get_incident(incident_id, service)`와 RCA가 부르는 `metric.start_verification` 등은 인자만.
+- `card`는 `dict`로 받아 `common.envelope.parse_card()`로 직접 검증한다 (거절 응답 모양을 우리가 정하기 위해).
+- 모르는 필드는 오류(`unknown_field`)다. 조용히 버리지 않는다.
+- 같은 `msg_id`가 두 번 오면 한 번만 처리하고 `duplicate: true`로 앞 결과를 돌려준다.
+- 다른 에이전트 호출은 5초 타임아웃, 실패하면 `None`을 돌려주고 "확인 불가"로 로그만 남기고 진행한다.
+  RCA는 상대 서버가 없어도 죽지 않는다.
+- `observed_at` 형식 검증은 아직 하지 않는다(문자열이면 통과). 통합 뒤에 엄격하게.
+- LLM 호출 없음. 이번 주말 범위 밖.
+- 상태는 메모리(dict)에만. DB는 다음 주.
+- 커밋 메시지는 한국어로, "무엇을 왜"가 한 줄에 보이게.
+
+## level.py 사용법 (수정 금지)
+
+```python
+from rca.level import LevelJudge
+judge = LevelJudge()                     # 서비스마다 하나 (히스테리시스 때문)
+j = judge.judge(
+    current={"burn_rate": {"1h": 1.2, "6h": 0.8, "3d": 0.3}, "no_response": False},
+    forecasts=[{"source": "metric", "horizon_min": 10, "probability": 0.78}],
+)
+j.level  # 0~4
+```
+카드에서 `burn_rate.availability` → `current.burn_rate`, `probability`+`horizon_min`+`source` → `forecasts` 항목 하나.
+burn_rate가 없는 카드(Log 예측 등)는 `current={"burn_rate": {}, "no_response": False}`로.
+
+## 완료 기준 (토요일 끝)
+
+1. `pytest` 통과: 모르는 필드 거절 · 예측 카드로 장애 열림 · 같은 서비스 두 번째 카드는 attached · 중복 msg_id
+2. `python -m rca.server` 띄우고 `tests/smoke_client.py`로 HTTP 호출 → incident_id 받음
+3. mock 4개 띄우고 `clients.call("metric", "get_burn_rate", service="ts-order-service")` → fixture JSON 받음
+4. mock 하나 끄고 같은 호출 → 5초 뒤 None, 서버 안 죽음
