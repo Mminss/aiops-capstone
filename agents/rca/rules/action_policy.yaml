@@ -1,0 +1,36 @@
+# RCA 안전 게이트 5번(승인 정책)이 읽는 정책 파일 (v3, 2026-10-04)
+# - 조치의 고유 속성(적용 단계, 되돌릴 수 있는지)은 action_catalog.yaml에서 읽는다. 여기서는 자동/승인만 정한다.
+# - 원본은 이 파일(버전 관리), Knowledge에는 검색용 사본만 둔다 (팀 통합안 5번)
+# - 코드는 판단하지 않고 이 파일의 조건과 현재 값을 "비교"만 한다 (5주차 교수님: "정책화해라")
+# - 모든 판정(자동/승인/차단/보류)은 gate_decisions 테이블에 기록한다
+policy_version: "2026-10-04"
+catalog: action_catalog.yaml
+
+defaults:
+  min_confidence: 0.8          # 원인 신뢰도 (제안값, 장애 주입 실험으로 조정)
+  otherwise: require_approval  # 조건을 못 맞추면 사람 승인
+
+global_rules:                  # 위에서부터 차례로 적용, 하나라도 걸리면 그 결과를 따름
+  - name: kill_switch          # RCA 제안
+    if: {kill_switch_on: true}
+    then: block
+  - name: level_not_allowed    # 카탈로그의 적용 단계 밖이면 실행 대상이 아님
+    if: {level_in_catalog_levels: false}
+    then: block
+  - name: level0_recommend_only
+    if: {level: 0}
+    then: require_approval     # Level 0은 최적화 권고만, 실행은 사람
+  - name: repeat_limit         # 설계서 승인 정책: 같은 서비스에 같은 조치를 10분 안에 3번째 시도
+    if: {same_action_same_service_within_10min_gte: 3}
+    then: require_approval
+
+actions:
+  A1:  {auto_if: {reversible: true, min_confidence: 0.8}}                     # 스케일 아웃
+  A3:  {auto_if: {reversible: true, min_confidence: 0.8}}                     # 메모리 한도 상향
+  A6:  {auto_if: {replicas_gte: 2, stateless: true, min_confidence: 0.8}}     # 파드 재시작 (되돌릴 수 없어 조건부)
+  A7:  {auto_if: {replicas_gte: 2, stateless: true, min_confidence: 0.8}}     # 롤링 재시작 (되돌릴 수 없어 조건부)
+  A11:                                                                        # 롤백 - 팀 통합안·5주차 교수님 확정: 조건부 자동
+    auto_if: {reversible: true, min_confidence: 0.8, level_gte: 2, schema_changed: false}
+    # schema_changed 조건은 RCA 추가 제안 (DB 스키마가 바뀐 배포는 이전 버전이 동작하지 않을 수 있음)
+  A12: {auto_if: {reversible: true, min_confidence: 0.8}}                     # 배포 중단
+  A18: {always: require_approval}                                             # 트래픽 차단 - 항상 승인, 1차 구현 제외

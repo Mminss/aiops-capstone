@@ -1,0 +1,4 @@
+pydantic>=2,<3
+mcp>=1.10,<2
+pyyaml
+pytest

@@ -1,0 +1,9 @@
+{
+  "msg_id": "log-res-INC-20261103-003-1",
+  "reply_to": "rca-req-INC-20261103-003-7",
+  "type": "none", "source": "log", "incident_id": "INC-20261103-003",
+  "service": "ts-order-service",
+  "evidence": [
+    { "id": "log-ev-1", "template_id": "T0042", "text": "Connection pool exhausted <*>", "count": 52, "baseline": 3 },
+    { "id": "log-ev-2", "template_id": "T0311", "text": "OOMKilled container <*>", "count": 1, "baseline": 0 }
+  ] }

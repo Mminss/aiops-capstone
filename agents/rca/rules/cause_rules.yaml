@@ -1,0 +1,109 @@
+# 원인 규칙표 — RCA 설계서 v3 3장을 코드가 읽는 형태로 옮긴 것 (2026-11-09)
+# 규칙 필터(cause.py)는 이 파일만 읽는다. LLM은 쓰지 않는다.
+#
+# 각 원인:
+#   required   : 전부 있어야 후보로 남는다 (하나라도 없으면 제외, 이유 기록)
+#   supporting : 있으면 점수 +1 씩
+#   refuting   : 하나라도 있으면 제외 (이유 기록). 코드로 판정 못 하는 것은 note에 두고 1차엔 안 본다
+#   main_actions : 조치 후보 순서 (action_catalog.yaml causes와 같음)
+#
+# 1차 조정 (RCA 결정, DEVLOG에 기록): 프로액티브 전환에 맞춰 memory_leak의 필수 증거를
+# EV-05+EV-06 → EV-05 로 낮추고 EV-06은 보강으로 옮겼다. OOMKilled(EV-06)가 나기 전에
+# 메모리 우상향(EV-05) + 위반 예측(EV-17)만으로 조치하는 것이 이 프로젝트의 목적이라서.
+# 설계서 원문 값은 각 항목 주석에 남겼다. 실험 후 되돌릴 수 있다.
+
+version: "2026-11-09"
+
+confidence:
+  base: 0.6                 # 필수 증거만 있을 때
+  per_supporting: 0.1       # 보강 증거 하나당
+  cap: 0.95
+  per_silent_agent: 0.1     # 응답 안 한 에이전트(확인 불가) 하나당 감점
+  min_to_act: 0.8           # 이 아래면 조치 후보를 내지 않고 escalated (action_policy min_confidence와 같은 값)
+  tie_margin: 0.05          # 1·2위 점수 차가 이 안이면 "원인 불명" → escalated
+
+causes:
+  resource_shortage:
+    ko: 서비스 자원 부족
+    required: [EV-01, EV-12]          # p99 급증 + 해당 서비스 구간 병목
+    supporting: [EV-04, EV-03]
+    refuting: []
+    refuting_notes: ["병목이 하위 서비스 구간이면 downstream_dependency — EV-12 data.callee가 다른 서비스면 제외 (1차 구현)"]
+    main_actions: [A1, A2, A4]
+
+  memory_leak:
+    ko: 메모리 누수
+    required: [EV-05]                 # 설계서 원문: [EV-05, EV-06]
+    supporting: [EV-06, EV-14, EV-15, EV-17]   # 설계서 원문: [EV-14, EV-15]
+    refuting: [EV-03]                 # 트래픽 급증 동반이면 자원 부족 쪽
+    main_actions: [A11, A7, A3]
+
+  deploy_regression:
+    ko: 배포 회귀
+    required: [EV-14]                 # 배포 후 10분 이내 증상 시작 — 시각 조건은 cause.py에서 EV-14 data.deployed_at 과 장애 opened_at 비교
+    supporting: [EV-09, EV-02]
+    refuting: []
+    refuting_notes: ["이전 버전 파드도 같은 증상 [M] — 1차엔 판정 안 함"]
+    main_actions: [A11, A12, A13]
+
+  downstream_dependency:
+    ko: 하위 의존성 장애
+    required: [EV-12, EV-10]          # 하위 구간 지연 + 타임아웃 로그
+    supporting: [EV-13]
+    refuting: []
+    refuting_notes: ["하위 서비스 지표 정상 [M] — 1차엔 판정 안 함"]
+    main_actions: [A15, A17, A16]
+
+  connection_pool_exhaustion:
+    ko: 커넥션 풀 고갈
+    required: [EV-07, EV-10]
+    supporting: [EV-01]
+    refuting: []
+    refuting_notes: ["DB 자체는 여유 있음 [M] — 1차엔 판정 안 함"]
+    main_actions: [A1]
+
+  node_issue:
+    ko: 노드 문제
+    required: [EV-08]
+    supporting: []
+    supporting_notes: ["같은 노드의 여러 서비스가 동시 이상 [M]"]
+    refuting: []
+    refuting_notes: ["한 서비스만 이상 [M] — 1차엔 판정 안 함"]
+    main_actions: [A8, A9, A10]
+
+  abnormal_traffic:
+    ko: 비정상 트래픽
+    required: [EV-03, EV-18]
+    supporting: [EV-02]
+    refuting: []
+    refuting_notes: ["알려진 이벤트성 정상 트래픽 [K] — Knowledge 사례에 known_event=true 면 제외"]
+    main_actions: [A14, A18]
+
+  config_error:
+    ko: 설정 오류
+    required: [EV-11, EV-06]          # 설정·기동 실패 로그 + CrashLoopBackOff
+    supporting: [EV-14]
+    refuting: []
+    refuting_notes: ["일부 파드만 정상 [K8s] — 1차엔 판정 안 함"]
+    main_actions: [A19]
+
+# 증거 코드 목록 (참고) — 어느 에이전트가 주는지
+ev_codes:
+  EV-01: {ko: p99 지연 급증, from: [metric]}
+  EV-02: {ko: 에러율 상승, from: [metric]}
+  EV-03: {ko: 요청 수 급증, from: [metric]}
+  EV-04: {ko: CPU 포화·스로틀링, from: [metric]}
+  EV-05: {ko: 메모리 우상향, from: [metric]}
+  EV-06: {ko: OOMKilled·재시작 증가, from: [metric, k8s, log]}
+  EV-07: {ko: 커넥션 풀 포화, from: [metric]}
+  EV-08: {ko: 노드 압박·Evicted, from: [k8s]}
+  EV-09: {ko: 처음 보는 에러 로그, from: [log]}
+  EV-10: {ko: 타임아웃·연결 실패 로그 급증, from: [log]}
+  EV-11: {ko: 설정·기동 실패 로그, from: [log]}
+  EV-12: {ko: 구간 지연 급증, from: [trace]}
+  EV-13: {ko: 장애 전파 경로, from: [trace]}
+  EV-14: {ko: 최근 배포·설정 변경, from: [k8s]}
+  EV-15: {ko: 유사 과거 사례, from: [knowledge]}
+  EV-16: {ko: 전조 패턴 일치, from: [log, knowledge]}
+  EV-17: {ko: SLO 위반 예측, from: [metric, trace]}
+  EV-18: {ko: 특정 출처 트래픽 집중, from: [metric, log]}

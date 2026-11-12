@@ -1,0 +1,6 @@
+{ "msg_id": "met-res-881", "reply_to": "trc-req-881", "type": "none", "source": "metric",
+  "service": "ts-order-service",
+  "context": { "step_s": 5, "start": "2026-11-03T05:15:00.000Z",
+               "cpu_cores": [0.61, 0.63, null, 0.70],
+               "mem_mib": [412, 413, null, 420],
+               "missing": [2] } }
