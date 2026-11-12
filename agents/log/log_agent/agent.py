@@ -1,0 +1,224 @@
+"""Log 에이전트 본체: Loki → Drain3 → 빈도 규칙 → detection 카드, 예측 카드, 조회 도구.
+
+1차 범위 (통합 연동 명세 v1 8절): detection · get_evidence · get_templates. prediction 은 고정 확률 (mock).
+"""
+from __future__ import annotations
+
+import logging
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Callable
+
+from aiops_common.envelope import IdGen, evidence, from_iso, make_card, now_utc, response
+from aiops_common.policy import Policy
+from aiops_common.rca_client import RcaClient
+
+from .source import LogSource
+from .templates import ERROR_LEVELS, TemplateBook, level_of
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class TemplateCount:
+    template_id: str
+    text: str
+    count: int
+    baseline: float  # 같은 길이 창으로 환산한 평소 횟수
+
+    @property
+    def ratio(self) -> float:
+        return (self.count + 1) / (self.baseline + 1)
+
+
+# common/evidence_codes.yaml 의 Log 코드. 앞에서부터 처음 맞는 것.
+# ponytail: 원문 키워드 매칭, 2차 모델(CNN) 들어오면 분류 결과로 교체
+EV_KEYWORDS = (
+    ("EV-06", ("oomkilled", "outofmemory", "out of memory", "back-off restarting")),
+    ("EV-10", ("timeout", "timed out", "connection refused", "connection reset", "unreachable",
+               "pool exhausted", "broken pipe")),
+    ("EV-11", ("config", "failed to start", "startup", "bean creation", "missing property", "invalid value")),
+)
+
+
+def ev_code_for(tc: TemplateCount) -> str | None:
+    text = tc.text.lower()
+    for code, words in EV_KEYWORDS:
+        if any(w in text for w in words):
+            return code
+    return "EV-09" if tc.baseline == 0 else None  # 평소에 없던 템플릿 = 처음 보는 에러
+
+
+class FixedLogPredictor:
+    """1차 mock: 서비스별 고정 확률. 'ts-order-service:15:0.82'"""
+
+    def __init__(self, spec: str = ""):
+        self.table: dict[str, tuple[int, float]] = {}
+        for item in filter(None, (s.strip() for s in spec.split(","))):
+            service, horizon, prob = item.split(":")
+            self.table[service] = (int(horizon), float(prob))
+
+    async def predict(self, service: str, at: datetime) -> tuple[int, float] | None:
+        return self.table.get(service)
+
+
+class LogAgent:
+    def __init__(
+        self,
+        source: LogSource,
+        rca: RcaClient,
+        policy: Policy | None = None,
+        ids: IdGen | None = None,
+        book: TemplateBook | None = None,
+        predictor: FixedLogPredictor | None = None,
+        clock: Callable[[], datetime] = now_utc,
+    ):
+        self.source = source
+        self.rca = rca
+        self.policy = policy or Policy()
+        self.ids = ids or IdGen("log")
+        self.book = book or TemplateBook()
+        self.predictor = predictor or FixedLogPredictor()
+        self.clock = clock
+        # 서비스 → 분 단위 시각 → 템플릿별 횟수
+        self._counts: dict[str, dict[datetime, Counter]] = defaultdict(lambda: defaultdict(Counter))
+        self._levels: dict[str, str] = {}  # 템플릿 → 처음 본 로그 레벨
+        self._cursor: dict[str, datetime] = {}
+        self._active: dict[str, set[str]] = defaultdict(set)  # 이미 카드를 보낸, 아직 높은 템플릿
+
+    # ------------------------------------------------------------ 수집
+
+    @staticmethod
+    def _minute(t: datetime) -> datetime:
+        return t.replace(second=0, microsecond=0)
+
+    def _add(self, service: str, at: datetime, line: str) -> str:
+        tid = self.book.add(line)
+        lv = level_of(line)
+        if lv and tid not in self._levels:
+            self._levels[tid] = lv
+        self._counts[service][self._minute(at)][tid] += 1
+        return tid
+
+    async def ingest(self, service: str) -> int:
+        """지난번 이후 새 로그를 읽어 템플릿 횟수에 더한다. 오래된 분은 지운다."""
+        now = self.clock()
+        rule = self.policy["log_detection"]
+        keep = timedelta(minutes=rule["window_min"] + rule["baseline_window_min"] + 1)
+        start = self._cursor.get(service, now - keep)
+        lines = await self.source.lines(service, start, now)
+        for at, line in lines:
+            self._add(service, at, line)
+        self._cursor[service] = now
+        for minute in [m for m in self._counts[service] if m < now - keep]:
+            del self._counts[service][minute]
+        return len(lines)
+
+    def _sum(self, service: str, start: datetime, end: datetime) -> Counter:
+        total: Counter = Counter()
+        for minute, c in self._counts[service].items():
+            if start <= minute < end:
+                total.update(c)
+        return total
+
+    def window_counts(self, service: str, at: datetime) -> list[TemplateCount]:
+        """최근 window_min 분 횟수와, 그 앞 baseline_window_min 분을 같은 길이로 환산한 평소 횟수."""
+        rule = self.policy["log_detection"]
+        w, bw = rule["window_min"], rule["baseline_window_min"]
+        end = self._minute(at) + timedelta(minutes=1)
+        recent = self._sum(service, end - timedelta(minutes=w), end)
+        base = self._sum(service, end - timedelta(minutes=w + bw), end - timedelta(minutes=w))
+        return [
+            TemplateCount(tid, self.book.text(tid) or "", n, round(base[tid] * w / bw, 2))
+            for tid, n in recent.items()
+        ]
+
+    # ------------------------------------------------------------ 탐지 · 예측
+
+    def _evidence(self, tc: TemplateCount, window_min: int, ev_code: str | None = None) -> dict:
+        return evidence(
+            self.ids.evidence_id(),
+            f"{tc.template_id} \"{tc.text[:80]}\" {window_min}분 {tc.count}회 (평소 {tc.baseline:g}회)",
+            {"template_id": tc.template_id, "count": tc.count, "baseline": tc.baseline},
+            ev_code=ev_code or ev_code_for(tc),
+        )
+
+    async def detect(self, service: str) -> dict | None:
+        """ERROR · FATAL 템플릿 10분 횟수가 평소의 3배 이상이면 detection 카드. 같은 템플릿은 내려갔다 다시 오를 때만."""
+        await self.ingest(service)
+        at = self.clock()
+        rule = self.policy["log_detection"]
+        hot = []
+        still_high = set()
+        for tc in self.window_counts(service, at):
+            if self._levels.get(tc.template_id) not in ERROR_LEVELS:
+                continue
+            if tc.count >= rule["min_count"] and tc.count >= rule["ratio"] * tc.baseline:
+                still_high.add(tc.template_id)
+                if tc.template_id not in self._active[service]:
+                    hot.append(tc)
+        self._active[service] = still_high
+        if not hot:
+            return None
+        hot.sort(key=lambda tc: -tc.ratio)
+        card = make_card(
+            msg_id=self.ids.msg_id(service, at), type="detection", source="log", service=service,
+            observed_at=at, basis="pattern", evidence=[self._evidence(tc, rule["window_min"]) for tc in hot],
+        )
+        await self.rca.report_evidence(card)
+        return card
+
+    async def predict(self, service: str) -> dict | None:
+        """1분마다. 확률이 θ(초안 0.5) 이상이면 prediction 카드. 늘고 있는 템플릿을 증거로 붙인다."""
+        at = self.clock()
+        pred = await self.predictor.predict(service, at)
+        if not pred or pred[1] < self.policy["send_floor"]["log_prediction"]:
+            return None
+        horizon, prob = pred
+        rising = sorted((tc for tc in self.window_counts(service, at) if tc.count > tc.baseline), key=lambda tc: -tc.ratio)
+        card = make_card(
+            msg_id=self.ids.msg_id(service, at), type="prediction", source="log", service=service,
+            observed_at=at, basis="pattern", context={"model_ver": "fixed-v0"},
+            evidence=[self._evidence(tc, self.policy["log_detection"]["window_min"], "EV-16") for tc in rising[:3]],
+            horizon_min=horizon, probability=prob,
+        )
+        await self.rca.report_evidence(card)
+        return card
+
+    # ------------------------------------------------------------ 조회 도구
+
+    async def get_evidence(
+        self, service: str, incident_id: str | None, from_: str, to: str, top_n: int = 5, msg_id: str | None = None,
+    ) -> dict:
+        """[from, to) 에서 평소보다 늘어난 템플릿 상위 N. 평소 = from 앞 baseline_window_min 분을 같은 길이로 환산."""
+        start, end = from_iso(from_), from_iso(to)
+        span = end - start
+        if span.total_seconds() <= 0:
+            raise ValueError("to 는 from 보다 뒤여야 함")
+        bw = timedelta(minutes=self.policy["log_detection"]["baseline_window_min"])
+        recent, base = Counter(), Counter()
+        for _, line in await self.source.lines(service, start, end):
+            recent[self.book.add(line)] += 1
+        for _, line in await self.source.lines(service, start - bw, start):
+            base[self.book.add(line)] += 1
+        scale = span / bw
+        found = [
+            TemplateCount(tid, self.book.text(tid) or "", n, round(base[tid] * scale, 2))
+            for tid, n in recent.items() if n > base[tid] * scale
+        ]
+        found.sort(key=lambda tc: -tc.ratio)
+        minutes = max(1, round(span.total_seconds() / 60))
+        items = []
+        for tc in found[:top_n]:
+            ev = self._evidence(tc, minutes)
+            ev["data"]["text"] = tc.text
+            items.append(ev)
+        return response(
+            msg_id=self.ids.msg_id(service), reply_to=msg_id, source="log", service=service,
+            incident_id=incident_id, evidence=items,
+        )
+
+    def get_templates(self, template_ids: list[str]) -> dict:
+        """{T0042: "원문"} 사전 그대로 (RCA mock · Knowledge 명세 모양). 모르는 번호는 null."""
+        return {tid: self.book.text(tid) for tid in template_ids}

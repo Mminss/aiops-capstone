@@ -1,0 +1,279 @@
+"""Metric 에이전트 본체: 소진율 → detection 카드, 예측 카드, 조회 도구, 조치 검증.
+
+1차 범위 (통합 연동 명세 v1 8절): 소진율 detection · get_burn_rate · get_series · get_job_type ·
+검증 fixed(30 · 60 · 120초). prediction 은 고정 확률 (mock).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Callable
+
+from aiops_common.envelope import IdGen, evidence, from_iso, make_card, now_utc, response, to_iso
+from aiops_common.policy import Policy
+from aiops_common.rca_client import RcaClient
+
+from .source import SERIES_METRICS, MetricSource
+
+log = logging.getLogger(__name__)
+
+WINDOWS = {"1h": 3600, "6h": 6 * 3600, "3d": 3 * 86400}
+LEVEL_BY_WINDOW = {"1h": 3, "6h": 2, "3d": 1}
+MAX_SERIES_S = 3600
+NORMAL = "normal"
+
+
+@dataclass
+class Prediction:
+    horizon_min: int
+    probability: float
+    model_ver: str = "fixed-v0"
+
+
+class FixedPredictor:
+    """1차 mock: 서비스별 고정 확률. 'ts-order-service:10:0.78,ts-route-service:20:0.4'"""
+
+    def __init__(self, spec: str = ""):
+        self.table: dict[str, list[Prediction]] = {}
+        for item in filter(None, (s.strip() for s in spec.split(","))):
+            service, horizon, prob = item.split(":")
+            self.table.setdefault(service, []).append(Prediction(int(horizon), float(prob)))
+
+    async def predict(self, service: str, at: datetime) -> list[Prediction]:
+        return self.table.get(service, [])
+
+
+class MetricAgent:
+    def __init__(
+        self,
+        source: MetricSource,
+        rca: RcaClient,
+        policy: Policy | None = None,
+        ids: IdGen | None = None,
+        predictor: FixedPredictor | None = None,
+        clock: Callable[[], datetime] = now_utc,
+        sleep: Callable[[float], Any] = asyncio.sleep,
+    ):
+        self.source = source
+        self.rca = rca
+        self.policy = policy or Policy()
+        self.ids = ids or IdGen("metric")
+        self.predictor = predictor or FixedPredictor()
+        self.clock = clock
+        self.sleep = sleep
+        self._level: dict[str, int] = {}  # 서비스별 마지막으로 알린 소진율 단계
+        self._verifications: set[asyncio.Task] = set()
+
+    # ------------------------------------------------------------ 소진율
+
+    async def burn_rate(self, service: str, at: datetime | None = None) -> dict[str, dict[str, float | None]]:
+        """{availability: {1h, 6h, 3d}, latency: {...}} — 배수 (1 = 오류 예산을 딱 맞게 씀)."""
+        at = at or self.clock()
+        slo = self.policy["slo"]
+        budgets = {"availability": 1 - slo["availability_target"], "latency": 1 - slo["latency_target"]}
+        kinds = {"availability": "error", "latency": "slow"}
+        out: dict[str, dict[str, float | None]] = {}
+        for name, kind in kinds.items():
+            out[name] = {}
+            for w, sec in WINDOWS.items():
+                r = await self.source.ratio(service, kind, sec, at)
+                out[name][w] = None if r is None else round(r / budgets[name], 2)
+        return out
+
+    def level_of(self, burn: dict[str, dict[str, float | None]]) -> tuple[int, list[tuple[str, str, float, float]]]:
+        """넘은 경계 중 가장 높은 단계와, 넘은 (벌, 창, 값, 경계) 목록."""
+        bounds = self.policy["burn_rate_levels"]
+        crossed = []
+        for name, by_window in burn.items():
+            for w, v in by_window.items():
+                if v is not None and v >= bounds[w]:
+                    crossed.append((name, w, v, bounds[w]))
+        level = max((LEVEL_BY_WINDOW[w] for _, w, _, _ in crossed), default=0)
+        return level, crossed
+
+    async def detect(self, service: str) -> dict | None:
+        """10초마다 부른다. 경계를 처음 넘거나 더 높은 경계로 올라갈 때만 카드를 보낸다."""
+        at = self.clock()
+        burn = await self.burn_rate(service, at)
+        level, crossed = self.level_of(burn)
+        prev = self._level.get(service, 0)
+        self._level[service] = level  # 내려가면 기억도 내려서 다시 오를 때 보낸다
+        if level <= prev:
+            return None
+        ev = []
+        for name, w, v, bound in sorted(crossed, key=lambda c: -LEVEL_BY_WINDOW[c[1]]):
+            label = "가용성" if name == "availability" else "지연"
+            ev.append(evidence(
+                self.ids.evidence_id(),
+                f"{label} {w} 소진율 {v}배 (경계 {bound})",
+                {"metric": f"burn_rate_{name}_{w}", "value": v, "baseline": bound},
+                ev_code="EV-02" if name == "availability" else "EV-01",  # 에러율 상승 / p99 지연 급증
+            ))
+        card = make_card(
+            msg_id=self.ids.msg_id(service, at), type="detection", source="metric", service=service,
+            observed_at=at, basis="trend", burn_rate=burn, evidence=ev,
+        )
+        await self.rca.report_evidence(card)
+        return card
+
+    # ------------------------------------------------------------ 예측
+
+    async def trend_evidence(self, service: str, at: datetime) -> list[dict]:
+        """최근 20분 동안 눈에 띄게 오른 지표를 증거로 붙인다 (RCA가 증상 문장으로 씀)."""
+        out = []
+        for metric, unit, code in (("mem_mib", "MiB", "EV-05"), ("cpu_cores", "코어", "EV-04"), ("p99_ms", "ms", "EV-01")):
+            now_v = await self.source.instant(service, metric, 60, at)
+            before = await self.source.instant(service, metric, 60, at - timedelta(minutes=20))
+            if now_v is None or not before or now_v < before * 1.2:
+                continue
+            out.append(evidence(
+                self.ids.evidence_id(),
+                f"{metric} {before:.0f}{unit} → {now_v:.0f}{unit}, 20분간 우상향",
+                {"metric": metric, "value": round(now_v, 2), "baseline": round(before, 2)},
+                ev_code=code,
+            ))
+        return out
+
+    async def predict(self, service: str) -> list[dict]:
+        """1분마다 부른다. 확률이 전송 하한(0.3) 이상인 것만 보낸다."""
+        at = self.clock()
+        floor = self.policy["send_floor"]["metric_prediction"]
+        cards = []
+        preds = [p for p in await self.predictor.predict(service, at) if p.probability >= floor]
+        if not preds:
+            return cards
+        burn = await self.burn_rate(service, at)
+        ev = await self.trend_evidence(service, at)
+        for p in preds:
+            card = make_card(
+                msg_id=self.ids.msg_id(service, at), type="prediction", source="metric", service=service,
+                observed_at=at, basis="pattern", burn_rate=burn, context={"model_ver": p.model_ver},
+                evidence=ev, horizon_min=p.horizon_min, probability=p.probability,
+            )
+            await self.rca.report_evidence(card)
+            cards.append(card)
+        return cards
+
+    # ------------------------------------------------------------ 조회 도구
+
+    async def get_burn_rate(self, service: str, msg_id: str | None = None) -> dict:
+        at = self.clock()
+        return response(
+            msg_id=self.ids.msg_id(service, at), reply_to=msg_id, source="metric", service=service,
+            observed_at=to_iso(at), **await self.burn_rate(service, at),  # availability · latency 최상위 (RCA mock 모양)
+        )
+
+    async def get_series(
+        self, service: str, metrics: list[str], from_: str, to: str, step_s: int = 5, msg_id: str | None = None,
+    ) -> dict:
+        start, end = from_iso(from_), from_iso(to)
+        if not 0 < (end - start).total_seconds() <= MAX_SERIES_S:
+            raise ValueError("구간은 0초 초과 1시간 이하")
+        bad = [m for m in metrics if m not in SERIES_METRICS]
+        if bad:
+            raise ValueError(f"모르는 지표 {bad}. 가능: {list(SERIES_METRICS)}")
+        n = int((end - start).total_seconds() // step_s)
+        context: dict = {"step_s": step_s, "start": to_iso(start)}
+        missing: set[int] = set()
+        for m in metrics:
+            values = (await self.source.series(service, m, start, end, step_s))[:n]
+            context[m] = [None if v is None else round(v, 4) for v in values]
+            missing.update(i for i, v in enumerate(values) if v is None)
+        context["missing"] = sorted(missing)  # 어느 지표든 값이 빈 칸 번호
+        return response(
+            msg_id=self.ids.msg_id(service), reply_to=msg_id, source="metric", service=service, context=context,
+        )
+
+    async def get_job_type(self, service: str | None = None, pod: str | None = None, msg_id: str | None = None) -> dict:
+        if not service and not pod:
+            raise ValueError("service 또는 pod 중 하나는 필요")
+        labels = await self.source.pod_labels(service, pod)
+        pods = {p: lab.get("job_type", "service") for p, lab in labels.items()}
+        return response(msg_id=self.ids.msg_id(service or pod), reply_to=msg_id, source="metric", pods=pods)
+
+    # ------------------------------------------------------------ 조치 검증 (fixed)
+
+    async def snapshot(self, service: str, at: datetime) -> dict[str, float | None]:
+        w = self.policy["normal"]["window_s"]
+        err = await self.source.instant(service, "error_rate", w, at)
+        p99 = await self.source.instant(service, "p99_ms", w, at)
+        return {"error_rate": err, "p99_ms": p99}
+
+    def is_normal(self, snap: dict[str, float | None]) -> bool:
+        n = self.policy["normal"]
+        return (snap["error_rate"] is not None and snap["error_rate"] <= n["max_error_rate"]
+                and snap["p99_ms"] is not None and snap["p99_ms"] <= n["max_p99_ms"])
+
+    @staticmethod
+    def is_worse(before: dict, after: dict) -> bool:
+        def up(k, slack):
+            return before[k] is not None and after[k] is not None and after[k] > before[k] * 1.2 + slack
+        return up("error_rate", 0.001) or up("p99_ms", 50)
+
+    def start_verification(
+        self, incident_id: str, service: str, action_id: str, target: str, parameters: dict,
+        t0: str, affected_services: list[str], level: int,
+    ) -> dict:
+        task = asyncio.create_task(self.verify(incident_id, service, action_id, target, parameters, t0, affected_services, level))
+        self._verifications.add(task)
+        task.add_done_callback(self._verifications.discard)
+        log.info("검증 시작 incident=%s action=%s t0=%s", incident_id, action_id, t0)
+        return {"accepted": True, "max_wait_s": self.policy["verification"]["max_wait_s"]}
+
+    async def verify(
+        self, incident_id: str, service: str, action_id: str, target: str, parameters: dict,
+        t0: str, affected_services: list[str], level: int,
+    ) -> list[dict]:
+        """t0 기준 30 · 60 · 120초에 확인. 연속 2회 정상이면 +1, 끝까지 아니면 악화 −1 / 그대로 0.
+        성공 판정 뒤 마지막 확인에서 다시 나빠지면 revised: true 로 정정한다."""
+        t0_dt = from_iso(t0)
+        before = await self.snapshot(service, t0_dt - timedelta(seconds=1))
+        checkpoints = self.policy["verification"]["checkpoints_s"]
+        normals: list[bool] = []
+        sent: list[dict] = []
+        decided = None
+        after = before
+        for off in checkpoints:
+            wait = (t0_dt + timedelta(seconds=off) - self.clock()).total_seconds()
+            if wait > 0:
+                await self.sleep(wait)
+            after = await self.snapshot(service, t0_dt + timedelta(seconds=off))
+            normals.append(self.is_normal(after))
+            if decided is None and len(normals) >= 2 and normals[-1] and normals[-2]:
+                decided = 1
+                sent.append(await self._send_verification(
+                    incident_id, service, action_id, t0, 1, off, 0.9, before, after, affected_services, False))
+        last_off = checkpoints[-1]
+        if decided is None:
+            outcome = -1 if self.is_worse(before, after) else 0
+            sent.append(await self._send_verification(
+                incident_id, service, action_id, t0, outcome, last_off, 0.7, before, after, affected_services, False))
+        elif not normals[-1]:
+            outcome = -1 if self.is_worse(before, after) else 0
+            sent.append(await self._send_verification(
+                incident_id, service, action_id, t0, outcome, last_off, 0.7, before, after, affected_services, True))
+        return sent
+
+    async def _send_verification(
+        self, incident_id, service, action_id, t0, outcome, decided_at_s, confidence, before, after,
+        affected_services, revised,
+    ) -> dict:
+        at = from_iso(t0) + timedelta(seconds=decided_at_s)
+        side = []
+        for other in affected_services:
+            if other != service and not self.is_normal(await self.snapshot(other, at)):
+                side.append(other)
+        card = make_card(
+            msg_id=self.ids.msg_id(service), type="verification", source="metric", service=service,
+            incident_id=incident_id, observed_at=at,
+            context={
+                "action_id": action_id, "t0": t0, "outcome": outcome, "decided_at_s": decided_at_s,
+                "confidence": confidence, "method": "fixed", "revised": revised,
+                "before": before, "after": after, "side_effect": side,
+            },
+        )
+        log.info("검증 결과 incident=%s action=%s outcome=%+d revised=%s", incident_id, action_id, outcome, revised)
+        await self.rca.report_verification(card)
+        return card
