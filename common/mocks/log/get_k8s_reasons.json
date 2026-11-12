@@ -1,6 +1,6 @@
 { "msg_id": "log-res-k8s-1", "reply_to": null, "type": "none", "source": "log",
   "service": "ts-order-service",
   "context": { "reasons": [
-    { "pod": "ts-order-service-7c9f-x2k", "reason": "OOMKilled", "at": "2026-11-03T05:18:42.000Z" }
+    { "pod": "ts-order-service-7c9f-x2k", "reason": "OOMKilled", "at": "2026-11-03T05:18:42.000Z", "count": 1 }
   ] },
   "evidence": [] }
