@@ -1,0 +1,123 @@
+# Trace Agent — 가상 데이터 기반 EV-12 MVP
+
+가상 Span에서 요청 경로와 서비스 간 호출을 복원하고, 구간 지연 Evidence를
+저장·조회하여 로컬 RCA로 전달한다. 실제 운영 Trace 수집은 아직 연결하지 않았다.
+
+## 현재 구현
+
+- JSON Span → CommonSpan → Request Path → 서비스 Edge → 구간별 통계.
+- 지연은 callee Span의 duration_ms를 사용한다. 네트워크 지연만의 측정값은 아니다.
+- 구간별 p95/p99, 오류 Span 수, 표본 수와 대표 trace_id를 계산한다.
+- static baseline과 비교하여 연속된 이상 구간을 확인하면 EV-12 detection을 생성한다.
+- 원본 카드를 SQLite에 저장하고, 같은 카드는 같은 msg_id/내용으로 재시도한다.
+- MCP get_evidence로 저장된 Evidence를 조회한다.
+- RCA report_evidence로 전송하고, accepted 응답을 별도 SQLite에 기록한다.
+
+config/baseline.yaml은 가상 실험용 기준선이다. 기본 정책은 표본 5개 이상,
+p95/baseline 비율 2.0 이상, 연속 2개 구간 확인이다. 실환경에서 측정한 값이나
+운영 환경에 승인된 임계값이 아니다.
+
+## 실행
+
+Python 3.11 이상과 프로젝트 의존성이 설치된 .venv를 사용한다.
+아래 PowerShell 명령은 모두 저장소 루트에서 실행한다.
+
+1. 가상 Span과 Evidence를 생성한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.demo
+```
+
+기본 데모는 구간별 카드 수 0 → 2 → 0을 출력한다. 마지막 구간의
+latency_recovered는 지연 조건의 회복이며, RCA 사건의 종료를 뜻하지 않는다.
+각 실행은 새 run과 새 Evidence ID를 생성한다.
+
+2. 별도 터미널에서 Trace 조회 서버를 실행한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.server
+```
+
+주소는 http://127.0.0.1:8103/mcp 이다. 서버는 시작 시 latest.json이 가리키는
+완료된 run을 선택한다. 새 데모를 생성한 뒤에는 서버를 재시작한다.
+
+3. 다른 터미널에서 조회한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.client
+.\.venv\Scripts\python.exe -m trace_agent.client --service ts-payment-service
+```
+
+기본 데모의 p95/baseline은 Order 639/85ms, Payment 529/95ms이다.
+ID는 실행 횟수에 따라 달라진다. 전체 응답은 --json 옵션으로 확인한다.
+
+4. 별도 터미널에서 저장소에 포함된 RCA 서버를 실행한다.
+
+```powershell
+.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'agents/rca'); from rca.server import mcp; mcp.run(transport='streamable-http')"
+```
+
+5. 다른 터미널에서 저장된 카드를 전송하고 같은 명령을 다시 실행한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.reporter
+.\.venv\Scripts\python.exe -m trace_agent.reporter
+```
+
+처음에는 수신 확인, 다시 실행하면 기존 수신 확인/시도 0회가 출력된다.
+RCA가 accepted=true, level=0, incident_id=null을 반환해도 수신 성공이다.
+Trace의 지연 Evidence만으로는 새 장애를 열거나 품질 단계를 올리지 않는다.
+
+## MCP 조회 계약
+
+현재 등록된 도구는 get_evidence 한 개이다. 입력은 봉투가 아닌 평면 인자이다.
+
+- 필수: service, from, to. 시간은 시간대가 있는 ISO 8601이며 밀리초 단위이다.
+- 선택: incident_id, top_n(기본 5), msg_id(응답 reply_to 연결용).
+- 응답: 공통 봉투, source=trace, type=none, evidence=[...].
+- service는 호출하는 쪽(caller) 서비스이다.
+- 분석 구간은 [from, to)이며, 조회 구간과 겹치는 Evidence를 반환한다.
+- 순위는 p95/baseline 비율 내림차순이다. 원래 Evidence의 window를 보존한다.
+- 결과가 없으면 context.status=no_evidence이다. 정상 상태라는 판정은 아니다.
+- 조회는 저장된 결과를 읽으며, 분석기를 다시 실행하지 않는다.
+
+## 저장 데이터와 재시도
+
+data/trace-demo/latest.json은 가장 최근에 완료된 run을 가리킨다.
+각 runs/<run_id>/에는 spans.json, baseline.json, evidence.sqlite3,
+manifest.json이 생성된다. RCA 전송 후에는 rca-receipts.sqlite3도 생성된다.
+trace_ids.json은 demo 실행 간 ID 순번을 이어간다. 데모 생성은 한 번에 하나씩 실행한다.
+data/는 기존 .gitignore로 제외된다.
+
+전송은 기본 1초 제한으로 최대 2회 시도한다. --timeout으로 조절할 수 있으며
+한 번의 상한은 10초이다. 수신 확인 기록은 대상 URL과 msg_id별로 관리한다.
+incident_id가 없는 수신 성공도 기록하므로, 장애 미연결과 미전송을 구분한다.
+명시적 거절은 rejected, 재시도 후 확인 실패는 unknown으로 표시한다.
+
+## 검증
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pytest agents/rca -q
+```
+
+현재 구현에서 각각 242개, 30개 통과를 확인했다. 별도 RCA 테스트 실행 시
+pytest-asyncio 기본 scope와 MCP 구형 클라이언트 이름의 폐기 예정 경고가 발생한다.
+RCA 클라이언트 코드의 Trace get_evidence 호출도 두 서비스에서 확인했다.
+
+## 현재 한계와 팀 통합 확인 사항
+
+- 실제 OTel/Tempo 등 Backend 수집과 자동 주기 실행은 후속 작업이다.
+- 분석기 확인 상태와 구간 커서는 메모리에 있다. 재시작 후 구간 재분석 중복 방지를
+  보장하지 않는다. 회복 후 재발까지 포함한 Edge별 RCA 응답 대기 제어도 후속이다.
+- 수신 기록은 과거 accepted 응답을 뜻한다. RCA 현재 구현은 메모리 저장이므로
+  RCA 재시작 후 보관을 보장하지 않는다. 새 수신 실험은 새 데모로 진행한다.
+- Metric 연동 전이므로 현재 metric_context는 null이다. EV-13/EV-17과
+  check_trace_ids/get_incident_summary는 아직 구현하지 않았다.
+- Action Impact의 Trace 담당 여부는 결정 대기이며, 이 MVP에 포함하지 않는다.
+- RCA 혼합 입력 점검: Metric burn_rate 1h=15로 Level 3을 만든 뒤 같은 서비스의
+  서로 다른 Edge(A→B, A→C) Trace detection 두 장을 보내면 동일 incident의 단계가
+  3 → 3 → 0이 된다.
+  RCA의 매 카드 단계 재계산에서 빈 burn_rate가 낮은 입력으로 처리되는 동작이다.
+  Metric·Trace 혼합 통합 전에 RCA의 단계 입력 유지 방식을 확인해야 한다.
+  확인 위치는 agents/rca/rca/server.py의 _judge와 incidents.py의 attach_or_open이다.
