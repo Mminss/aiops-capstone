@@ -92,7 +92,7 @@ def response(result):
 async def test_http_mcp_tool_schema_and_evidence_response(live_server):
     async with connect(live_server) as (session, manifest):
         listed = await session.list_tools()
-        assert {tool.name for tool in listed.tools} == {"get_evidence", "check_trace_ids"}
+        assert {tool.name for tool in listed.tools} == {"get_evidence", "check_trace_ids", "get_incident_summary"}
         properties = next(tool for tool in listed.tools if tool.name == "get_evidence").inputSchema["properties"]
         assert "from" in properties
         assert "from_" not in properties

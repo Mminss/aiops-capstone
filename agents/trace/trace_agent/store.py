@@ -17,9 +17,10 @@ def _utc_ms(value: datetime | str) -> str:
         value = datetime.fromisoformat(value)
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("시간대가 있는 시각이 필요합니다")
+    value = value.astimezone(timezone.utc)
     if value.microsecond % 1000:
         raise ValueError("시각 경계는 밀리초 단위여야 합니다")
-    return value.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _check_incident_id(value: str) -> None:
@@ -149,3 +150,21 @@ class SQLiteEvidenceStore:
                 parameters,
             ).fetchall()
         return [json.loads(row[0])["evidence"][0] for row in rows]
+
+    def get_summary_records(self, service, from_ts, to_ts, incident_id):
+        """Read confirmed and unbound records, keeping their association explicit."""
+        start, end = _utc_ms(from_ts), _utc_ms(to_ts)
+        _check_incident_id(incident_id)
+        if start >= end:
+            raise ValueError("Summary window must be increasing")
+        if not isinstance(service, str) or not service or any(c.isspace() for c in service):
+            raise ValueError("A service without whitespace is required")
+        with self._connect() as connection:
+            rows = connection.execute("""
+                SELECT msg_id, bound_incident_id, card_json FROM trace_cards
+                WHERE service = ? AND window_from < ? AND window_to > ?
+                  AND (bound_incident_id = ? OR bound_incident_id IS NULL)
+                ORDER BY window_from, evidence_id
+            """, (service, end, start, incident_id)).fetchall()
+        return [{"msg_id": row[0], "bound_incident_id": row[1],
+                 "evidence": json.loads(row[2])["evidence"][0]} for row in rows]

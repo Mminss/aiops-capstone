@@ -14,6 +14,7 @@ from pydantic import Field
 from .adapter import MockTraceAdapter
 from .lookup import TraceIdLookup, validate_lookup_args
 from .store import SQLiteEvidenceStore
+from .summary import summarize_incident, validate_summary_args
 
 
 class TraceQueryService:
@@ -33,16 +34,43 @@ class TraceQueryService:
         self._source_path = manifest.get("source_path")
         self._msg_ids = manifest.get("msg_ids")
         self._lookup = None
+        self._spans = None
+        self._span_window = {"from": manifest.get("query_from"), "to": manifest.get("query_to")}
+
+    def _load_spans(self):
+        if self._spans is None:
+            if not isinstance(self._source_path, str) or not self._source_path:
+                raise ValueError("Selected run has no Span snapshot")
+            self._spans = MockTraceAdapter(self._source_path).load_spans()
+        return self._spans
+
+    def get_incident_summary(self, incident_id, service, from_ts, to_ts, *, msg_id=None):
+        validate_summary_args(incident_id, service, from_ts, to_ts)
+        records = self.store.get_summary_records(service, from_ts, to_ts, incident_id)
+        try:
+            spans = self._load_spans()
+        except (OSError, ValueError):
+            spans = None
+        status, data = summarize_incident(spans, records, incident_id, service, from_ts, to_ts)
+        return make_card(
+            msg_id=f"tr-res-{uuid4().hex}", reply_to=msg_id,
+            type="none", source="trace", service=service,
+            incident_id=incident_id, observed_at=now_utc(),
+            context={
+                "status": status, "data_mode": "synthetic_replay", "run_id": self.run_id,
+                "scope": "selected_run_service_window", "available_span_window": dict(self._span_window),
+                "span_filter": "requested_service_start", "path_scope": "full_observed_trace",
+                "data": data,
+            }, evidence=[],
+        )
 
     def check_trace_ids(self, trace_ids, service, *, msg_id=None, incident_id=None):
         validate_lookup_args(trace_ids, service)
         if self._lookup is None:
-            if not isinstance(self._source_path, str) or not self._source_path:
-                raise ValueError("Selected run has no Span snapshot")
             if (not isinstance(self._msg_ids, list)
                     or any(not isinstance(value, str) or not value for value in self._msg_ids)):
                 raise ValueError("Selected run has no valid card references")
-            spans = MockTraceAdapter(self._source_path).load_spans()
+            spans = self._load_spans()
             evidence = []
             for value in self._msg_ids:
                 card = self.store.get_card(value)
@@ -86,7 +114,18 @@ class TraceQueryService:
 
 def build_server(query: TraceQueryService, host="127.0.0.1", port=8103) -> FastMCP:
     mcp = FastMCP("trace", host=host, port=port, stateless_http=True,
-                  instructions="저장된 EV-12 및 선택한 데모의 Trace ID 조회. 조회는 분석 상태를 변경하지 않는다.")
+                  instructions="저장된 EV-12, Trace ID, 사건 요약 조회. 조회는 분석 상태를 변경하지 않는다.")
+
+    @mcp.tool(name="get_incident_summary", description="선택한 샘플의 서비스/구간 요약. 사건 확정 근거와 미연결 근거를 구분한다.")
+    @from_alias
+    async def get_incident_summary(
+        incident_id: Annotated[str, Field(strict=True, pattern=r"^INC-\d{8}-\d{3}$")],
+        service: Annotated[str, Field(strict=True, min_length=1, pattern=r"^\S+$")],
+        from_: Annotated[str, Field(alias="from")],
+        to: str,
+        msg_id: Annotated[str | None, Field(strict=True, min_length=1, pattern=r"^\S+$")] = None,
+    ) -> dict[str, Any]:
+        return query.get_incident_summary(incident_id, service, from_, to, msg_id=msg_id)
 
     @mcp.tool(name="check_trace_ids", description="선택한 샘플의 Trace ID 최대 20개 조회. 미조회는 정상 판정이 아니다.")
     async def check_trace_ids(

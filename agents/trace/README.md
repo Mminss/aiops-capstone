@@ -105,7 +105,7 @@ incident_id가 없는 수신 성공도 기록하므로, 장애 미연결과 미�
 .\.venv\Scripts\python.exe -m pytest agents/rca -q
 ```
 
-Metric Context와 Trace ID 조회를 추가한 구현에서 루트 테스트 344개 통과를 확인했다.
+사건 요약 조회까지 추가한 구현에서 루트 테스트 381개 통과를 확인했다.
 RCA 코드는 이번 변경에 포함되지 않았으며, 이전 별도 검사에서 30개 통과를 확인했다. 별도 RCA 테스트 실행 시
 pytest-asyncio 기본 scope와 MCP 구형 클라이언트 이름의 폐기 예정 경고가 발생한다.
 RCA 클라이언트 코드의 Trace get_evidence 호출도 두 서비스에서 확인했다.
@@ -125,8 +125,8 @@ check_action_impact/report_feedback은 1차 Trace 도구로 광고하지 않는�
 - 수신 기록은 과거 accepted 응답을 뜻한다. RCA 현재 구현은 메모리 저장이므로
   RCA 재시작 후 보관을 보장하지 않는다. 새 수신 실험은 새 데모로 진행한다.
 - Metric 연동 옵션을 생략하거나 조회를 확인할 수 없으면 metric_context는 null이다.
-  EV-13/EV-17과 get_incident_summary는 아직 구현하지 않았다.
-  check_trace_ids는 선택한 데모 샘플에서 동작하며 실제 Log/Backend 연동은 후속이다.
+  EV-13/EV-17은 아직 구현하지 않았다. Trace ID와 사건 요약은 선택한 데모 샘플에서
+  동작하며 실제 Backend 및 다른 에이전트의 호출 연결은 후속이다.
 - Action Impact의 Trace 담당 여부는 결정 대기이며, 이 MVP에 포함하지 않는다.
 - RCA 혼합 입력 점검: Metric burn_rate 1h=15로 Level 3을 만든 뒤 같은 서비스의
   서로 다른 Edge(A→B, A→C) Trace detection 두 장을 보내면 동일 incident의 단계가
@@ -158,7 +158,8 @@ Trace Span과 현재 로컬 Metric Fake 서버의 값은 가상 데이터이다.
 
 ## Log 연계용 Trace ID 조회
 
-Trace MCP의 실제 도구 이름은 get_evidence와 check_trace_ids이다. 후자는 인자로
+Trace MCP의 실제 도구 이름은 get_evidence, check_trace_ids, get_incident_summary이다.
+check_trace_ids는 인자로
 trace_ids(1~20개), service, 선택적인 msg_id/incident_id를 받는다. 입력은 봉투로 감싸지 않는다.
 응답은 공통 봉투 type=none/source=trace이며, 결과는 context.results에 있고 evidence는 빈 배열이다.
 reply_to와 incident_id는 요청과 연결한다. 현재 Log 코드를 변경하거나 RCA에 카드를 전송하지 않는다.
@@ -180,3 +181,40 @@ reply_to와 incident_id는 요청과 연결한다. 현재 Log 코드를 변경�
 - 중복 입력도 입력 순서대로 응답하며 최대 개수는 중복을 포함해 검사한다.
 
 추가 테스트: python -m pytest tests/test_trace_lookup.py -q
+
+## 사건 종료 요약 조회
+
+get_incident_summary는 incident_id, service, from, to와 선택적인 msg_id를 인자로 받는다.
+입력은 봉투로 감싸지 않으며, 응답은 공통 봉투 type=none/source=trace이다.
+incident_id/reply_to는 요청에 대응하고, 구조화 요약은 context.data에 있다.
+
+- dependency: 관측된 서비스 호출 관계와 호출/Trace/오류 Span 수.
+- request_path: 분기별 서비스 경로, 관측 횟수, 대표 Trace ID와 누락된 부모 참조.
+- evidence_summary: RCA 응답으로 해당 사건에 연결된 요청 서비스의 EV-12 요약.
+- unbound_evidence_summary: 같은 서비스/시간 범위에 있지만 아직 사건 연결이
+  확인되지 않은 근거. 조회 인자의 incident_id만으로 사건 소유를 확정하지 않는다.
+- representative_trace_ids: 저장 근거와 관측 경로의 대표 참조. 사건 소유나
+  Backend에서의 현재 조회 가능성을 보장하는 값은 아니다.
+
+association_status는 confirmed/mixed/unconfirmed/no_evidence로 연결 상태를 표시한다.
+원래 카드의 incident_id 힌트가 아닌 저장소의 bound_incident_id를 사용하고,
+다른 사건에 연결된 카드는 제외한다. 사건 연결은 조회마다 새로 읽으며 조회가 연결을 변경하지 않는다.
+
+선택한 run의 자료를 요청 서비스와 [from,to)로 제한한다. from/to는 시간대가 있는
+밀리초 경계이며 UTC로 정규화한다. 요청 서비스 Span의 시작 시각으로 Trace를 고르고,
+경로는 그 Trace에서 관측된 전체 경로를 보존한다. 호출 횟수는 구간 안에 시작한 Edge만 센다.
+서비스 관계/경로는 해당 시간 범위의 관측 맥락이며 그 자체로 사건 소유를 확정하지 않는다.
+저장 EV-12의 window와 집계값은 조회 구간으로 잘라 재계산하지 않는다.
+
+Span 자료를 읽지 못해도 저장된 근거가 있으면 status=partial로 반환한다.
+근거도 없으면 unavailable, 유효한 샘플에 일치 자료가 없으면 no_data이다.
+이는 정상 판정이 아니다. context의 run_id/scope/available_span_window와
+data의 span_status/counts를 함께 확인한다. 최초에 읽은 Span 스냅샷은 서버 메모리에 보존한다.
+
+관계/경로 종류/각 근거 목록은 최대 50개, 전체 대표 Trace ID는 최대 20개이다.
+counts는 제한 전 관측 수이고 truncated는 목록 생략 여부이다. 경로별 대표 Trace ID는
+최대 3개, 누락 부모 참조는 최대 20개이며 전체 누락 수를 별도로 남긴다.
+Raw Span 전체, 조치 결과, 원인 확정, 위험 판정은 요약에 포함하지 않는다.
+카드 생성, 재탐지, Evidence 번호 증가, RCA 전송도 수행하지 않는다.
+
+추가 테스트: python -m pytest tests/test_trace_summary.py -q
