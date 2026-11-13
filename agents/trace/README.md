@@ -105,7 +105,8 @@ incident_id가 없는 수신 성공도 기록하므로, 장애 미연결과 미�
 .\.venv\Scripts\python.exe -m pytest agents/rca -q
 ```
 
-Metric Context 자동 첨부를 추가한 구현에서 각각 306개, 30개 통과를 확인했다. 별도 RCA 테스트 실행 시
+Metric Context와 Trace ID 조회를 추가한 구현에서 루트 테스트 344개 통과를 확인했다.
+RCA 코드는 이번 변경에 포함되지 않았으며, 이전 별도 검사에서 30개 통과를 확인했다. 별도 RCA 테스트 실행 시
 pytest-asyncio 기본 scope와 MCP 구형 클라이언트 이름의 폐기 예정 경고가 발생한다.
 RCA 클라이언트 코드의 Trace get_evidence 호출도 두 서비스에서 확인했다.
 
@@ -124,7 +125,8 @@ check_action_impact/report_feedback은 1차 Trace 도구로 광고하지 않는�
 - 수신 기록은 과거 accepted 응답을 뜻한다. RCA 현재 구현은 메모리 저장이므로
   RCA 재시작 후 보관을 보장하지 않는다. 새 수신 실험은 새 데모로 진행한다.
 - Metric 연동 옵션을 생략하거나 조회를 확인할 수 없으면 metric_context는 null이다.
-  EV-13/EV-17과 check_trace_ids/get_incident_summary는 아직 구현하지 않았다.
+  EV-13/EV-17과 get_incident_summary는 아직 구현하지 않았다.
+  check_trace_ids는 선택한 데모 샘플에서 동작하며 실제 Log/Backend 연동은 후속이다.
 - Action Impact의 Trace 담당 여부는 결정 대기이며, 이 MVP에 포함하지 않는다.
 - RCA 혼합 입력 점검: Metric burn_rate 1h=15로 Level 3을 만든 뒤 같은 서비스의
   서로 다른 Edge(A→B, A→C) Trace detection 두 장을 보내면 동일 incident의 단계가
@@ -153,3 +155,28 @@ EV-12 생성 전에 첨부한다. Metric 서버 주소는 --metric-url로 지정
 - 새 demo 실행 후 Trace 조회 서버를 재시작하면 새 run의 Context를 조회할 수 있다.
 
 Trace Span과 현재 로컬 Metric Fake 서버의 값은 가상 데이터이다. 실제 환경 연결은 별도이다.
+
+## Log 연계용 Trace ID 조회
+
+Trace MCP의 실제 도구 이름은 get_evidence와 check_trace_ids이다. 후자는 인자로
+trace_ids(1~20개), service, 선택적인 msg_id/incident_id를 받는다. 입력은 봉투로 감싸지 않는다.
+응답은 공통 봉투 type=none/source=trace이며, 결과는 context.results에 있고 evidence는 빈 배열이다.
+reply_to와 incident_id는 요청과 연결한다. 현재 Log 코드를 변경하거나 RCA에 카드를 전송하지 않는다.
+
+- 조회 범위는 서버 시작 시 선택한 데모 run의 Span 파일과 저장된 EV-12이다.
+  최신 데모를 선택하려면 Trace 서버를 재시작한다. 최초 조회에 읽은 샘플은 메모리에 보존한다.
+- 해당 service의 Span이 있는 Trace만 found=true이다. 선택한 샘플에 없으면
+  trace_id/found=false만 반환한다. 파일 없음·파싱 실패는 도구 오류이며 정상이나 미조회로 숨기지 않는다.
+- span_status는 요청한 서비스에 속한 Span의 ERROR > UNSET > OK 순서로 요약한다.
+  다른 서비스의 오류를 요청 서비스 오류로 바꾸지 않는다. OK도 지연 정상 판정을 뜻하지 않는다.
+- request_paths는 관측된 분기 경로 전체이다. request_path는 서비스 수가 가장 많은 경로이며
+  동률이면 서비스/Span ID 순서로 정한 대표 경로이다. 복수 경로는 대표 여부를 표시한다.
+  누락된 부모는 missing_parent_span_ids에 남기며 전체 Trace 수집 완료를 보장하지 않는다.
+- anomalous_edges는 그 Trace의 관련 경로에 실제 존재하고 호출 시각이 저장된 EV-12의
+  [from,to)와 겹치는 구간만 반환한다. p95는 단일 요청 시간이 아닌 해당 Edge/분석 구간의
+  집계값이다. window와 evidence_id를 함께 제공하며, 비대표 Trace도 같은 구간이면 조회된다.
+- anomalous_edges=[]는 일치하는 저장 Evidence가 없다는 뜻이다. 조회로 재분석하거나
+  EV-12를 생성하지 않는다. 카드/증거 번호, 분석 상태, RCA 수신 기록을 갱신하지 않는다.
+- 중복 입력도 입력 순서대로 응답하며 최대 개수는 중복을 포함해 검사한다.
+
+추가 테스트: python -m pytest tests/test_trace_lookup.py -q

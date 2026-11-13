@@ -11,6 +11,8 @@ from aiops_common.mcp_util import from_alias
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
+from .adapter import MockTraceAdapter
+from .lookup import TraceIdLookup, validate_lookup_args
 from .store import SQLiteEvidenceStore
 
 
@@ -28,6 +30,38 @@ class TraceQueryService:
             raise ValueError("데모 run_id가 필요합니다")
         self.run_id = manifest["run_id"]
         self.store = SQLiteEvidenceStore(database)
+        self._source_path = manifest.get("source_path")
+        self._msg_ids = manifest.get("msg_ids")
+        self._lookup = None
+
+    def check_trace_ids(self, trace_ids, service, *, msg_id=None, incident_id=None):
+        validate_lookup_args(trace_ids, service)
+        if self._lookup is None:
+            if not isinstance(self._source_path, str) or not self._source_path:
+                raise ValueError("Selected run has no Span snapshot")
+            if (not isinstance(self._msg_ids, list)
+                    or any(not isinstance(value, str) or not value for value in self._msg_ids)):
+                raise ValueError("Selected run has no valid card references")
+            spans = MockTraceAdapter(self._source_path).load_spans()
+            evidence = []
+            for value in self._msg_ids:
+                card = self.store.get_card(value)
+                if card is None:
+                    raise ValueError("Selected run references a missing card")
+                evidence.extend(card["evidence"])
+            self._lookup = TraceIdLookup(spans, evidence)
+        return make_card(
+            msg_id=f"tr-res-{uuid4().hex}", reply_to=msg_id,
+            type="none", source="trace", service=service,
+            incident_id=incident_id, observed_at=now_utc(),
+            context={
+                "status": "trace_lookup", "data_mode": "synthetic_replay",
+                "run_id": self.run_id, "scope": "selected_run_snapshot",
+                "span_status_scope": "requested_service",
+                "anomaly_scope": "stored_ev12_windows",
+                "results": self._lookup.check_trace_ids(trace_ids, service),
+            }, evidence=[],
+        )
 
     def get_evidence(
         self, service: str, from_ts: str, to_ts: str,
@@ -52,7 +86,17 @@ class TraceQueryService:
 
 def build_server(query: TraceQueryService, host="127.0.0.1", port=8103) -> FastMCP:
     mcp = FastMCP("trace", host=host, port=port, stateless_http=True,
-                  instructions="저장된 EV-12 조회. 분석 구간이 겹치는 Evidence를 p95 비율순으로 반환.")
+                  instructions="저장된 EV-12 및 선택한 데모의 Trace ID 조회. 조회는 분석 상태를 변경하지 않는다.")
+
+    @mcp.tool(name="check_trace_ids", description="선택한 샘플의 Trace ID 최대 20개 조회. 미조회는 정상 판정이 아니다.")
+    async def check_trace_ids(
+        trace_ids: Annotated[list[Annotated[str, Field(strict=True, min_length=1, pattern=r"^\S+$")]],
+                             Field(strict=True, min_length=1, max_length=20)],
+        service: Annotated[str, Field(strict=True, min_length=1, pattern=r"^\S+$")],
+        msg_id: Annotated[str | None, Field(strict=True, min_length=1, pattern=r"^\S+$")] = None,
+        incident_id: Annotated[str | None, Field(pattern=r"^INC-\d{8}-\d{3}$")] = None,
+    ) -> dict[str, Any]:
+        return query.check_trace_ids(trace_ids, service, msg_id=msg_id, incident_id=incident_id)
 
     @mcp.tool(name="get_evidence", description="저장된 EV-12 상위 N개. 각 Evidence의 원래 window를 보존한다.")
     @from_alias
