@@ -1,6 +1,7 @@
 """가상 요청을 생성해 Trace 분석과 Evidence 조회를 실행한다."""
 
 import argparse
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from .adapter import MockTraceAdapter
 from .agent import TraceAgent
 from .baseline import load_baseline_settings
 from .evidence import TraceCardBuilder
+from .metric import MetricContextClient
 from .store import SQLiteEvidenceStore
 
 
@@ -47,7 +49,7 @@ def make_demo_spans(start, window_count, requests_per_window):
     return rows
 
 
-def run_demo(data_dir, baseline_path, now=None):
+def run_demo(data_dir, baseline_path, now=None, *, metric_client=None):
     now = now_utc() if now is None else now
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("데모 시각에는 시간대가 필요합니다")
@@ -72,11 +74,19 @@ def run_demo(data_dir, baseline_path, now=None):
     store = SQLiteEvidenceStore(database_path)
     builder = TraceCardBuilder(IdGen("trace", ids_path), clock=lambda: now)
     agent = TraceAgent(MockTraceAdapter(source_path), settings, builder, store)
+    if metric_client is None:
+        results = [agent.process_window(start + WINDOW * i, start + WINDOW * (i + 1)) for i in range(count)]
+    else:
+        async def analyze():
+            return [await agent.process_window_with_metrics(
+                start + WINDOW * i, start + WINDOW * (i + 1), metric_client,
+            ) for i in range(count)]
+
+        results = asyncio.run(analyze())
     windows = []
     msg_ids = []
-    for index in range(count):
-        left = start + WINDOW * index
-        result = agent.process_window(left, left + WINDOW)
+    metric_cards = 0
+    for result in results:
         windows.append({
             "from": to_iso(result.from_ts), "to": to_iso(result.to_ts),
             "sample_counts": [stats.sample_count for stats in result.stats],
@@ -84,6 +94,7 @@ def run_demo(data_dir, baseline_path, now=None):
             "events": sorted({r.event for r in result.detections if r.event != "none"}),
         })
         msg_ids.extend(card["msg_id"] for card in result.cards)
+        metric_cards += sum(card["evidence"][0]["data"]["metric_context"] is not None for card in result.cards)
 
     manifest = {
         "mode": "synthetic_replay", "run_id": run_id,
@@ -92,6 +103,7 @@ def run_demo(data_dir, baseline_path, now=None):
         "ids_path": str(ids_path), "config_version": settings.version,
         "query_from": to_iso(start), "query_to": to_iso(end),
         "windows": windows, "msg_ids": msg_ids,
+        "metric_context_requested": metric_client is not None, "metric_context_cards": metric_cards,
     }
     text = json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False)
     (folder / "manifest.json").write_text(text, encoding="utf-8")
@@ -107,9 +119,11 @@ def main(argv=None):
     parser.add_argument("--baseline", type=Path,
                         default=Path("agents/trace/config/baseline.yaml"))
     parser.add_argument("--show-cards", action="store_true")
+    parser.add_argument("--metric-url", help="Metric MCP 주소. 지정하면 EV-12에 자원 Context를 첨부")
     args = parser.parse_args(argv)
     try:
-        manifest = run_demo(args.data_dir, args.baseline)
+        metric = MetricContextClient(args.metric_url) if args.metric_url else None
+        manifest = run_demo(args.data_dir, args.baseline, metric_client=metric)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Trace 데모 실패: {exc}\n")
 
@@ -119,6 +133,8 @@ def main(argv=None):
         print(f"구간 {number}: 표본 {window['sample_counts']}, "
               f"생성 카드 {window['new_cards']}개, 이벤트 {events}")
     print(f"총 생성 카드: {len(manifest['msg_ids'])}개")
+    if args.metric_url:
+        print(f"Metric Context: {manifest['metric_context_cards']}/{len(manifest['msg_ids'])}개 카드")
     store = SQLiteEvidenceStore(manifest["database_path"])
     for service in (ORDER, PAYMENT):
         items = store.get_evidence(service, manifest["query_from"], manifest["query_to"])
@@ -127,6 +143,13 @@ def main(argv=None):
             data = item["data"]
             print(f"  {item['id']}: p95={data['p95_ms']:g}ms, "
                   f"baseline={data['baseline']['p95_ms']:g}ms")
+            if args.metric_url:
+                context = data["metric_context"]
+                if context is None:
+                    print("    Metric Context: 확인 불가")
+                else:
+                    print(f"    Metric[{context['service']}]: CPU={context.get('cpu_cores')} cores, "
+                          f"Memory={context.get('mem_mib')} MiB, Job Type={context.get('job_type')}")
     print(f"실행 정보: {args.data_dir.resolve() / 'latest.json'}")
     if args.show_cards:
         for msg_id in manifest["msg_ids"]:
@@ -134,4 +157,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nTrace 데모를 중단했습니다.")

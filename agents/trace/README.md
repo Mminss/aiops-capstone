@@ -105,7 +105,7 @@ incident_id가 없는 수신 성공도 기록하므로, 장애 미연결과 미�
 .\.venv\Scripts\python.exe -m pytest agents/rca -q
 ```
 
-11/9 회의 규칙 회귀 검사를 추가한 구현에서 각각 260개, 30개 통과를 확인했다. 별도 RCA 테스트 실행 시
+Metric Context 자동 첨부를 추가한 구현에서 각각 306개, 30개 통과를 확인했다. 별도 RCA 테스트 실행 시
 pytest-asyncio 기본 scope와 MCP 구형 클라이언트 이름의 폐기 예정 경고가 발생한다.
 RCA 클라이언트 코드의 Trace get_evidence 호출도 두 서비스에서 확인했다.
 
@@ -123,8 +123,8 @@ check_action_impact/report_feedback은 1차 Trace 도구로 광고하지 않는�
   보장하지 않는다. 회복 후 재발까지 포함한 Edge별 RCA 응답 대기 제어도 후속이다.
 - 수신 기록은 과거 accepted 응답을 뜻한다. RCA 현재 구현은 메모리 저장이므로
   RCA 재시작 후 보관을 보장하지 않는다. 새 수신 실험은 새 데모로 진행한다.
-- Metric 연동 전이므로 현재 metric_context는 null이다. EV-13/EV-17과
-  check_trace_ids/get_incident_summary는 아직 구현하지 않았다.
+- Metric 연동 옵션을 생략하거나 조회를 확인할 수 없으면 metric_context는 null이다.
+  EV-13/EV-17과 check_trace_ids/get_incident_summary는 아직 구현하지 않았다.
 - Action Impact의 Trace 담당 여부는 결정 대기이며, 이 MVP에 포함하지 않는다.
 - RCA 혼합 입력 점검: Metric burn_rate 1h=15로 Level 3을 만든 뒤 같은 서비스의
   서로 다른 Edge(A→B, A→C) Trace detection 두 장을 보내면 동일 incident의 단계가
@@ -132,3 +132,24 @@ check_action_impact/report_feedback은 1차 Trace 도구로 광고하지 않는�
   RCA의 매 카드 단계 재계산에서 빈 burn_rate가 낮은 입력으로 처리되는 동작이다.
   Metric·Trace 혼합 통합 전에 RCA의 단계 입력 유지 방식을 확인해야 한다.
   확인 위치는 agents/rca/rca/server.py의 _judge와 incidents.py의 attach_or_open이다.
+
+## Metric Context 자동 첨부
+
+Metric MCP가 실행 중일 때 아래 옵션으로 같은 분석 구간의 CPU·Memory·Job Type을
+EV-12 생성 전에 첨부한다. Metric 서버 주소는 --metric-url로 지정한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.demo --metric-url http://127.0.0.1:8101/mcp
+```
+
+- 새 EV-12가 생길 때 호출자(caller) 서비스별로 한 번 조회한다.
+- 시계열과 결측을 보존하고 요약값은 같은 시각의 마지막 5초 샘플을 사용한다.
+- Metric 서비스와 분석 구간을 확인하고, 시계열·Job Type 확인 실패를 정상으로 단정하지 않는다.
+- 서비스별 조회는 병렬이며 최대 10초로 제한된다. 실패한 Context는 null로 두고 EV-12를 생성한다.
+- 저장 재시도에는 최초 카드/ID/Metric 값을 그대로 쓰며 조회를 반복하지 않는다.
+- 분석기 인스턴스는 한 번에 한 구간을 처리한다. 취소된 분석은 구간 상태를 확정하지 않는다.
+- run_demo는 동기식 CLI/테스트용이다. 비동기 실행 루프에서는
+  TraceAgent.process_window_with_metrics(from_ts, to_ts, metric_client)를 사용한다.
+- 새 demo 실행 후 Trace 조회 서버를 재시작하면 새 run의 Context를 조회할 수 있다.
+
+Trace Span과 현재 로컬 Metric Fake 서버의 값은 가상 데이터이다. 실제 환경 연결은 별도이다.

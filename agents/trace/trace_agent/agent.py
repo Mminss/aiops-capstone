@@ -1,9 +1,14 @@
 """Span 입력부터 EV-12 저장까지 한 분석 구간을 처리한다."""
 
+import asyncio
+import json
+import logging
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Protocol
+
+from aiops_common.envelope import to_iso
 
 from .aggregation import EdgeStats, aggregate_edges
 from .baseline import BaselineSettings
@@ -14,8 +19,16 @@ from .store import SQLiteEvidenceStore
 from .topology import build_topology
 
 
+log = logging.getLogger(__name__)
+METRIC_TIMEOUT_S = 10.0
+
+
 class SpanSource(Protocol):
     def load_spans(self) -> list[CommonSpan]: ...
+
+
+class MetricContextSource(Protocol):
+    async def get_context(self, service: str, from_ts: datetime, to_ts: datetime) -> dict | None: ...
 
 
 @dataclass(frozen=True)
@@ -55,8 +68,70 @@ class TraceAgent:
         self._store = store
         self._last: WindowResult | None = None
         self._pending: _PendingWindow | None = None
+        self._busy = False
 
     def process_window(self, from_ts: datetime, to_ts: datetime) -> WindowResult:
+        self._enter()
+        try:
+            prepared = self._prepare_window(from_ts, to_ts)
+            return prepared if isinstance(prepared, WindowResult) else self._build_and_save(prepared, {})
+        finally:
+            self._busy = False
+
+    async def process_window_with_metrics(
+        self, from_ts: datetime, to_ts: datetime, metric: MetricContextSource,
+    ) -> WindowResult:
+        self._enter()
+        try:
+            prepared = self._prepare_window(from_ts, to_ts)
+            if isinstance(prepared, WindowResult):
+                return prepared
+            result = prepared.result
+            services = sorted({
+                item.assessment.stats.caller for item in result.detections
+                if item.event == "latency_started" and not item.duplicate_window
+            })
+            tasks = [asyncio.create_task(self._read_metric(metric, service, result.from_ts, result.to_ts))
+                     for service in services]
+            try:
+                contexts = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done() and not task.cancelling():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return self._build_and_save(prepared, dict(zip(services, contexts)))
+        finally:
+            self._busy = False
+
+    def _enter(self):
+        if self._busy:
+            raise RuntimeError("다른 분석 구간을 처리 중입니다")
+        self._busy = True
+
+    async def _read_metric(self, metric, service, start, end):
+        try:
+            async with asyncio.timeout(METRIC_TIMEOUT_S):
+                context = await metric.get_context(service, start, end)
+            if context is None:
+                return None
+            if not isinstance(context, dict) or context.get("service") != service:
+                raise ValueError("Metric Context 서비스가 분석 서비스와 다릅니다")
+            window = context.get("window")
+            if not isinstance(window, dict):
+                raise ValueError("Metric Context 분석 구간이 필요합니다")
+            left = _window_time(datetime.fromisoformat(window["from"]))
+            right = _window_time(datetime.fromisoformat(window["to"]))
+            if (left, right) != (start, end):
+                raise ValueError("Metric Context 구간이 Trace 분석 구간과 다릅니다")
+            snapshot = json.loads(json.dumps(context, ensure_ascii=False, allow_nan=False))
+            snapshot["window"] = {"from": to_iso(start), "to": to_iso(end)}
+            return snapshot
+        except Exception as exc:
+            log.warning("Metric Context 확인 불가 service=%s: %s", service, exc)
+            return None
+
+    def _prepare_window(self, from_ts, to_ts):
         start, end = _window_time(from_ts), _window_time(to_ts)
         if start >= end:
             raise ValueError("분석 구간의 종료는 시작보다 뒤여야 합니다")
@@ -81,14 +156,20 @@ class TraceAgent:
         stats = tuple(aggregate_edges(topology.edge_observations, start, end))
         staged = self._tracker.fork()
         detections = tuple(staged.update(item) for item in stats)
+        return _PendingWindow(staged, WindowResult(start, end, stats, detections, ()))
+
+    def _build_and_save(self, prepared, contexts):
         cards = []
-        for detection in detections:
-            card = self._builder.build_detection(detection)
+        for detection in prepared.result.detections:
+            context = contexts.get(detection.assessment.stats.caller)
+            if context is None:
+                card = self._builder.build_detection(detection)
+            else:
+                card = self._builder.build_detection(detection, metric_context=context)
             if card is not None:
                 cards.append(card)
-
-        result = WindowResult(start, end, stats, detections, tuple(cards))
-        self._pending = _PendingWindow(staged, result)
+        result = replace(prepared.result, cards=tuple(cards))
+        self._pending = _PendingWindow(prepared.tracker, result)
         return self._flush_pending()
 
     def _flush_pending(self) -> WindowResult:
