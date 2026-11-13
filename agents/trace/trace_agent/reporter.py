@@ -13,6 +13,7 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from .mcp_retry import CallUnavailable, call_with_retry
 from .store import SQLiteEvidenceStore
 
 
@@ -59,12 +60,6 @@ def _validate_ack(raw, card):
             raise ValueError("RCA attached 응답이 필요합니다")
     elif not isinstance(raw.get("error"), dict):
         raise ValueError("RCA 거절 사유가 필요합니다")
-
-
-def _reason(exc):
-    while isinstance(exc, BaseExceptionGroup):
-        exc = exc.exceptions[0]
-    return str(exc) or type(exc).__name__
 
 
 class RcaReporter:
@@ -114,28 +109,26 @@ class RcaReporter:
             return {"msg_id": msg_id, "status": "accepted", "attempts": 0,
                     "cached": True, "response": cached}
         payload = json.dumps(card, ensure_ascii=False, allow_nan=False)
-        reason = ""
-        for attempt in (1, 2):
-            try:
-                async with asyncio.timeout(self.timeout_s):
-                    response = await self.transport.call(
-                        "report_evidence", json.loads(payload),
-                    )
-                _validate_ack(response, card)
-            except Exception as exc:
-                reason = _reason(exc)
-                continue
-            if not response["accepted"]:
-                return {"msg_id": msg_id, "status": "rejected", "attempts": attempt,
-                        "cached": False, "response": response}
-            # 로컬 기록 실패 시 예외를 알린다. 다음 실행도 같은 원본 카드로 재시도한다.
-            if response["incident_id"] is not None:
-                self.store.bind_incident(msg_id, response["incident_id"])
-            self._remember(msg_id, response)
-            return {"msg_id": msg_id, "status": "accepted", "attempts": attempt,
+
+        async def send():
+            response = await self.transport.call("report_evidence", json.loads(payload))
+            _validate_ack(response, card)
+            return response
+
+        try:
+            response, attempt = await call_with_retry(send, timeout_s=self.timeout_s)
+        except CallUnavailable as exc:
+            return {"msg_id": msg_id, "status": "unknown", "attempts": exc.attempts,
+                    "cached": False, "response": None, "reason": exc.reason}
+        if not response["accepted"]:
+            return {"msg_id": msg_id, "status": "rejected", "attempts": attempt,
                     "cached": False, "response": response}
-        return {"msg_id": msg_id, "status": "unknown", "attempts": 2,
-                "cached": False, "response": None, "reason": reason}
+        # 로컬 기록 실패 시 예외를 알린다. 다음 실행도 같은 원본 카드로 재시도한다.
+        if response["incident_id"] is not None:
+            self.store.bind_incident(msg_id, response["incident_id"])
+        self._remember(msg_id, response)
+        return {"msg_id": msg_id, "status": "accepted", "attempts": attempt,
+                "cached": False, "response": response}
 
 
 async def report_demo(manifest_path, *, url="http://127.0.0.1:8105/mcp", timeout_s=1.0):
@@ -181,7 +174,8 @@ def main(argv=None):
         else:
             failures += 1
             reason = result.get("reason", result["response"])
-            print(f"{result['msg_id']}: {result['status']} / {reason}")
+            state = "확인 불가" if result["status"] == "unknown" else "거절"
+            print(f"{result['msg_id']}: {state} / {reason}")
     if failures:
         parser.exit(1, "unknown은 RCA 실행 상태를 확인한 뒤 재시도하세요. "
                     "rejected는 표시된 거절 사유를 먼저 확인하세요.\n")

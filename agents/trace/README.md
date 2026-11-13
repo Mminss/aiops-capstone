@@ -89,8 +89,12 @@ manifest.json이 생성된다. RCA 전송 후에는 rca-receipts.sqlite3도 생�
 trace_ids.json은 demo 실행 간 ID 순번을 이어간다. 데모 생성은 한 번에 하나씩 실행한다.
 data/는 기존 .gitignore로 제외된다.
 
-전송은 기본 1초 제한으로 최대 2회 시도한다. --timeout으로 조절할 수 있으며
-한 번의 상한은 10초이다. 수신 확인 기록은 대상 URL과 msg_id별로 관리한다.
+전송은 기본 1초 제한으로 최대 2회 시도한다. --timeout으로 각 시도의 제한을
+조절할 수 있으며, 연결·초기화·응답·통신 종료와 재시도를 합친 호출 총합은 10초이다.
+첫 시도에서 총 시간 예산을 모두 사용하면 재시도하지 않고 확인 불가로 처리한다.
+조회 클라이언트도 같은 요청 msg_id로 최대 1회 재시도하며 총합 10초 제한을 적용한다.
+명시적인 도구/입력 오류는 조회 클라이언트에서 즉시 알린다.
+수신 확인 기록은 대상 URL과 msg_id별로 관리한다.
 incident_id가 없는 수신 성공도 기록하므로, 장애 미연결과 미전송을 구분한다.
 명시적 거절은 rejected, 재시도 후 확인 실패는 unknown으로 표시한다.
 
@@ -101,9 +105,16 @@ incident_id가 없는 수신 성공도 기록하므로, 장애 미연결과 미�
 .\.venv\Scripts\python.exe -m pytest agents/rca -q
 ```
 
-현재 구현에서 각각 242개, 30개 통과를 확인했다. 별도 RCA 테스트 실행 시
+11/9 회의 규칙 회귀 검사를 추가한 구현에서 각각 260개, 30개 통과를 확인했다. 별도 RCA 테스트 실행 시
 pytest-asyncio 기본 scope와 MCP 구형 클라이언트 이름의 폐기 예정 경고가 발생한다.
 RCA 클라이언트 코드의 Trace get_evidence 호출도 두 서비스에서 확인했다.
+
+공용 Mock은 common/mocks/trace/get_evidence.json에 EV-12 고정 샘플을 제공한다.
+check_action_impact/report_feedback은 1차 Trace 도구로 광고하지 않는다.
+고정 Mock의 reply_to=null은 입력에 따라 자동 변경되지 않으므로, 요청 연결까지
+검증하는 통합 실험에는 실제 trace_agent.server를 사용한다.
+공용 서버 호스트와 배포 주소는 팀 환경 담당자가 확정한다. 실제 Trace 조회 서버는
+공용 호스트에서 --host 0.0.0.0으로 실행하고 호출자는 --url로 해당 주소를 지정할 수 있다.
 
 ## 현재 한계와 팀 통합 확인 사항
 

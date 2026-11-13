@@ -50,7 +50,7 @@ class Envelope(_Strict):
     incident_id: str | None = Field(None, pattern=r"^INC-\d{8}-\d{3}$")
     service: str
     observed_at: str                      # 형식 검증은 통합 뒤에
-    basis: str | None = None
+    basis: Literal["trend", "pattern", "case"] | None = None
     horizon_min: int | None = None
     probability: float | None = Field(None, ge=0, le=1)
     burn_rate: BurnRate | None = None

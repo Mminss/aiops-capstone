@@ -12,6 +12,8 @@ from common.envelope import parse_card
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from .mcp_retry import CallUnavailable, call_with_retry
+
 
 class TraceClientError(RuntimeError):
     pass
@@ -29,19 +31,13 @@ def _decode(result):
         raise TraceClientError("Trace 응답이 JSON 객체가 아닙니다") from exc
 
 
-def _reason(exc):
-    while isinstance(exc, BaseExceptionGroup):
-        exc = exc.exceptions[0]
-    return str(exc) or type(exc).__name__
-
-
 class TraceMcpClient:
     def __init__(self, url="http://127.0.0.1:8103/mcp", *, timeout_s=5.0):
         if (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
                 or not math.isfinite(timeout_s) or timeout_s <= 0):
             raise ValueError("timeout_s는 양의 유한한 숫자여야 합니다")
         self.url = url
-        self.timeout_s = timeout_s
+        self.timeout_s = min(timeout_s, 10)
 
     async def get_evidence(
         self, service, from_ts, to_ts, *, incident_id=None,
@@ -52,22 +48,21 @@ class TraceMcpClient:
             "service": service, "from": from_ts, "to": to_ts,
             "incident_id": incident_id, "top_n": top_n, "msg_id": request_id,
         }
+
+        async def request():
+            async with httpx.AsyncClient(timeout=self.timeout_s) as http:
+                async with streamable_http_client(
+                    self.url, http_client=http,
+                ) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        return await session.call_tool("get_evidence", arguments)
+
         try:
-            async with asyncio.timeout(self.timeout_s):
-                async with httpx.AsyncClient(timeout=self.timeout_s) as http:
-                    async with streamable_http_client(
-                        self.url, http_client=http,
-                    ) as (read, write, _):
-                        async with ClientSession(read, write) as session:
-                            await session.initialize()
-                            result = await session.call_tool("get_evidence", arguments)
-        except TimeoutError as exc:
+            result, _ = await call_with_retry(request, timeout_s=self.timeout_s)
+        except CallUnavailable as exc:
             raise TraceClientError(
-                f"Trace MCP 응답 시간 초과 ({self.timeout_s:g}초): {self.url}"
-            ) from exc
-        except Exception as exc:
-            raise TraceClientError(
-                f"Trace MCP 호출 실패: {self.url} / {_reason(exc)}\n"
+                f"확인 불가: Trace MCP 호출 실패: {self.url} / {exc.reason}\n"
                 "별도 터미널에서 trace_agent.server가 실행 중인지 확인하세요."
             ) from exc
 

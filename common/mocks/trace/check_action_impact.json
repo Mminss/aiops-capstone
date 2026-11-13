@@ -1,4 +1,0 @@
-{ "msg_id": "tr-res-1", "reply_to": null, "type": "none", "source": "trace",
-  "incident_id": "INC-20261109-001", "service": "ts-order-service", "observed_at": "2026-11-09T05:22:41.300Z",
-  "context": { "impact_status": "no_risk_detected", "affected_services": ["ts-order-service", "ts-order-mysql"],
-               "reasons": ["롤링 교체 중 replica 2개 유지, 남은 파드 CPU 41%"] }, "evidence": [] }
