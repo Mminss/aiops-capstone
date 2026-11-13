@@ -50,6 +50,9 @@ def ev_code_for(tc: TemplateCount) -> str | None:
     return "EV-09" if tc.baseline == 0 else None  # 평소에 없던 템플릿 = 처음 보는 에러
 
 
+QUIET = timedelta(minutes=10)  # 같은 서비스 예측 카드 중복 억제
+
+
 class FixedLogPredictor:
     """1차 mock: 서비스별 고정 확률. 'ts-order-service:15:0.82'"""
 
@@ -86,6 +89,7 @@ class LogAgent:
         self._levels: dict[str, str] = {}  # 템플릿 → 처음 본 로그 레벨
         self._cursor: dict[str, datetime] = {}
         self._active: dict[str, set[str]] = defaultdict(set)  # 이미 카드를 보낸, 아직 높은 템플릿
+        self._last_pred: dict[str, tuple[datetime, float]] = {}  # 서비스 → 마지막 예측 카드 (시각, 확률)
 
     # ------------------------------------------------------------ 수집
 
@@ -164,18 +168,23 @@ class LogAgent:
         hot.sort(key=lambda tc: -tc.ratio)
         card = make_card(
             msg_id=self.ids.msg_id(service, at), type="detection", source="log", service=service,
-            observed_at=at, basis="pattern", evidence=[self._evidence(tc, rule["window_min"]) for tc in hot],
+            observed_at=at, basis="trend", evidence=[self._evidence(tc, rule["window_min"]) for tc in hot],
         )
         await self.rca.report_evidence(card)
         return card
 
     async def predict(self, service: str) -> dict | None:
-        """1분마다. 확률이 θ(초안 0.5) 이상이면 prediction 카드. 늘고 있는 템플릿을 증거로 붙인다."""
+        """1분마다. 확률이 θ(초안 0.5) 이상이면 prediction 카드. 늘고 있는 템플릿을 증거로 붙인다.
+        중복 억제 (E, 10/6): 10분 안에는 다시 안 보냄, 단 확률이 0.1 넘게 오르면 보냄."""
         at = self.clock()
         pred = await self.predictor.predict(service, at)
         if not pred or pred[1] < self.policy["send_floor"]["log_prediction"]:
             return None
         horizon, prob = pred
+        last = self._last_pred.get(service)
+        if last and at - last[0] < QUIET and prob <= last[1] + 0.1:
+            return None
+        self._last_pred[service] = (at, prob)
         rising = sorted((tc for tc in self.window_counts(service, at) if tc.count > tc.baseline), key=lambda tc: -tc.ratio)
         card = make_card(
             msg_id=self.ids.msg_id(service, at), type="prediction", source="log", service=service,

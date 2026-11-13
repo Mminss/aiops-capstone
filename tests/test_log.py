@@ -55,7 +55,7 @@ async def test_no_card_when_error_rate_is_usual(agent, rca_transport):
 async def test_detection_on_3x_spike_sent_once(agent, source, clock, rca_transport):
     fill(source, T0 - timedelta(minutes=10), 10, DB_ERR, 4)  # 분당 1 → 5 (평소 10분 10회, 지금 50회)
     card = await agent.detect(SVC)
-    assert card["type"] == "detection" and card["source"] == "log" and card["burn_rate"] is None
+    assert card["type"] == "detection" and card["basis"] == "trend" and card["burn_rate"] is None
     data = card["evidence"][0]["data"]
     assert data["count"] >= 3 * data["baseline"] and data["template_id"].startswith("T")
     clock.now += timedelta(minutes=1)
@@ -75,12 +75,18 @@ async def test_info_spike_is_not_a_detection(agent, source):
     assert await agent.detect(SVC) is None
 
 
-async def test_prediction_fixed_probability(agent, source, rca_transport):
+async def test_prediction_fixed_probability(agent, source, clock, rca_transport):
     fill(source, T0 - timedelta(minutes=5), 5, DB_ERR, 3)
     await agent.ingest(SVC)
     card = await agent.predict(SVC)
     assert (card["horizon_min"], card["probability"]) == (15, 0.82)
     assert card["evidence"] and card["evidence"][0]["data"]["template_id"]
+    clock.now += timedelta(minutes=5)
+    assert await agent.predict(SVC) is None  # 10분 안 같은 확률이면 안 보냄
+    agent.predictor.table[SVC] = (15, 0.95)
+    assert (await agent.predict(SVC))["probability"] == 0.95  # 0.1 넘게 오르면 보냄
+    clock.now += timedelta(minutes=11)
+    assert await agent.predict(SVC)  # 10분 지나면 다시
 
 
 async def test_get_evidence_and_templates(agent, source):
