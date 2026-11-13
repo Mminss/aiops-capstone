@@ -42,6 +42,11 @@ EV_KEYWORDS = (
 )
 
 
+# K8s 이벤트 reason → 증거 코드 (evidence_codes.yaml: EV-06 OOMKilled·재시작, EV-08 노드 압박·Evicted). 그 밖의 reason 은 context 에만
+K8S_EV_CODES = {"OOMKilled": "EV-06", "OOMKilling": "EV-06", "BackOff": "EV-06", "CrashLoopBackOff": "EV-06",
+                "Evicted": "EV-08", "Preempting": "EV-08", "NodeNotReady": "EV-08"}
+
+
 def ev_code_for(tc: TemplateCount) -> str | None:
     text = tc.text.lower()
     for code, words in EV_KEYWORDS:
@@ -237,7 +242,14 @@ class LogAgent:
                 seen[ev]["count"] += 1
             else:
                 seen[ev] = {"pod": ev[0], "reason": ev[1], "at": to_iso(at), "count": 1}
+        reasons = list(seen.values())
+        items = [
+            evidence(self.ids.evidence_id(), f"{r['pod']} {r['reason']} {r['count']}회 (처음 {r['at']})",
+                     {"pod": r["pod"], "reason": r["reason"], "count": r["count"], "at": r["at"]},
+                     ev_code=K8S_EV_CODES[r["reason"]])
+            for r in reasons if r["reason"] in K8S_EV_CODES
+        ]
         return response(
             msg_id=self.ids.msg_id(service), reply_to=msg_id, source="log", service=service,
-            context={"reasons": list(seen.values())}, evidence=[],
+            context={"reasons": reasons}, evidence=items,
         )

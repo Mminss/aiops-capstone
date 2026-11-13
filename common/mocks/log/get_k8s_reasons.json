@@ -1,6 +1,10 @@
 { "msg_id": "log-res-k8s-1", "reply_to": null, "type": "none", "source": "log",
   "service": "ts-order-service",
   "context": { "reasons": [
-    { "pod": "ts-order-service-7c9f-x2k", "reason": "OOMKilled", "at": "2026-11-03T05:18:42.000Z", "count": 1 }
+    { "pod": "ts-order-service-7c9f-x2k", "reason": "BackOff", "at": "2026-11-03T05:18:42.000Z", "count": 3 }
   ] },
-  "evidence": [] }
+  "evidence": [
+    { "id": "log-ev-k8s-1", "ev_code": "EV-06",
+      "detail": "ts-order-service-7c9f-x2k BackOff 3회 (처음 2026-11-03T05:18:42.000Z)",
+      "data": { "pod": "ts-order-service-7c9f-x2k", "reason": "BackOff", "count": 3, "at": "2026-11-03T05:18:42.000Z" } }
+  ] }
