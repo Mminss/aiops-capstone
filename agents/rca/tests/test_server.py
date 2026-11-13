@@ -5,7 +5,7 @@ import pytest
 
 from rca import server
 
-from tests.cards import log_prediction, metric_prediction
+from tests.cards import log_prediction, metric_prediction, trace_detection
 
 
 @pytest.fixture(autouse=True)
@@ -88,3 +88,67 @@ def test_get_incident():
     assert by_id == by_service
     assert by_id["found"] is True and by_id["level"] == 2 and by_id["closed_at"] is None
     assert server.get_incident(incident_id="INC-20261109-999")["found"] is False
+
+
+def test_trace_detection_without_open_incident_is_kept():
+    res = server.report_evidence(trace_detection())
+    assert res["accepted"] is True
+    assert res["level"] == 0 and res["incident_id"] is None and res["attached"] is False
+
+
+def test_trace_detection_attaches_without_changing_level():
+    opened = server.report_evidence(metric_prediction())
+    res = server.report_evidence(trace_detection())
+    assert res["attached"] is True and res["incident_id"] == opened["incident_id"]
+    assert res["level"] == opened["level"] == 2
+
+
+def test_two_trace_cards_in_a_row_keep_level_2():
+    opened = server.report_evidence(metric_prediction())
+    first = server.report_evidence(trace_detection())
+    second = server.report_evidence(trace_detection(msg_id="tr-20261106-052101-ts-order"))
+    assert opened["level"] == first["level"] == second["level"] == 2
+    assert second["attached"] is True
+    assert server.get_incident(incident_id=opened["incident_id"])["level"] == 2
+
+
+def _run_cards(monkeypatch, *cards):
+    """이벤트 루프 안에서 카드를 보내고 뒤에서 도는 진단이 끝날 때까지 기다린다. 에이전트는 mock fixture."""
+    from common.mocks.mock_server import MockServer
+    from rca import clients
+    calls = []
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        calls.append((agent, tool))
+        await asyncio.sleep(0)
+        return await MockServer(agent, 0).call_tool(tool, args)
+
+    monkeypatch.setattr(clients, "acall", acall)
+
+    async def main():
+        res = []
+        for c in cards:
+            res.append(server.report_evidence(c))
+            await asyncio.sleep(0)              # 진단이 첫 도구 호출까지 가게 — 다음 카드는 실행 중에 도착
+        while server._tasks:
+            await asyncio.gather(*list(server._tasks))
+        return res
+
+    return asyncio.run(main()), calls
+
+
+def test_diagnosis_runs_in_background_and_fills_incident(monkeypatch, capsys):
+    res, calls = _run_cards(monkeypatch, log_prediction(), metric_prediction())
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert inc["cause"] == "memory_leak" and inc["confidence"] >= 0.8
+    assert inc["status"] == "diagnosing" and inc["actions"] == []
+    assert inc["silent_agents"] == []
+    assert {r["cause"] for r in inc["refuted_causes"]} >= {"resource_shortage", "connection_pool_exhaustion"}
+    # 로그 카드로 열림(L1) → 실행 중 메트릭 카드로 L2 → 겹쳐 돌지 않고 끝난 뒤 한 번 더 = 두 바퀴
+    assert calls.count(("knowledge", "search_cases")) == 2
+
+
+def test_attach_without_level_rise_does_not_rediagnose(monkeypatch, capsys):
+    res, calls = _run_cards(monkeypatch, metric_prediction(), trace_detection())
+    assert res[1]["attached"] is True
+    assert calls.count(("knowledge", "search_cases")) == 1

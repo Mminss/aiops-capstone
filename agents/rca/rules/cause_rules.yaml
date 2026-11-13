@@ -41,6 +41,7 @@ causes:
   deploy_regression:
     ko: 배포 회귀
     required: [EV-14]                 # 배포 후 10분 이내 증상 시작 — 시각 조건은 cause.py에서 EV-14 data.deployed_at 과 장애 opened_at 비교
+    max_deploy_lead_min: 10           # deployed_at 이 opened_at 보다 이만큼 이상 앞이면 제외
     supporting: [EV-09, EV-02]
     refuting: []
     refuting_notes: ["이전 버전 파드도 같은 증상 [M] — 1차엔 판정 안 함"]
