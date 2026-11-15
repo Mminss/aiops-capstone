@@ -5,7 +5,8 @@
     es.by_code("EV-15")   # [Item, ...]
     es.silent_agents      # 응답 없던 에이전트 ("확인 불가")
 
-도구는 싼 것부터 차례로 부른다. 실패(None)해도 멈추지 않는다.
+도구는 싼 것부터 차례로 부른다: metric.get_burn_rate → log.get_evidence → log.get_k8s_reasons →
+trace.get_evidence → metric.get_series → knowledge.search_cases. 실패(None)해도 멈추지 않는다.
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,9 @@ from rca.incidents import Incident, iso
 WINDOW_BEFORE = timedelta(minutes=20)    # 조회 구간: 장애 열린 시각 20분 전 ~ 지금
 SERIES_METRICS = ["cpu_cores", "mem_mib"]
 SERIES_STEP_S = 5
+# log.get_k8s_reasons 응답 context.reasons[].reason → 증거 코드 (Log 에이전트 K8S_EV_CODES와 같게). 여기 없는 reason은 세지 않는다
+K8S_REASON_CODES = {"OOMKilled": "EV-06", "OOMKilling": "EV-06", "BackOff": "EV-06", "CrashLoopBackOff": "EV-06",
+                    "Evicted": "EV-08", "Preempting": "EV-08", "NodeNotReady": "EV-08"}
 
 
 @dataclass
@@ -34,6 +38,7 @@ class EvidenceSet:
     uncoded: list[Item] = field(default_factory=list)     # ev_code 없이 온 것 — 세지 않음
     silent_agents: list[str] = field(default_factory=list)
     cases: list[dict] = field(default_factory=list)       # Knowledge validated 사례의 data (cause 포함)
+    series: dict = field(default_factory=dict)            # metric.get_series 응답 context (cpu_cores·mem_mib 시계열) — 게이트 2가 쓴다
     _seen: set = field(default_factory=set, repr=False)
 
     def add(self, source: str, id: str | None, ev_code: str | None, detail: str | None, data: dict):
@@ -70,6 +75,22 @@ def _add_response(es: EvidenceSet, agent: str, res):
         es.add(agent, ev.id, ev.ev_code, ev.detail, evidence_data(ev))
 
 
+def _add_k8s_reasons(es: EvidenceSet, res):
+    """log.get_k8s_reasons: evidence[]에 코드가 붙어 오면 그대로, context.reasons[]는 K8S_REASON_CODES로 증거를 만든다.
+    같은 (pod, reason)이 evidence[]에 이미 있으면 reasons 쪽은 건너뛴다 (두 번 세지 않게)."""
+    if res is None:
+        return
+    _add_response(es, "log", res)
+    covered = {(d.get("pod"), d.get("reason")) for ev in res.evidence if (d := evidence_data(ev))}
+    for n, r in enumerate(res.context.get("reasons") or [], 1):
+        if not isinstance(r, dict):
+            continue
+        code = K8S_REASON_CODES.get(r.get("reason"))
+        if code is None or (r.get("pod"), r.get("reason")) in covered:
+            continue
+        es.add("log", f"log-k8s-{n}", code, f"{r.get('pod')} {r['reason']} ({r.get('at')})", dict(r))
+
+
 async def collect(incident: Incident, now=None) -> EvidenceSet:
     es = EvidenceSet()
     for card in list(incident.cards):
@@ -81,9 +102,12 @@ async def collect(incident: Incident, now=None) -> EvidenceSet:
 
     _add_response(es, "metric", await _ask(es, "metric", "get_burn_rate", service=svc))
     _add_response(es, "log", await _ask(es, "log", "get_evidence", incident_id=inc_id, service=svc, **window))
+    _add_k8s_reasons(es, await _ask(es, "log", "get_k8s_reasons", service=svc, **window))
     _add_response(es, "trace", await _ask(es, "trace", "get_evidence", service=svc, incident_id=inc_id, **window))
-    _add_response(es, "metric", await _ask(es, "metric", "get_series", service=svc, metrics=SERIES_METRICS,
-                                           step_s=SERIES_STEP_S, **window))
+    series = await _ask(es, "metric", "get_series", service=svc, metrics=SERIES_METRICS, step_s=SERIES_STEP_S, **window)
+    _add_response(es, "metric", series)
+    if series is not None:
+        es.series = dict(series.context)
 
     query = " · ".join(i.detail for i in es.items if i.detail)
     res = await _ask(es, "knowledge", "search_cases", service=svc, incident_id=inc_id, query=query)

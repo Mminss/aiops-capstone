@@ -37,6 +37,20 @@ from rca import clients
 clients.call("metric", "get_burn_rate", service="ts-order-service")   # 실패하면 None
 ```
 
+## 통합 대본 돌려 보기 (`tests/run_scenario.py`)
+
+mock 4개(위)를 띄운 상태에서:
+
+```bash
+python -m rca.server                 # agents/rca, 창 하나
+python tests/run_scenario.py         # 다른 창. Log 예측 → Metric 예측 → (파이프라인) → Metric 검증 카드 순서로 보내고 get_incident 로 확인
+python tests/run_scenario.py --inproc   # RCA 서버 없이 이 프로세스에서 도구 함수를 직접 부른다 (mock 4개는 필요)
+```
+
+끝에 `cause == memory_leak`, `actions[0] ∈ {A3, A11}`, `status == verifying` 이면 종료 코드 0. 조치 후보·게이트 5단계 판정이 그대로 찍힌다.
+`kubectl`이 없으면 dry-run은 "kubectl 없음"으로 경고 통과. 실제 적용(`execute`)은 `RCA_EXECUTE=1`이 아니면 항상 거부.
+판정 기록은 `data/gate_decisions.jsonl`, 점수표는 `data/scoreboard.json` (둘 다 gitignore).
+
 ## 팀원용: RCA 부르기
 
 도구 이름: `report_evidence(card)`, `report_verification(card)`, `get_incident(incident_id, service)`.

@@ -4,21 +4,23 @@
 실행: python -m rca.server
 """
 import asyncio
+import sys
 from datetime import datetime, timezone
 
 from mcp.server.fastmcp import FastMCP
 
 from common.envelope import Envelope, new_res_id, parse_card, reject
-from rca import cause, evidence
+from rca import gate, pipeline
 from rca.incidents import KEEP_SECONDS, Incident, IncidentStore
 from rca.level import LevelJudge
 
 EVIDENCE_TYPES = {"detection", "prediction", "evidence"}
+NO_RERUN = {"executing", "verifying"}   # 조치가 나간 뒤엔 카드가 더 와도 다시 돌리지 않는다 (검증 결과를 기다림)
 
-mcp = FastMCP("rca", host="0.0.0.0", port=8105)
+mcp = FastMCP("rca", host="0.0.0.0", port=8105, stateless_http=True)
 store = IncidentStore()
 judges: dict[str, LevelJudge] = {}      # 서비스마다 하나 (히스테리시스 때문)
-_tasks: set[asyncio.Task] = set()       # 뒤에서 도는 진단 (GC 방지용 참조)
+_tasks: set[asyncio.Task] = set()       # 뒤에서 도는 파이프라인 (GC 방지용 참조)
 
 
 def reset():
@@ -26,6 +28,7 @@ def reset():
     global store
     store = IncidentStore()
     judges.clear()
+    gate.reset()
 
 
 def _judge(env: Envelope) -> int:
@@ -86,9 +89,16 @@ def _report_evidence(card: dict) -> dict:
     res = {"accepted": True, "msg_id": new_res_id(now), "reply_to": env.msg_id}
     prev = store.open_for(env.service)
     prev_level = prev.level if prev else 0
-    # burn_rate·probability 둘 다 없는 카드(Trace detection 등)는 단계 판정 재료가 없다 →
-    # 판정기를 건드리지 않고 기존 단계 그대로 붙이기만 (열린 장애가 없으면 0 → 보관)
-    level = _judge(env) if env.burn_rate is not None or env.probability is not None else prev_level
+    if env.burn_rate is not None or env.probability is not None:
+        # 열린 장애의 단계는 카드 한 장으로 내려가지 않는다 (새로 열 때는 판정값 그대로)
+        level = max(prev_level, _judge(env))
+    elif env.source == "log" and env.type == "detection":
+        # Log 탐지 카드(burn_rate·probability 없음)는 열린 장애가 없으면 Level 1로 새로 연다. 있으면 그대로 붙임
+        level = prev_level or 1
+    else:
+        # Trace detection 등은 단계 판정 재료가 없다 → 판정기를 건드리지 않고 기존 단계 그대로 붙이기만
+        # (열린 장애가 없으면 0 → 보관)
+        level = prev_level
     hit = store.attach_or_open(env, level, now)
     if hit is None:
         res |= {"incident_id": None, "service": env.service, "level": 0, "attached": False,
@@ -98,45 +108,42 @@ def _report_evidence(card: dict) -> dict:
         res |= {"incident_id": inc.incident_id, "service": env.service, "level": inc.level,
                 "attached": attached}
         if not attached or inc.level > prev_level:      # 새로 열렸거나 단계가 올랐을 때만
-            _start_diagnosis(inc)
+            _start_pipeline(inc)
     store.seen_msg[env.msg_id] = res
     return res
 
 
-def _start_diagnosis(inc: Incident):
-    """evidence.collect → cause.infer 를 뒤에서 돌린다. 응답은 기다리지 않는다."""
-    if inc.diagnosing:
-        inc.rediagnose = True           # 겹쳐 돌리지 않고, 끝난 뒤 새 카드까지 넣어 한 번 더
+def _start_pipeline(inc: Incident):
+    """pipeline.run 을 뒤에서 돌린다. 응답은 기다리지 않는다."""
+    if inc.status in NO_RERUN:
+        print(f"[rca] {inc.incident_id} {inc.status} 중 — 카드만 붙임, 파이프라인 다시 안 돌림", flush=True)
+        return
+    if inc.pipeline_running:
+        inc.rerun = True                # 겹쳐 돌리지 않고, 끝난 뒤 새 카드까지 넣어 한 번 더
         return
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:                # 테스트처럼 이벤트 루프 밖에서 직접 부를 때
         return
-    inc.diagnosing = True
+    inc.pipeline_running = True
     inc.status = "diagnosing"
-    task = loop.create_task(_diagnose(inc))
+    task = loop.create_task(_run_pipeline(inc))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
 
 
-async def _diagnose(inc: Incident):
+async def _run_pipeline(inc: Incident):
     try:
         while True:
-            inc.rediagnose = False
-            es = await evidence.collect(inc)
-            result = cause.infer(es, inc)
-            inc.cause, inc.confidence, inc.cause_reason = result.cause, result.confidence, result.reason
-            inc.refuted_causes = result.rejected
-            inc.silent_agents = es.silent_agents
-            inc.actions = []            # 조치 후보는 다음 단계(planner)에서
-            print(f"[rca] {inc.incident_id} 진단: cause={result.cause} confidence={result.confidence} "
-                  f"reason={result.reason} silent={es.silent_agents} uncoded={len(es.uncoded)}", flush=True)
-            if not inc.rediagnose:
+            inc.rerun = False
+            await pipeline.run(inc)
+            if not inc.rerun or inc.status in NO_RERUN:
                 break
-    except Exception as e:              # 진단이 죽어도 서버는 산다
-        print(f"[rca] {inc.incident_id} 진단 실패 ({type(e).__name__}: {e})", flush=True)
+    except Exception as e:              # 파이프라인이 죽어도 서버는 산다
+        inc.status, inc.note = "escalated", f"파이프라인 실패 ({type(e).__name__}: {e})"
+        print(f"[rca] {inc.incident_id} 파이프라인 실패 ({type(e).__name__}: {e})", flush=True)
     finally:
-        inc.diagnosing = False
+        inc.pipeline_running = False
 
 
 @mcp.tool()
@@ -193,4 +200,6 @@ def get_incident(incident_id: str | None = None, service: str | None = None) -> 
 
 
 if __name__ == "__main__":
+    # Windows 콘솔(cp949)에서 로그의 '—' 같은 글자가 UnicodeEncodeError 로 파이프라인을 죽이지 않게
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     mcp.run(transport="streamable-http")

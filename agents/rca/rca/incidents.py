@@ -24,8 +24,11 @@ class Incident:
     refuted_causes: list[dict] = field(default_factory=list)   # [{cause, reason}] — cause.infer의 rejected
     silent_agents: list[str] = field(default_factory=list)      # 진단 때 응답 없던 에이전트
     cause_reason: str | None = None                              # cause가 None일 때 "원인 불명" | "신뢰도 부족"
-    diagnosing: bool = False                                     # 진단 실행 중이면 또 돌리지 않는다
-    rediagnose: bool = False                                     # 실행 중에 단계가 오르면 끝난 뒤 한 번 더
+    action_plan: list = field(default_factory=list)              # planner 결과: 후보(점수) + 제외(이유)
+    gate_decisions: list = field(default_factory=list)           # 후보마다 gate.check 결과
+    note: str | None = None                                      # escalated 등일 때 이유 한 줄
+    pipeline_running: bool = False                               # 파이프라인 실행 중이면 또 돌리지 않는다
+    rerun: bool = False                                          # 실행 중에 단계가 오르면 끝난 뒤 한 번 더
     closed_at: datetime | None = None
     cards: list[Envelope] = field(default_factory=list)
     verifications: list[Envelope] = field(default_factory=list)
@@ -47,6 +50,9 @@ class Incident:
             "refuted_causes": self.refuted_causes,
             "silent_agents": self.silent_agents,
             "actions": self.actions,
+            "action_plan": self.action_plan,
+            "gate_decisions": self.gate_decisions,
+            "note": self.note,
             "opened_at": iso(self.opened_at),
             "closed_at": iso(self.closed_at) if self.closed_at else None,
         }

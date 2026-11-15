@@ -1,0 +1,18 @@
+# RCA 학습·대기 파라미터 (planner.py · pipeline.py가 읽는다). 값은 실험으로 조정.
+# 자동/승인 규칙은 action_policy.yaml, 조치 속성은 action_catalog.yaml.
+alpha: 0.3              # 점수 갱신 비율: score = (1-α)·score + α·reward
+cooldown_s: 300         # 같은 서비스에 다음 조치를 내기 전 기다리는 시간
+approval_wait_s: 600    # 사람 승인을 기다리는 최대 시간
+
+scoreboard_init:        # 점수표 초기값: main_actions 순서대로 top, top-step, top-2·step …
+  top: 1.0
+  step: 0.2
+
+impact_check:           # 게이트 2 영향 검토 — Trace 도구가 없어 RCA 대체 규칙 (2차에 trace.check_action_impact로 교체)
+  min_replicas: 2       # 남은 replica 가 이만큼 이상이고
+  max_cpu_ratio: 0.6    # cpu_ratio 가 이 아래면 통과, 아니면 보류
+  cpu_limit_cores: 2.0  # cpu_ratio = metric.get_series cpu_cores 마지막 값 / 이 값 (파드 CPU limit, 1차 가정 — Metric 응답에 limit 없음)
+  assume_replicas: 2    # Metric 응답에 replicas 가 없을 때 쓰는 값 (1차 가정). null 이면 insufficient_data 로 보류
+
+action_params:          # dry-run 템플릿의 <value> 등을 채우는 값 (1차 고정값. <name>=서비스, <current>=replicas 는 코드가 채움)
+  A3: {value: 1Gi}      # kubectl set resources ... --limits=memory=<value>

@@ -54,10 +54,54 @@ def test_tool_order_and_knowledge_query(monkeypatch, capsys):
     calls = fake_agents(monkeypatch)
     collect(incident(metric_prediction(), log_detection()))
     assert [(a, t) for a, t, _ in calls] == [
-        ("metric", "get_burn_rate"), ("log", "get_evidence"), ("trace", "get_evidence"),
-        ("metric", "get_series"), ("knowledge", "search_cases")]
+        ("metric", "get_burn_rate"), ("log", "get_evidence"), ("log", "get_k8s_reasons"),
+        ("trace", "get_evidence"), ("metric", "get_series"), ("knowledge", "search_cases")]
+    k8s_args = calls[2][2]
+    assert set(k8s_args) == {"service", "from", "to"} and k8s_args["service"] == "ts-order-service"
     query = calls[-1][2]["query"]
     assert "mem_mib 412MiB → 810MiB" in query and " · " in query
+
+
+def test_k8s_reasons_become_ev06_ev08(monkeypatch, capsys):
+    reasons = [{"pod": "p-1", "reason": "OOMKilled", "at": "2026-11-09T05:18:00.000Z"},
+               {"pod": "p-2", "reason": "CrashLoopBackOff", "at": "2026-11-09T05:19:00.000Z"},
+               {"pod": "p-3", "reason": "Evicted", "at": "2026-11-09T05:19:30.000Z"},
+               {"pod": "p-4", "reason": "Unhealthy", "at": "2026-11-09T05:19:40.000Z"},    # 매핑 없음
+               {"pod": "p-5", "reason": "BackOff", "at": "2026-11-09T05:19:50.000Z"},
+               {"pod": "p-6", "reason": "NodeNotReady", "at": "2026-11-09T05:19:55.000Z"}]
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        if (agent, tool) == ("log", "get_k8s_reasons"):
+            return {"type": "none", "source": "log", "context": {"reasons": reasons}, "evidence": []}
+        return None
+
+    monkeypatch.setattr(clients, "acall", acall)
+    es = collect(incident(metric_prediction()))
+    assert {"EV-06", "EV-08"} <= es.codes()
+    assert sorted(i.data["reason"] for i in es.by_code("EV-06")) == ["BackOff", "CrashLoopBackOff", "OOMKilled"]
+    assert [i.data["pod"] for i in es.by_code("EV-08")] == ["p-3", "p-6"]
+    assert not any(i.data.get("reason") == "Unhealthy" for i in es.items + es.uncoded)
+
+
+def test_k8s_reason_already_coded_in_evidence_counted_once(monkeypatch, capsys):
+    """Log가 evidence[]에 EV-06을 붙여 보내고 context.reasons에도 같은 (pod, reason)이 있으면 한 번만."""
+    pod = {"pod": "p-1", "reason": "OOMKilled", "at": "2026-11-09T05:18:00.000Z", "count": 2}
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        if (agent, tool) == ("log", "get_k8s_reasons"):
+            return {"type": "none", "source": "log", "context": {"reasons": [pod]},
+                    "evidence": [{"id": "log-ev-k8s-1", "ev_code": "EV-06", "detail": "p-1 OOMKilled 2회", "data": pod}]}
+        return None
+
+    monkeypatch.setattr(clients, "acall", acall)
+    es = collect(incident(metric_prediction()))
+    assert [i.id for i in es.by_code("EV-06")] == ["log-ev-k8s-1"]
+
+
+def test_k8s_reasons_from_mock_fixture(monkeypatch, capsys):
+    fake_agents(monkeypatch, down=("metric", "trace", "knowledge"))
+    es = collect(incident(metric_prediction()))
+    assert any(i.id.startswith("log-k8s-") and i.data["reason"] == "OOMKilled" for i in es.by_code("EV-06"))
 
 
 def test_one_agent_down_others_collected(monkeypatch, capsys):
@@ -71,9 +115,16 @@ def test_one_agent_down_others_collected(monkeypatch, capsys):
 
 def test_uncoded_kept_aside(monkeypatch, capsys):
     fake_agents(monkeypatch, down=("metric", "log", "trace", "knowledge"))
-    es = collect(incident(log_prediction(), metric_prediction()))
+    bare = [{k: v for k, v in ev.items() if k != "ev_code"} for ev in log_prediction()["evidence"]]
+    es = collect(incident(log_prediction(evidence=bare), metric_prediction()))
     assert [i.id for i in es.uncoded] == ["log-ev-77"]
     assert "log-ev-77" not in {i.id for i in es.items}
+
+
+def test_log_prediction_ev16_is_counted(monkeypatch, capsys):
+    fake_agents(monkeypatch, down=("metric", "log", "trace", "knowledge"))
+    es = collect(incident(log_prediction(), metric_prediction()))
+    assert "EV-16" in es.codes() and es.uncoded == []
 
 
 @pytest.mark.parametrize("status,kept", [("validated", True), ("pending", False)])

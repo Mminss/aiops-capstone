@@ -131,3 +131,81 @@ Log 예측 카드가 ev_code를 안 붙이면 Log가 먼저 장애를 열어도 
 - 시연 신뢰도가 min_to_act(0.8)와 딱 같다 — silent 에이전트가 하나만 생겨도 "신뢰도 부족". 실험하면서 볼 것.
 - `metric.get_series` 인자는 11/6 결정대로 `metrics[], step_s`로 보냄. 조회 구간은 `opened_at − 20분 ~ 지금` (evidence.py 상수).
 - 4~7단계(planner·gate·actuator·pipeline)와 `run_scenario.py`.
+
+## 2026-11-15 (일) — 조치 후보 · 안전 게이트 · dry-run · 파이프라인 (PROMPT_week2 4~7단계)
+
+### 시킨 것
+작은 것 4개 뒤에 4·5·6·7단계. 단계마다 pytest 통과, 커밋은 하지 않음.
+- ① Log detection 카드(burn_rate·probability 없음)는 열린 장애가 없으면 L1로 새로 연다. Trace는 붙기만.
+- ② `evidence.py`에 `log.get_k8s_reasons(service, from, to)` 추가 — `context.reasons[]`의 reason을 EV-06/EV-08로.
+- ③ `FastMCP(..., stateless_http=True)`, `streamablehttp_client(..., terminate_on_close=False)`.
+- ④ `cause_rules.yaml` memory_leak·deploy_regression supporting에 EV-16. `tests/cards.py` Log 예측 카드에 ev_code EV-16.
+- 4 `rca/planner.py` 점수표 + `rules/policy.yaml` · 5 `rca/gate.py` · 6 `rca/actuator.py` · 7 `rca/pipeline.py` + `tests/run_scenario.py`
+
+### 결과
+- pytest **97개 통과** (11/13 48 → 이번 +49: 서버 9 · evidence 6 · cause 1 · planner 10 · actuator 8 · gate 11 · pipeline 7, 기존 3개 수정).
+- mock 4개 + `python -m rca.server` + `python tests/run_scenario.py` (HTTP, Windows):
+
+```
+── T+1m Log 예측 카드      → accepted level=1 INC-20261115-001 attached=false
+── T+2m Metric 예측 카드   → accepted level=2 INC-20261115-001 attached=true
+── 파이프라인 끝 — get_incident
+  "status": "verifying", "level": 2, "cause": "memory_leak", "confidence": 0.9, "silent_agents": [], "note": null
+   조치 후보(action_plan):
+     A11  score 1.0
+     A3   score 0.6
+     A7   제외 — levels [3, 4]에 2 없음
+   게이트 판정(gate_decisions):
+     A11  require_approval  @5 policy   auto_if 불만족: schema_changed=False
+          1 level pass · 2 impact pass (replicas 2 ≥ 2, cpu_ratio 0.35 < 0.6) · 3 dry_run pass (경고로 통과: kubectl 없음)
+          4 repeat pass (10분 안 1번째 < 3) · 5 policy require_approval
+     A3   auto              @5 policy   auto_if 전부 만족: reversible=True, min_confidence=0.8
+   actions:
+     A3 raise_memory_limit t0=2026-11-15T01:28:24.444Z dry_run.ok=None verification={'accepted': True, 'max_wait_s': 120}
+       kubectl set resources deployment/ts-order-service --limits=memory=1Gi --dry-run=server
+── T+5m Metric 검증 카드 (outcome +1) → accepted (장애에 기록만, 상태는 verifying 유지 — store_evaluation은 다음)
+== 요약 INC-20261115-001 · ts-order-service · level 2
+   cause = memory_leak (0.9) OK · actions = ['A3'] OK · status = verifying OK · gate = A11→require_approval, A3→auto
+```
+RCA 콘솔: 첫 바퀴(Log 카드만, L1) `cause=None 원인 불명 → escalated`, Metric 카드로 L2가 되어 두 번째 바퀴에서 memory_leak 0.9 → A3 → verifying.
+
+- **ev_code 없이 온 증거: 0개** (11/13엔 6개 중 1개). ④에서 Log 예측 카드에 EV-16을 채웠고, 이번 바퀴 증거는
+  카드 EV-16·EV-17·EV-05, log.get_evidence EV-10·EV-06, log.get_k8s_reasons EV-06(OOMKilled, `log-k8s-1`), knowledge EV-15(사례 cause 다름 → 보강 안 셈).
+  memory_leak 0.9 = base 0.6 + 보강 3개(EV-06·EV-16·EV-17). 실제 Log가 EV-16을 안 붙이면 0.8로 떨어져 min_to_act 경계.
+- **detection만 올 때 신뢰도 0.7 (PR #7 관찰)** — 예측 카드(EV-17·EV-16) 없이 탐지 카드만 오면 memory_leak 보강이 EV-06 하나뿐이라 0.7 → "신뢰도 부족" → escalated. 프로액티브 경로(예측 카드)가 아니면 지금 규칙으론 자동 조치가 안 나간다.
+- `cause_rules.yaml` 1차 조정(memory_leak 필수 EV-05+EV-06 → EV-05)은 11/13 그대로. 이번에 supporting에 EV-16 추가.
+
+### 부족했던 점
+1. **게이트 2 입력이 없다.** PROMPT는 `state.replicas`·`state.cpu_ratio`를 `metric.get_series(cpu_cores)` 마지막 값으로 보라 했는데,
+   Metric 응답(mock·명세)에 replicas가 없고 cpu_cores는 비율이 아니라 코어 수(0.70)다. 그대로 쓰면 0.70 ≥ 0.6으로 항상 보류 → 대본이 escalated로 끝남.
+   replicas·CPU limit는 Metric이 아니라 **k8s Deployment에서 읽는 게 맞음** — 11/17~ 실제 실행 주에 kubectl로 채움, 그때까지 가정값(reason에 "(가정값)" 표시). Metric 요청은 보류.
+2. PROMPT의 `plan() -> list[ActionCandidate]`로는 "제외 이유도 남긴다"를 담을 곳이 없다.
+3. Log detection으로 L1을 연 뒤 burn_rate 낮은 Metric 카드가 오면 판정기가 0을 돌려줘 `inc.level = 0`이 될 수 있었다 (판정기는 수정 금지).
+4. Windows 콘솔(cp949)에서 파이프라인 로그의 `—`가 `UnicodeEncodeError`를 내서 두 번째 바퀴가 죽었다 (서버는 살고 `escalated`로 기록됨).
+5. dry-run 템플릿의 `<value>`(A3 메모리 한도), `<pod>`(A6)를 채울 값이 어디에도 없다.
+6. 테스트가 `data/`에 scoreboard·gate_decisions를 쓰고, kubectl이 깔린 PC에선 dry-run 결과가 달라진다.
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| 1 | `rules/policy.yaml`에 `impact_check` 추가 — `min_replicas 2, max_cpu_ratio 0.6`(PROMPT 값) + **1차 가정** `cpu_limit_cores 2.0`(cpu_ratio = cpu_cores 마지막 값 / limit), `assume_replicas 2`(응답에 replicas 없을 때. null이면 insufficient_data 보류). 코드엔 숫자 없음. 가정값으로 채우면 게이트 2 reason 끝에 "(가정값)" |
+| 2 | `Plan(cause, level, candidates, excluded)` 데이터클래스. incident `action_plan`에 후보(score)와 제외(reason) 함께 기록 |
+| 3 | server.py: 열린 장애에 붙는 카드는 `level = max(prev_level, 판정값)` — 카드 한 장으로 단계가 내려가지 않음 (새로 열 땐 판정값 그대로). 테스트 3개 |
+| 4 | `server.py __main__`·`run_scenario.py`에서 `sys.stdout.reconfigure(encoding="utf-8", errors="replace")` |
+| 5 | `rules/policy.yaml action_params: {A3: {value: 1Gi}}` (1차 고정값). `<name>`=서비스, `<current>`=replicas는 코드가 채움. 못 채우면 dry-run `ok False` → 게이트 3 block |
+| 6 | `conftest.py` autouse: `planner.DATA_DIR`·`gate.DATA_DIR`을 tmp_path로, `shutil.which`→None, `RCA_EXECUTE`·`RCA_KILL_SWITCH` 환경변수 제거 |
+
+그 밖에 결정한 것:
+- `K8S_REASON_CODES`는 Log 에이전트(`feat/log-k8s-reasons`)와 같게: OOMKilled·OOMKilling·BackOff·CrashLoopBackOff → EV-06, Evicted·Preempting·NodeNotReady → EV-08. Log가 `evidence[]`에 이미 코드를 붙여 보낸 같은 (pod, reason)은 한 번만 셈.
+- 게이트 4(반복 제한)의 "10분·3번째"는 `action_policy.yaml global_rules.repeat_limit`의 키 `same_action_same_service_within_10min_gte: 3`에서 파싱. 시도 기록은 메모리(`gate.record_attempt`, 파이프라인이 dry-run 뒤에 남김).
+- A11(롤백)은 `schema_changed`를 모르면(state에 없음) 조건 불만족 → `require_approval`. 그래서 대본에서 1위 A11이 아니라 A3가 auto로 나간다.
+- `executing`·`verifying` 중엔 카드가 더 와도(단계가 올라도) 파이프라인을 다시 돌리지 않는다 — 검증 결과를 기다림. `escalated`는 다시 돈다.
+- 킬 스위치는 환경변수 `RCA_KILL_SWITCH=1` → `global_rules.kill_switch` → block.
+
+### 남은 것
+- 11/17~ 실제 실행 주: replicas·CPU limit를 kubectl(Deployment)로 읽어 `assume_replicas`·`cpu_limit_cores` 가정 제거.
+- 원인 불명 처리: L1(예측 한 장)은 `diagnosing` 유지 + note "원인 불명 — 추가 증거 대기", L2 이상은 `escalated` (pipeline `WAIT_LEVEL`).
+- 게이트 5에서 state에 없는 값(stateless·schema_changed)은 reason에 "알 수 없음(state에 없음)"으로 구분.
+- 검증 카드(`report_verification`)를 받은 뒤 `resolved`/`rolled_back` 전이 + `knowledge.store_evaluation` + `planner.update` 호출 — 다음 주.
+- `require_approval`·`hold`일 때 사람에게 알리는 경로(지금은 escalated로만 남김), `approval_wait_s`·`cooldown_s`는 파일에만 있고 아직 안 씀.
+- detection만 오는 경로의 신뢰도 0.7 — 규칙을 낮출지(min_to_act), 탐지 카드에 보강 증거를 더 받을지 결정 필요.

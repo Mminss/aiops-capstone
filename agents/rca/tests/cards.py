@@ -39,7 +39,7 @@ def log_prediction(msg_id="log-20261109-052000-ts-order", **over):
         "horizon_min": 15,
         "probability": 0.7,
         "evidence": [
-            {"id": "log-ev-77", "detail": "OutOfMemory 경고 증가",
+            {"id": "log-ev-77", "ev_code": "EV-16", "detail": "OutOfMemory 경고 증가 (전조 패턴)",
              "data": {"template_id": "T0042", "count": 31, "baseline": 2}},
         ],
     }
