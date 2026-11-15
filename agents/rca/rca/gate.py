@@ -181,9 +181,10 @@ def check(incident: Incident, result: CauseResult, cand: ActionCandidate, state:
 
     # 3 dry-run
     dry = actuator.dry_run(cand, target or {"name": incident.service})
+    why = dry.get("reason", dry["output"])          # 한 줄 요약. 원문 전체는 dry["output"] 에
     if dry["ok"] is False:
-        return stop(3, "block", f"dry-run 실패: {dry['output']}")
-    passed(3, "dry-run ok" if dry["ok"] else f"경고로 통과 ({dry['output']})")
+        return stop(3, "block", f"dry-run 실패: {why}")
+    passed(3, "dry-run ok" if dry["ok"] else f"경고로 통과 ({why})")
 
     # 4 반복 제한
     minutes, limit = repeat_rule(ap)

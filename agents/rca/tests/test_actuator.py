@@ -58,10 +58,40 @@ def test_dry_run_with_kubectl_but_no_cluster(monkeypatch):
     assert r["ok"] is None and "클러스터 없음" in r["output"]
 
 
+MEMCACHE_STDERR = (
+    'E1115 11:29:58.676847   21516 memcache.go:381] "Couldn\'t get current server API group list" '
+    'err="Get \\"http://localhost:8080/api?timeout=32s\\": dial tcp [::1]:8080: connectex: refused"\n'
+    'E1115 11:29:58.681407   21516 memcache.go:381] "Couldn\'t get current server API group list" '
+    'err="Get \\"http://localhost:8080/api?timeout=32s\\": dial tcp [::1]:8080: connectex: refused"\n'
+    '\n'
+    'Unable to connect to the server: dial tcp [::1]:8080: connectex: No connection could be made '
+    'because the target machine actively refused it.\n'
+)
+
+
+def test_dry_run_reason_is_last_stderr_line_only(monkeypatch):
+    """여러 줄 stderr → output 은 원문 전체, reason 은 마지막 비어 있지 않은 줄만 (memcache.go 경고 제외)."""
+    fake_kubectl(monkeypatch, 1, stderr=MEMCACHE_STDERR)
+    r = actuator.dry_run(cand("A11"), {"name": "ts-order-service"})
+    assert r["ok"] is None
+    assert "memcache.go" in r["output"] and r["output"].count("\n") >= 3          # 원문 그대로
+    assert r["reason"] == ("클러스터 없음: Unable to connect to the server: dial tcp [::1]:8080: connectex: "
+                           "No connection could be made because the target machine actively refused it.")
+    assert "memcache.go" not in r["reason"] and "\n" not in r["reason"]
+
+
+def test_short_reason_caps_at_200_chars():
+    long_line = "x" * 500
+    reason = actuator.short_reason(f"warning line\n{long_line}\n", "클러스터 없음: ")
+    assert len(reason) == actuator.REASON_MAX and reason.endswith("…") and reason.startswith("클러스터 없음: xxx")
+    assert actuator.short_reason("") == ""
+
+
 def test_dry_run_with_kubectl_real_failure(monkeypatch):
     fake_kubectl(monkeypatch, 1, stderr='Error from server (NotFound): deployments.apps "ts-order-service" not found')
     r = actuator.dry_run(cand("A11"), {"name": "ts-order-service"})
     assert r["ok"] is False and "NotFound" in r["output"]
+    assert r["reason"] == 'Error from server (NotFound): deployments.apps "ts-order-service" not found'
 
 
 def test_execute_refused_without_env(monkeypatch):
