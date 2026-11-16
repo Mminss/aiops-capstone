@@ -3,6 +3,7 @@
 환경 변수
   LOG_SOURCE            fake(기본) | loki
   LOKI_URL / LOKI_SELECTOR  LOG_SOURCE=loki 일 때. 선택자 기본 {app="$service"}
+  LOKI_K8S_SELECTOR     K8s 이벤트(event exporter) 선택자. 기본 {job="k8s-events"} |= "$service"
   RCA_MCP_URL           카드를 보낼 RCA 서버 (기본 http://127.0.0.1:8105/mcp)
   LOG_SERVICES          감시할 서비스, 쉼표로 구분 (기본 ts-order-service)
   LOG_FIXED_PREDICTION  mock 예측 'ts-order-service:15:0.82' (비우면 예측 카드 없음)
@@ -51,14 +52,23 @@ def build_server(agent: LogAgent) -> FastMCP:
     async def get_templates(template_ids: list[str]) -> dict:
         return agent.get_templates(template_ids)
 
+    @mcp.tool(name="get_k8s_reasons", description="[from, to) 의 서비스 파드 K8s Warning 이벤트 reason (OOMKilling · BackOff · Evicted …)")
+    @from_alias
+    async def get_k8s_reasons(
+        service: str, from_: Annotated[str, Field(alias="from")], to: str, msg_id: str | None = None,
+    ) -> dict:
+        return await agent.get_k8s_reasons(service, from_, to, msg_id)
+
     return mcp
 
 
 def build_agent() -> LogAgent:
     if os.environ.get("LOG_SOURCE", "fake") == "loki":
-        source = LokiLogSource(os.environ["LOKI_URL"], os.environ.get("LOKI_SELECTOR", '{app="$service"}'))
+        url = os.environ["LOKI_URL"]
+        source = LokiLogSource(url, os.environ.get("LOKI_SELECTOR", '{app="$service"}'))
+        k8s_events = LokiLogSource(url, os.environ.get("LOKI_K8S_SELECTOR", '{job="k8s-events"} |= "$service"'))
     else:
-        source = FakeLogSource()
+        source, k8s_events = FakeLogSource(), FakeLogSource()
     data = Path(os.environ.get("DATA_DIR", "data"))
     rca = RcaClient(McpRcaTransport(os.environ.get("RCA_MCP_URL", "http://127.0.0.1:8105/mcp")))
     return LogAgent(
@@ -66,6 +76,7 @@ def build_agent() -> LogAgent:
         ids=IdGen("log", data / "log_ids.json"),
         book=TemplateBook(data / "drain3_state.bin"),
         predictor=FixedLogPredictor(os.environ.get("LOG_FIXED_PREDICTION", "")),
+        k8s_events=k8s_events,
     )
 
 

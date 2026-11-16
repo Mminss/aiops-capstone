@@ -10,11 +10,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable
 
-from aiops_common.envelope import IdGen, evidence, from_iso, make_card, now_utc, response
+from aiops_common.envelope import IdGen, evidence, from_iso, make_card, now_utc, response, to_iso
 from aiops_common.policy import Policy
 from aiops_common.rca_client import RcaClient
 
-from .source import LogSource
+from .source import LogSource, parse_k8s_event
 from .templates import ERROR_LEVELS, TemplateBook, level_of
 
 log = logging.getLogger(__name__)
@@ -40,6 +40,11 @@ EV_KEYWORDS = (
                "pool exhausted", "broken pipe")),
     ("EV-11", ("config", "failed to start", "startup", "bean creation", "missing property", "invalid value")),
 )
+
+
+# K8s 이벤트 reason → 증거 코드 (evidence_codes.yaml: EV-06 OOMKilled·재시작, EV-08 노드 압박·Evicted). 그 밖의 reason 은 context 에만
+K8S_EV_CODES = {"OOMKilled": "EV-06", "OOMKilling": "EV-06", "BackOff": "EV-06", "CrashLoopBackOff": "EV-06",
+                "Evicted": "EV-08", "Preempting": "EV-08", "NodeNotReady": "EV-08"}
 
 
 def ev_code_for(tc: TemplateCount) -> str | None:
@@ -73,8 +78,10 @@ class LogAgent:
         book: TemplateBook | None = None,
         predictor: FixedLogPredictor | None = None,
         clock: Callable[[], datetime] = now_utc,
+        k8s_events: LogSource | None = None,
     ):
         self.source = source
+        self.k8s_events = k8s_events  # event exporter 가 Loki 에 넣은 K8s 이벤트. 없으면 get_k8s_reasons 는 빈 목록
         self.rca = rca
         self.policy = policy or Policy()
         self.ids = ids or IdGen("log")
@@ -222,3 +229,27 @@ class LogAgent:
     def get_templates(self, template_ids: list[str]) -> dict:
         """{T0042: "원문"} 사전 그대로 (RCA mock · Knowledge 명세 모양). 모르는 번호는 null."""
         return {tid: self.book.text(tid) for tid in template_ids}
+
+    async def get_k8s_reasons(self, service: str, from_: str, to: str, msg_id: str | None = None) -> dict:
+        """[from, to) 의 이 서비스 파드 Warning 이벤트 (OOMKilling · BackOff · Evicted …). (파드, reason) 별 첫 시각과 횟수."""
+        start, end = from_iso(from_), from_iso(to)
+        seen: dict[tuple[str, str], dict] = {}
+        for at, line in await self.k8s_events.lines(service, start, end) if self.k8s_events else []:
+            ev = parse_k8s_event(line)
+            if not ev or not ev[0].startswith(f"{service}-"):
+                continue
+            if ev in seen:
+                seen[ev]["count"] += 1
+            else:
+                seen[ev] = {"pod": ev[0], "reason": ev[1], "at": to_iso(at), "count": 1}
+        reasons = list(seen.values())
+        items = [
+            evidence(self.ids.evidence_id(), f"{r['pod']} {r['reason']} {r['count']}회 (처음 {r['at']})",
+                     {"pod": r["pod"], "reason": r["reason"], "count": r["count"], "at": r["at"]},
+                     ev_code=K8S_EV_CODES[r["reason"]])
+            for r in reasons if r["reason"] in K8S_EV_CODES
+        ]
+        return response(
+            msg_id=self.ids.msg_id(service), reply_to=msg_id, source="log", service=service,
+            context={"reasons": reasons}, evidence=items,
+        )
