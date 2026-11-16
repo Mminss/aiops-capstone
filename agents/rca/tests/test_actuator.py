@@ -46,6 +46,29 @@ def fake_kubectl(monkeypatch, returncode, stdout="", stderr=""):
     return ran
 
 
+def deployment_json(replicas=2, cpu="2", memory="2Gi", limits=True):
+    """kubectl get deployment -o json 모양 (필요한 칸만)."""
+    import json
+    resources = {"limits": {k: v for k, v in (("cpu", cpu), ("memory", memory)) if v is not None}} if limits else {}
+    return json.dumps({"kind": "Deployment", "spec": {"replicas": replicas,
+                       "template": {"spec": {"containers": [{"name": "app", "image": "nginx", "resources": resources}]}}}})
+
+
+def fake_deployment(monkeypatch, replicas=2, cpu="2", memory="2Gi"):
+    """`get deployment … -o json` 에는 deployment_json 을, 나머지 명령(dry-run·실행·롤백)에는 returncode 0 을 주는 가짜 kubectl."""
+    ran = []
+    body = deployment_json(replicas, cpu, memory)
+
+    def run(args, **kw):
+        ran.append(args)
+        out = body if (args[1] == "get" and "json" in args) else ""
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(actuator.shutil, "which", lambda name: "C:/bin/kubectl.exe")
+    monkeypatch.setattr(actuator.subprocess, "run", run)
+    return ran
+
+
 def test_dry_run_with_kubectl_ok(monkeypatch):
     ran = fake_kubectl(monkeypatch, 0, stdout="deployment.apps/ts-order-service resource requirements updated (server dry run)")
     r = actuator.dry_run(cand("A3"), {"name": "ts-order-service", "value": "1Gi"})
@@ -54,8 +77,8 @@ def test_dry_run_with_kubectl_ok(monkeypatch):
 
 # ---- 네임스페이스: 모든 kubectl 명령 끝에 -n <RCA_NAMESPACE> ----
 def test_every_kubectl_call_gets_namespace_flag(monkeypatch):
-    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")
-    actuator.current_memory_limit("ts-order-service")
+    ran = fake_kubectl(monkeypatch, 0, stdout=deployment_json())
+    actuator.deployment_snapshot("ts-order-service")
     r = actuator.dry_run(cand("A11"), {"name": "ts-order-service"})
     monkeypatch.setenv("RCA_EXECUTE", "1")
     actuator.execute(cand("A11"), {"name": "ts-order-service"})
@@ -234,39 +257,44 @@ def test_dry_run_marks_assumed_memory_limit_in_reason():
     assert r["ok"] is None and r["reason"] == "kubectl 없음 (가정값: memory_limit)"
 
 
-def test_current_memory_limit_without_kubectl_is_none():
-    assert actuator.current_memory_limit("ts-order-service") is None
+# ---- Deployment 현재 값: -o json 한 번 → snapshot, 얇은 함수 세 개 ----
+def test_snapshot_without_kubectl_is_none():
+    assert actuator.deployment_snapshot("ts-order-service") is None
+    assert actuator.current_memory_limit(None) is None and actuator.current_replicas(None) is None
+    assert actuator.current_cpu_limit_cores(None) is None
 
 
-def test_current_memory_limit_reads_jsonpath(monkeypatch):
-    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")
-    assert actuator.current_memory_limit("ts-order-service") == "2Gi"
-    assert ran[0][:4] == ["kubectl", "get", "deployment/ts-order-service", "-o"]
-    assert ran[0][4] == "jsonpath={.spec.template.spec.containers[0].resources.limits.memory}"
+def test_snapshot_reads_json_once(monkeypatch, capsys):
+    ran = fake_kubectl(monkeypatch, 0, stdout=deployment_json(replicas=3, cpu="500m", memory="2Gi"))
+    snap = actuator.deployment_snapshot("ts-order-service")
+    assert snap == {"replicas": 3, "cpu_limit_cores": 0.5, "memory_limit": "2Gi"}
+    assert len(ran) == 1 and ran[0] == ["kubectl", "get", "deployment/ts-order-service", "-o", "json", "-n", "default"]
+    assert actuator.current_replicas(snap) == 3 and actuator.current_cpu_limit_cores(snap) == pytest.approx(0.5)
+    assert actuator.current_memory_limit(snap) == "2Gi"
+    assert "deployment: replicas=3 cpu_limit=0.5 memory_limit=2Gi" in capsys.readouterr().out
 
 
-def test_current_memory_limit_no_cluster_or_empty_is_none(monkeypatch):
+def test_snapshot_no_cluster_or_not_json_is_none(monkeypatch, capsys):
     fake_kubectl(monkeypatch, 1, stderr="The connection to the server localhost:8080 was refused")
-    assert actuator.current_memory_limit("ts-order-service") is None
-    fake_kubectl(monkeypatch, 0, stdout="")                                   # limit 이 안 걸린 Deployment
-    assert actuator.current_memory_limit("ts-order-service") is None
+    assert actuator.deployment_snapshot("ts-order-service") is None
+    fake_kubectl(monkeypatch, 0, stdout="2Gi")                                    # JSON 아님
+    assert actuator.deployment_snapshot("ts-order-service") is None
+    fake_kubectl(monkeypatch, 1, stderr='Error from server (NotFound): deployments.apps "ts-order-service" not found')
+    assert actuator.deployment_snapshot("ts-order-service") is None
+    out = capsys.readouterr().out
+    assert "Deployment 확인 불가 (클러스터 없음" in out and "JSON 이 아님" in out and "NotFound" in out
 
 
-# ---- Deployment 현재 값: replicas · CPU limit ----
-def test_current_replicas_reads_jsonpath(monkeypatch):
-    ran = fake_kubectl(monkeypatch, 0, stdout="2")
-    assert actuator.current_replicas("ts-order-service") == 2
-    assert ran[0][:5] == ["kubectl", "get", "deployment/ts-order-service", "-o", "jsonpath={.spec.replicas}"]
-    assert ran[0][-2:] == ["-n", "default"]
-
-
-def test_current_replicas_none_without_cluster_or_garbage(monkeypatch, capsys):
-    assert actuator.current_replicas("ts-order-service") is None                   # kubectl 없음 (conftest)
-    fake_kubectl(monkeypatch, 1, stderr="The connection to the server localhost:8080 was refused")
-    assert actuator.current_replicas("ts-order-service") is None
-    fake_kubectl(monkeypatch, 0, stdout="abc")
-    assert actuator.current_replicas("ts-order-service") is None
-    assert "replicas 값을 읽을 수 없음" in capsys.readouterr().out
+def test_snapshot_missing_or_bad_fields_are_none(monkeypatch, capsys):
+    fake_kubectl(monkeypatch, 0, stdout=deployment_json(replicas=2, limits=False))        # limit 이 안 걸린 Deployment
+    assert actuator.deployment_snapshot("ts-order-service") == {"replicas": 2, "cpu_limit_cores": None, "memory_limit": None}
+    fake_kubectl(monkeypatch, 0, stdout=deployment_json(replicas="abc", cpu="2Gi", memory="2Gi"))
+    snap = actuator.deployment_snapshot("ts-order-service")
+    assert snap == {"replicas": None, "cpu_limit_cores": None, "memory_limit": "2Gi"}
+    out = capsys.readouterr().out
+    assert "replicas 값을 읽을 수 없음" in out and "CPU 양을 읽을 수 없음" in out
+    fake_kubectl(monkeypatch, 0, stdout='{"kind": "Deployment"}')                    # spec 자체가 없음
+    assert actuator.deployment_snapshot("ts-order-service") == {"replicas": None, "cpu_limit_cores": None, "memory_limit": None}
 
 
 @pytest.mark.parametrize("text,cores", [("2", 2.0), ("500m", 0.5), ("1.5", 1.5), ("100m", 0.1), ("0", 0.0)])
@@ -274,13 +302,7 @@ def test_parse_cpu_cores(text, cores):
     assert actuator.parse_cpu_cores(text) == pytest.approx(cores)
 
 
-def test_current_cpu_limit_cores(monkeypatch, capsys):
-    ran = fake_kubectl(monkeypatch, 0, stdout="500m")
-    assert actuator.current_cpu_limit_cores("ts-order-service") == pytest.approx(0.5)
-    assert ran[0][4] == "jsonpath={.spec.template.spec.containers[0].resources.limits.cpu}"
-    fake_kubectl(monkeypatch, 0, stdout="")                                       # limit 이 안 걸린 Deployment
-    assert actuator.current_cpu_limit_cores("ts-order-service") is None
-    fake_kubectl(monkeypatch, 0, stdout="2Gi")
-    assert actuator.current_cpu_limit_cores("ts-order-service") is None
-    with pytest.raises(ValueError):
-        actuator.parse_cpu_cores("2Gi")
+def test_parse_cpu_cores_rejects_garbage():
+    for bad in ("2Gi", "", "abc", "1.5 cores"):
+        with pytest.raises(ValueError):
+            actuator.parse_cpu_cores(bad)

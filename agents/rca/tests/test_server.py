@@ -390,8 +390,8 @@ def test_verification_card_cancels_timeout(monkeypatch, capsys):
 # ---- outcome −1 + RCA_EXECUTE=1: 롤백 실행 → rolled_back ----
 def _executed_flow(monkeypatch, outcome, rollback_rc=0, env="1"):
     """실제 적용된 조치(가짜 kubectl, RCA_EXECUTE=1)에 검증 카드를 보낸다. rollback_rc 는 롤백 명령의 반환코드."""
-    from tests.test_actuator import fake_kubectl
-    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")
+    from tests.test_actuator import fake_deployment
+    ran = fake_deployment(monkeypatch)                                             # get -o json → 2Gi, 나머지 returncode 0
     real_run = server.actuator.subprocess.run
 
     def run_(args, **kw):

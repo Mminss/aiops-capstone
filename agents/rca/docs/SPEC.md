@@ -186,5 +186,7 @@ dry-run 명령: 카탈로그 `actions.<id>.dry_run`(있으면 그것, `--dry-run
 검증 카드 outcome −1 → 2절 표. 롤백 뒤 `rolled_back`으로 닫고 점수표 갱신(reward −1) + `knowledge.store_evaluation`(outcome −1)은 그대로 나간다.
 kind 확인 결과(11/17): A3 2Gi → 실행 `3072Mi`(k8s 표기 `3Gi`) → −1 → 롤백 → `2Gi`, status `rolled_back`. admin kubeconfig와 SA `rca-actuator`(deploy/) 둘 다.
 
-게이트 2 입력(11/17 오후): `replicas` = Metric 응답 → Deployment `.spec.replicas`(kubectl) → `policy.yaml assume_replicas`(가정값 표시),
-`cpu_limit_cores` = Deployment `limits.cpu`(kubectl, "2"·"500m" → 코어) → `policy.yaml cpu_limit_cores`(가정값 표시). 둘 다 Deployment에서 읽히면 reason에 "(가정값)"이 없다.
+게이트 2·A3 입력(11/17 오후): 파이프라인 한 바퀴에 `kubectl get deployment/<service> -o json` **한 번**(`actuator.deployment_snapshot`)으로
+`{replicas, cpu_limit_cores, memory_limit}`를 읽는다. `replicas` = Metric 응답 → snapshot `.spec.replicas` → `policy.yaml assume_replicas`(가정값 표시),
+`cpu_limit_cores` = snapshot `limits.cpu`("2"·"500m" → 코어) → `policy.yaml cpu_limit_cores`(가정값 표시), A3 현재 한도 = snapshot `limits.memory` → `default_value`(가정값 표시).
+snapshot을 못 읽으면(kubectl·클러스터 없음) 전부 가정값 경로. 둘 다 Deployment에서 읽히면 게이트 2 reason에 "(가정값)"이 없다.

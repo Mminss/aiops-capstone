@@ -9,6 +9,7 @@ from rca.evidence import EvidenceSet
 from rca.planner import load_policy
 
 from tests.cards import log_prediction, metric_prediction, trace_detection
+from tests.test_actuator import fake_deployment
 from tests.test_evidence import NOW, fake_agents, incident
 
 
@@ -162,7 +163,7 @@ def test_gate_check_does_not_block_event_loop(monkeypatch, capsys):
 # ---- A3 메모리 한도: 현재 값(kubectl) × increase_factor, max_value 로 제한 ----
 def test_a3_raises_current_limit_by_factor(monkeypatch, capsys):
     calls = fake_agents(monkeypatch)
-    monkeypatch.setattr(actuator, "current_memory_limit", lambda name: "2Gi")
+    monkeypatch.setattr(actuator, "deployment_snapshot", lambda name: {"replicas": None, "cpu_limit_cores": None, "memory_limit": "2Gi"})
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert a["action_id"] == "A3" and a["target"]["value"] == "3072Mi" and a["target"]["current_memory"] == "2Gi"
@@ -174,7 +175,7 @@ def test_a3_raises_current_limit_by_factor(monkeypatch, capsys):
 
 def test_a3_unknown_current_limit_uses_default_and_marks_assumed(monkeypatch, capsys):
     fake_agents(monkeypatch)
-    monkeypatch.setattr(actuator, "current_memory_limit", lambda name: None)
+    monkeypatch.setattr(actuator, "deployment_snapshot", lambda name: None)
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert a["target"]["value"] == "1Gi" and a["target"]["current_memory"] is None
@@ -185,7 +186,7 @@ def test_a3_unknown_current_limit_uses_default_and_marks_assumed(monkeypatch, ca
 
 def test_a3_at_max_value_is_blocked_at_gate_3(monkeypatch, capsys):
     fake_agents(monkeypatch)
-    monkeypatch.setattr(actuator, "current_memory_limit", lambda name: "4Gi")      # max_value 4Gi → 새 값 4096Mi = 현재
+    monkeypatch.setattr(actuator, "deployment_snapshot", lambda name: {"replicas": 2, "cpu_limit_cores": 2.0, "memory_limit": "4Gi"})   # max_value 4Gi → 새 값 4096Mi = 현재
     inc = run(incident(log_prediction(), metric_prediction()))
     d = next(d for d in inc.gate_decisions if d["action_id"] == "A3")
     assert d["result"] == "block" and d["gate"] == 3
@@ -195,20 +196,19 @@ def test_a3_at_max_value_is_blocked_at_gate_3(monkeypatch, capsys):
 
 # ---- 실제 적용 경로: RCA_EXECUTE=1 + 게이트 auto + dry-run ok True 일 때만 actuator.execute ----
 def kubectl_commands(ran):
-    """kubectl 호출 순서 (조회 `get` 은 뺀다 — 현재 한도 읽기는 A3 target 을 만들 때 중간에 끼어든다)."""
+    """kubectl 호출 순서 (조회 `get` 은 뺀다 — Deployment snapshot 은 바퀴 첫머리에 한 번)."""
     return [" ".join(a) for a in ran if a[1] != "get"]
 
 
 def test_execute_runs_when_enabled_and_dry_run_ok(monkeypatch, capsys):
-    from tests.test_actuator import fake_kubectl
     fake_agents(monkeypatch)
-    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")                 # get(현재 한도)=2Gi, dry-run·execute 는 returncode 0
+    ran = fake_deployment(monkeypatch)                                 # get -o json: replicas 2 · cpu 2 · memory 2Gi, dry-run·execute 는 returncode 0
     monkeypatch.setenv("RCA_EXECUTE", "1")
     inc = run(incident(log_prediction(), metric_prediction()))
     assert inc.status == "verifying"
     a = inc.actions[0]
     assert a["action_id"] == "A3" and a["dry_run"]["ok"] is True
-    assert a["executed"]["ok"] is True and a["executed"]["at"] and a["executed"]["output"] == "2Gi"
+    assert a["executed"]["ok"] is True and a["executed"]["at"] and a["executed"]["output"] == ""
     assert a["executed"]["command"] == "kubectl set resources deployment/ts-order-service --limits=memory=3072Mi -n default"
     assert a["rollback_command"] == "kubectl set resources deployment/ts-order-service --limits=memory=2Gi"   # 실행 전 한도
     assert a["rolled_back"] is None
@@ -219,9 +219,8 @@ def test_execute_runs_when_enabled_and_dry_run_ok(monkeypatch, capsys):
 
 
 def test_execute_skipped_without_env(monkeypatch, capsys):
-    from tests.test_actuator import fake_kubectl
     fake_agents(monkeypatch)
-    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")
+    ran = fake_deployment(monkeypatch)
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert inc.status == "verifying" and a["dry_run"]["ok"] is True
@@ -240,9 +239,8 @@ def test_execute_skipped_when_dry_run_not_confirmed(monkeypatch, capsys):
 
 
 def test_execute_failure_escalates(monkeypatch, capsys):
-    from tests.test_actuator import fake_kubectl
     calls = fake_agents(monkeypatch)
-    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")
+    ran = fake_deployment(monkeypatch)
     real_run = actuator.subprocess.run
 
     def run_(args, **kw):
@@ -260,51 +258,36 @@ def test_execute_failure_escalates(monkeypatch, capsys):
     assert not any((ag, t) == ("metric", "start_verification") for ag, t, _ in calls)   # 실패하면 검증 요청 안 보냄
 
 
-# ---- 게이트 2 입력: replicas·CPU limit 를 Deployment(kubectl) 에서 읽는다. 못 읽으면 policy 가정값 ----
-def fake_deployment(monkeypatch, replicas="2", cpu="2", memory="2Gi"):
-    """kubectl get deployment … jsonpath 별로 다른 값을 주는 가짜 kubectl. 나머지 명령(dry-run·실행)은 returncode 0."""
-    import subprocess
-    ran = []
-    by_path = {actuator.REPLICAS_JSONPATH: replicas, actuator.CPU_LIMIT_JSONPATH: cpu, actuator.MEMORY_LIMIT_JSONPATH: memory}
-
-    def run_(args, **kw):
-        ran.append(args)
-        out = next((v for k, v in by_path.items() if f"jsonpath={k}" in args), "")
-        return subprocess.CompletedProcess(args, 0, out, "")
-
-    monkeypatch.setattr(actuator.shutil, "which", lambda name: "C:/bin/kubectl.exe")
-    monkeypatch.setattr(actuator.subprocess, "run", run_)
-    return ran
-
-
+# ---- 게이트 2·A3 입력: Deployment snapshot (kubectl get -o json 한 바퀴에 한 번). 못 읽으면 policy 가정값 ----
 def test_replicas_and_cpu_limit_from_deployment_without_assumption(monkeypatch, capsys):
     fake_agents(monkeypatch)
-    ran = fake_deployment(monkeypatch, replicas="2", cpu="2")
+    ran = fake_deployment(monkeypatch, replicas=2, cpu="2", memory="2Gi")
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert a["state"] == "replicas 2 (deployment), cpu_cores 0.7 / (replicas 2 × limit 2.0 (deployment))"
     for d in inc.gate_decisions:
         assert d["checks"][1]["reason"] == "대체 규칙 만족: replicas 2 ≥ 2, cpu_ratio 0.17 < 0.6"     # (가정값) 없음
-    assert a["target"]["current"] == 2
+    assert a["target"]["current"] == 2 and a["target"]["current_memory"] == "2Gi" and a["target"]["value"] == "3072Mi"
     gets = [x for x in ran if x[1] == "get"]
-    assert [x[4] for x in gets] == [f"jsonpath={actuator.REPLICAS_JSONPATH}", f"jsonpath={actuator.CPU_LIMIT_JSONPATH}",
-                                    f"jsonpath={actuator.MEMORY_LIMIT_JSONPATH}"]
+    assert len(gets) == 1 and gets[0][:5] == ["kubectl", "get", "deployment/ts-order-service", "-o", "json"]   # 바퀴당 한 번
+    assert ran[0] is gets[0]                                                       # 바퀴 첫머리, dry-run 전에
+    assert len(ran) == 3                                                           # get + A11 dry-run + A3 dry-run
 
 
 def test_build_state_values_from_deployment():
     pol = {"impact_check": {"min_replicas": 2, "max_cpu_ratio": 0.6, "cpu_limit_cores": 2.0, "assume_replicas": 2}}
     es = EvidenceSet(series={"cpu_cores": [0.61, 0.63, None, 0.70]})
-    st = pipeline.build_state(es, pol, None)                                       # service 없음 → kubectl 안 부름 → 가정값
+    st = pipeline.build_state(es, pol, None)                                       # snapshot 없음 → 가정값
     assert st.replicas == 2 and st.assumed == ["replicas", "cpu_limit_cores"]
 
 
 def test_build_state_prefers_metric_replicas_then_deployment(monkeypatch):
     pol = {"impact_check": {"min_replicas": 2, "max_cpu_ratio": 0.6, "cpu_limit_cores": 2.0, "assume_replicas": 2}}
-    fake_deployment(monkeypatch, replicas="3", cpu="500m")
-    st = pipeline.build_state(EvidenceSet(series={"cpu_cores": [0.70]}), pol, "ts-order-service")
+    snap = {"replicas": 3, "cpu_limit_cores": 0.5, "memory_limit": "2Gi"}
+    st = pipeline.build_state(EvidenceSet(series={"cpu_cores": [0.70]}), pol, snap)
     assert st.replicas == 3 and st.cpu_ratio == pytest.approx(0.70 / (3 * 0.5)) and st.assumed == []
     assert st.source == "replicas 3 (deployment), cpu_cores 0.7 / (replicas 3 × limit 0.5 (deployment))"
-    st = pipeline.build_state(EvidenceSet(series={"cpu_cores": [0.70], "replicas": 4}), pol, "ts-order-service")
+    st = pipeline.build_state(EvidenceSet(series={"cpu_cores": [0.70], "replicas": 4}), pol, snap)
     assert st.replicas == 4 and st.cpu_ratio == pytest.approx(0.70 / (4 * 0.5))
     assert st.source == "cpu_cores 0.7 / (replicas 4 × limit 0.5 (deployment))"      # Metric 값이 먼저 — replicas 출처 표시 없음
 
@@ -320,14 +303,25 @@ def test_no_cluster_falls_back_to_assumed_values(monkeypatch, capsys):
     assert a["target"]["current"] == 2 and a["target"]["assumed"] == ["memory_limit"]
 
 
+def test_snapshot_partial_values_fall_back_per_field(monkeypatch, capsys):
+    """limit 이 안 걸린 Deployment: replicas 는 snapshot, CPU limit 은 가정값, A3 메모리는 default_value + 가정값 표시."""
+    fake_agents(monkeypatch)
+    fake_deployment(monkeypatch, replicas=3, cpu=None, memory=None)
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert a["state"] == "replicas 3 (deployment), cpu_cores 0.7 / (replicas 3 × limit 2.0 (가정))"
+    assert all(d["checks"][1]["reason"].endswith("(가정값)") for d in inc.gate_decisions)
+    assert a["target"]["current"] == 3 and a["target"]["current_memory"] is None and a["target"]["assumed"] == ["memory_limit"]
+
+
 def test_a1_rollback_uses_deployment_replicas(monkeypatch):
     from rca.planner import ActionCandidate, load_catalog
-    fake_deployment(monkeypatch, replicas="3", cpu="2")
+    snap = {"replicas": 3, "cpu_limit_cores": 2.0, "memory_limit": "2Gi"}
     pol = load_policy()
-    st = pipeline.build_state(EvidenceSet(series={"cpu_cores": [0.70]}), pol, "ts-order-service")
+    st = pipeline.build_state(EvidenceSet(series={"cpu_cores": [0.70]}), pol, snap)
     c = ActionCandidate("A1", 1.0, load_catalog()["actions"]["A1"])
     inc = incident(metric_prediction())
-    target = pipeline._target(inc, c, st, pol)
+    target = pipeline._target(inc, c, st, pol, snap)
     assert target["current"] == 3
     assert actuator.fill(c.execute, target) == "kubectl scale deployment/ts-order-service --replicas=5"
     assert actuator.rollback_command(c, target) == "kubectl scale deployment/ts-order-service --replicas=3"

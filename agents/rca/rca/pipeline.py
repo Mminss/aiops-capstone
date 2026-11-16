@@ -37,24 +37,24 @@ def _last(values) -> float | None:
     return None
 
 
-def build_state(es: EvidenceSet, pol: dict, service: str | None = None) -> State:
+def build_state(es: EvidenceSet, pol: dict, snapshot: dict | None = None) -> State:
     """게이트가 볼 값. cpu_ratio = metric.get_series 응답(es.series) cpu_cores 마지막 값 / (replicas × cpu_limit_cores).
-    replicas: Metric 응답 → (service 가 있으면) Deployment .spec.replicas (kubectl) → policy.yaml impact_check.assume_replicas (가정값 표시, null 이면 보류).
-    cpu_limit_cores: Deployment limits.cpu (kubectl) → policy.yaml impact_check.cpu_limit_cores (가정값 표시).
-    kubectl 은 블로킹이라 파이프라인은 to_thread 로 부른다."""
+    snapshot = actuator.deployment_snapshot (파이프라인이 한 바퀴에 한 번 찍어 넘긴다. None = 못 읽음).
+    replicas: Metric 응답 → snapshot .spec.replicas → policy.yaml impact_check.assume_replicas (가정값 표시, null 이면 보류).
+    cpu_limit_cores: snapshot limits.cpu → policy.yaml impact_check.cpu_limit_cores (가정값 표시)."""
     ic = pol["impact_check"]
     cpu = _last(es.series.get("cpu_cores"))
     replicas = es.series.get("replicas")
     src, assumed = [], []
-    if replicas is None and service:
-        replicas = actuator.current_replicas(service)
+    if replicas is None:
+        replicas = actuator.current_replicas(snapshot)
         if replicas is not None:
             src.append(f"replicas {replicas} (deployment)")
     if replicas is None and ic.get("assume_replicas") is not None:
         replicas = ic["assume_replicas"]
         src.append(f"replicas 가정 {replicas}")
         assumed.append("replicas")
-    limit = actuator.current_cpu_limit_cores(service) if service else None
+    limit = actuator.current_cpu_limit_cores(snapshot)
     limit_from = "deployment"
     if limit is None:
         limit, limit_from = ic.get("cpu_limit_cores"), "가정"
@@ -68,12 +68,12 @@ def build_state(es: EvidenceSet, pol: dict, service: str | None = None) -> State
                  source=", ".join(src) or None, assumed=assumed)
 
 
-def _target(inc: Incident, cand: ActionCandidate, state: State, pol: dict) -> dict:
-    """dry-run 템플릿을 채울 값. A3 는 현재 메모리 한도를 kubectl 로 읽어(없으면 None) 새 한도를 정한다 — 블로킹이라 to_thread 로 부른다."""
+def _target(inc: Incident, cand: ActionCandidate, state: State, pol: dict, snapshot: dict | None = None) -> dict:
+    """dry-run 템플릿을 채울 값. A3 는 snapshot 의 현재 메모리 한도(없으면 None → 가정값)로 새 한도를 정한다."""
     target = {"name": inc.service, "current": state.replicas}
     params = (pol.get("action_params") or {}).get(cand.action_id) or {}
     if cand.action_id == "A3":
-        target |= actuator.memory_target(actuator.current_memory_limit(inc.service), params)
+        target |= actuator.memory_target(actuator.current_memory_limit(snapshot), params)
     else:
         target |= params
     return target
@@ -168,11 +168,13 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
         return _escalate(inc, f"단계 {inc.level}에서 낼 수 있는 조치 후보 없음")
     inc.status = "planned"
 
-    state = await asyncio.to_thread(build_state, es, pol, inc.service)     # kubectl(replicas·CPU limit) 은 스레드에서
+    # Deployment 현재 값(replicas·CPU limit·메모리 한도)은 한 바퀴에 kubectl 한 번 — subprocess 라 스레드에서
+    snapshot = await asyncio.to_thread(actuator.deployment_snapshot, inc.service)
+    state = build_state(es, pol, snapshot)
     chosen = None
     for cand in plan.candidates:
-        # kubectl(현재 한도 읽기·dry-run)은 subprocess 라 스레드에서 — 그동안 서버는 다른 카드를 받는다
-        target = await asyncio.to_thread(_target, inc, cand, state, pol)
+        target = _target(inc, cand, state, pol, snapshot)
+        # kubectl dry-run 은 subprocess 라 스레드에서 — 그동안 서버는 다른 카드를 받는다
         d = await asyncio.to_thread(gate.check, inc, result, cand, state, now=now, target=target, policy=pol)
         inc.gate_decisions.append(d.view())
         print(f"[rca] {inc.incident_id} gate {cand.action_id}: {d.result} @{d.gate} {d.gate_name} — {d.reason}", flush=True)

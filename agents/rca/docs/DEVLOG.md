@@ -381,3 +381,27 @@ $ kubectl get deployment … limits.memory → 2Gi (generation 8) · rollout sta
 - `kubectl get deployment`를 바퀴마다 세 번(replicas·cpu·memory) 부른다 — 한 번에 `-o json`으로 읽어 세 값을 나누면 Windows에서 5초쯤 줄어든다.
 - `data/rca-kubeconfig.yaml` 토큰은 2시간짜리. kind의 `default/rca-actuator`는 그대로 둠.
 
+### 추가 2 (같은 날 저녁) — Deployment 읽기를 한 바퀴에 kubectl 한 번으로
+
+**시킨 것** `build_state`와 A3 target이 `kubectl get deployment`를 replicas·limits.cpu·limits.memory 세 번 부른다 → `actuator.deployment_snapshot(name) -> dict | None`로 `-o json` 한 번만 읽어 `{replicas, cpu_limit_cores, memory_limit}`. `current_replicas`·`current_cpu_limit_cores`·`current_memory_limit`은 snapshot을 받는 얇은 함수. 파이프라인은 바퀴당 snapshot 한 번을 build_state와 A3 target에 같이 넘긴다. 못 읽으면 None → 가정값 경로.
+
+**결과**
+- pytest **165개 통과** (개수 같음: jsonpath 테스트 7개 → snapshot 테스트 6개 + parse 1개, 파이프라인 테스트 교체). 커밋 안 함.
+- kind, `RCA_EXECUTE` 없이 `python tests/run_scenario.py --inproc` — 결과 같음:
+```
+[rca] ts-order-service deployment: replicas=2 cpu_limit=2.0 memory_limit=2Gi        ← 바퀴당 한 줄 = kubectl get 한 번
+          2 impact   pass   대체 규칙 만족: replicas 2 ≥ 2, cpu_ratio 0.17 < 0.6       ← "(가정값)" 없음
+     A3 raise_memory_limit dry_run.ok=True parameters={'memory': '3072Mi'}  executed=None
+   status = resolved (기대 resolved) OK · execute = dry-run 까지 (RCA_EXECUTE 없음)   (exit 0, 대본 전체 28초)
+$ kubectl get deployment … → limit 2Gi · replicas 2 · generation 8 (안 바뀜)
+```
+
+**고친 방법**
+- `actuator.deployment_snapshot`: `kubectl get deployment/<name> -o json -n <ns>` → `spec.replicas`(정수 아니면 None + 로그), 첫 컨테이너 `resources.limits.cpu`(`parse_cpu_cores`, 못 읽으면 None + 로그)·`limits.memory`(원문). kubectl·클러스터 없음·JSON 아님·NotFound → None + "Deployment 확인 불가". `_run` 결과에 `stdout`을 따로 둬서(JSON 파싱용) stderr 경고와 섞이지 않게.
+- `pipeline.run`: `snapshot = await to_thread(deployment_snapshot, service)` 한 번 → `build_state(es, pol, snapshot)` · `_target(inc, cand, state, pol, snapshot)`. 둘 다 이제 kubectl을 안 부르므로 스레드 밖에서 동기로 (dry-run만 to_thread).
+- 테스트: `tests/test_actuator.py`의 `deployment_json(replicas, cpu, memory, limits)`·`fake_deployment(monkeypatch, …)`(get -o json엔 JSON, 나머지 명령은 returncode 0)를 pipeline·server 테스트가 공유. `test_replicas_and_cpu_limit_from_deployment_without_assumption`: 바퀴당 `get`이 정확히 1번이고 바퀴 첫머리(dry-run 전), 전체 kubectl 3번(get + A11 dry-run + A3 dry-run), 값 세 개(replicas 2·current_memory 2Gi·value 3072Mi). `test_snapshot_partial_values_fall_back_per_field`: limit 없는 Deployment → replicas만 snapshot, CPU·메모리는 가정값.
+
+**남은 것**
+- `deployment_snapshot`은 첫 컨테이너만 본다 (sidecar가 앞에 오는 Deployment면 틀린 한도). 컨테이너 이름을 policy에 두거나 서비스명과 같은 컨테이너를 고르는 건 다음.
+- `data/scoreboard.json` memory_leak/L2/A3 = 0.2531 (반복 실행 흔적). 시연 전 `data/` 정리.
+

@@ -74,6 +74,7 @@ python tests/run_scenario.py --inproc --outcome -1  # 검증 −1 → rollback_c
 - 롤백은 카탈로그 `rollback_cmd`가 있는 조치(A1·A3·A12)만. A11(rollout undo)·A6·A7은 −1이어도 `escalated` "수동 롤백 필요".
 - A3 롤백 값은 실행 전에 읽은 한도, A1 롤백 값(`<current>`)은 Metric 응답 → Deployment `.spec.replicas`(kubectl) 순으로 읽은 replicas. 둘 다 없을 때만 `policy.yaml assume_replicas` 가정값(게이트 2 reason에 "(가정값)").
 - 게이트 2의 CPU limit도 Deployment `limits.cpu`에서 읽고, 못 읽으면 `policy.yaml cpu_limit_cores` 가정값.
+  replicas·CPU limit·메모리 한도는 한 바퀴에 `kubectl get deployment -o json` 한 번(`deployment_snapshot`)으로 읽는다.
 - kubectl 명령이 Windows에서 한 번에 3~5초 걸린다 (dry-run 2번 + 실행 1번 ≈ 10초). 이벤트 루프는 막지 않는다.
 
 ## 팀원용: RCA 부르기

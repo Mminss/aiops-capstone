@@ -21,7 +21,8 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
   cause.py       원인 규칙 필터 — rules/cause_rules.yaml 만 읽는다
   planner.py     조치 후보 순서 — 점수표(원인 8 × 단계 5) data/scoreboard.json, 카탈로그 levels·implemented_first 로 제외
   gate.py        안전 게이트 5단계 (단계 → 영향 대체 규칙 → dry-run → 반복 제한 → 정책). data/gate_decisions.jsonl
-  actuator.py    dry_run (카탈로그 dry_run 템플릿 또는 execute + --dry-run=server, 없으면 ok None) · execute · rollback (RCA_EXECUTE=1 아니면 거부)
+  actuator.py    deployment_snapshot (kubectl get -o json 한 번 → replicas·cpu_limit_cores·memory_limit, 못 읽으면 None → 가정값)
+                 dry_run (카탈로그 dry_run 템플릿 또는 execute + --dry-run=server, 없으면 ok None) · execute · rollback (RCA_EXECUTE=1 아니면 거부)
                  모든 kubectl 명령에 -n $RCA_NAMESPACE(기본 default). 명령은 shlex 로 쪼개 리스트로 subprocess 에
   pipeline.py    collect → infer → plan → gate → dry-run → (RCA_EXECUTE=1 + dry-run ok True 면 execute) → metric.start_verification, incident 에 기록
                  검증 outcome −1 이면 server 가 actions[0].rollback_command 를 돌려 rolled_back (SPEC 8절)
