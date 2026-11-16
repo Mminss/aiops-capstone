@@ -1,0 +1,101 @@
+{
+  "msg_id": "tr-res-a5f00589f99b44a6a9d290fe56e2f24d",
+  "reply_to": "rca-trace-example-001",
+  "type": "none",
+  "source": "trace",
+  "incident_id": null,
+  "service": "ts-order-service",
+  "observed_at": "2026-11-16T03:24:31.454Z",
+  "basis": null,
+  "burn_rate": null,
+  "context": {
+    "status": "evidence_available",
+    "data_mode": "synthetic_replay",
+    "run_id": "ad587bb0ed1b4120a162ba45a9510dbe",
+    "window_filter": "overlap"
+  },
+  "evidence": [
+    {
+      "data": {
+        "baseline": {
+          "mad_ms": 11.0,
+          "median_ms": 52.0,
+          "p95_ms": 85.0,
+          "p99_ms": 130.0,
+          "source": "static_config"
+        },
+        "callee": "ts-payment-service",
+        "caller": "ts-order-service",
+        "error_span_count": 0,
+        "latency_source": "callee_span",
+        "metric_context": {
+          "cpu_cores": 0.4,
+          "job_type": "service",
+          "job_type_status": "available",
+          "mem_mib": 640.0,
+          "pods": {
+            "ts-order-service-0": "service",
+            "ts-order-service-1": "service"
+          },
+          "series": {
+            "cpu_cores": [
+              0.4,
+              0.4,
+              0.4,
+              0.4,
+              0.4,
+              0.4,
+              0.4,
+              0.4,
+              0.4,
+              0.4,
+              0.4,
+              0.4
+            ],
+            "mem_mib": [
+              640.0,
+              640.0,
+              640.0,
+              640.0,
+              640.0,
+              640.0,
+              640.0,
+              640.0,
+              640.0,
+              640.0,
+              640.0,
+              640.0
+            ],
+            "missing": [],
+            "start": "2026-11-13T03:31:00.000Z",
+            "step_s": 5
+          },
+          "series_status": "complete",
+          "service": "ts-order-service",
+          "summary": {
+            "at": "2026-11-13T03:31:55.000Z",
+            "method": "last_sample"
+          },
+          "window": {
+            "from": "2026-11-13T03:31:00.000Z",
+            "to": "2026-11-13T03:32:00.000Z"
+          }
+        },
+        "p95_ms": 639.0,
+        "p99_ms": 639.8,
+        "representative_trace_id": "5a214c71310e49ac9e2e360beb2547ac",
+        "sample_count": 5,
+        "unset_span_count": 0,
+        "window": {
+          "from": "2026-11-13T03:31:00.000Z",
+          "to": "2026-11-13T03:32:00.000Z"
+        }
+      },
+      "detail": "ts-order-service -> ts-payment-service p95 639ms (baseline 85ms, 7.52배)",
+      "ev_code": "EV-12",
+      "id": "tr-ev-3"
+    }
+  ],
+  "hypothesis": null,
+  "recommendation": null
+}

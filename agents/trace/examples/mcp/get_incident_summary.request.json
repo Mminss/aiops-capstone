@@ -1,0 +1,7 @@
+{
+  "incident_id": "INC-20261116-001",
+  "service": "ts-order-service",
+  "from": "2026-11-13T03:30:00.000Z",
+  "to": "2026-11-13T03:33:00.000Z",
+  "msg_id": "kn-trace-example-001"
+}

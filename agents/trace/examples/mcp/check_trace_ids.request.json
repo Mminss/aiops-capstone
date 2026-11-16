@@ -1,0 +1,8 @@
+{
+  "service": "ts-order-service",
+  "trace_ids": [
+    "5a214c71310e49ac9e2e360beb2547ac",
+    "00000000000000000000000000000000"
+  ],
+  "msg_id": "log-trace-example-001"
+}
