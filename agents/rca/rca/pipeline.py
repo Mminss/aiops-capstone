@@ -1,10 +1,16 @@
 """파이프라인 한 바퀴: evidence.collect → cause.infer → planner.plan → 후보마다 gate.check →
-첫 auto 후보의 dry-run(게이트 3에서 이미 돌린 결과) → metric.start_verification → incident 에 기록.
+첫 auto 후보의 dry-run(게이트 3에서 이미 돌린 결과) → (RCA_EXECUTE=1 이면 actuator.execute) → metric.start_verification → incident 에 기록.
 
     await pipeline.run(incident)        # server.py 가 뒤에서 돈다. 응답은 기다리지 않는다
 
-상태 전이: received → diagnosing → planned(후보 있음) → executing(dry-run) → verifying(start_verification 보냄)
-           원인 불명 · 후보 없음 · auto 후보 없음 · Metric 확인 불가 → escalated (incident.note 에 이유)
+상태 전이: received → diagnosing → planned(후보 있음) → executing(dry-run · 실제 적용) → verifying(start_verification 보냄)
+           원인 불명 · 후보 없음 · auto 후보 없음 · 실행 실패 · Metric 확인 불가 → escalated (incident.note 에 이유)
+실제 적용: 환경변수 RCA_EXECUTE=1 이고 게이트가 auto 이고 dry-run ok 가 True(진짜 --dry-run=server 성공) 일 때만
+           actuator.execute 를 to_thread 로 돌리고 actions[0].executed = {ok, command, output(마지막 줄), at} 에 남긴다.
+           실패하면 escalated "실행 실패: …" (start_verification 은 보내지 않는다). RCA_EXECUTE 가 없으면 dry-run 까지 (executed: null).
+           dry-run ok 가 None(kubectl·클러스터 없음)이면 RCA_EXECUTE=1 이어도 실행하지 않는다.
+롤백 준비: 카탈로그 rollback_cmd 를 실행 때의 target 으로 채워 actions[0].rollback_command 에 둔다 (A3: 실행 전 한도, A1: 원래 replicas).
+           검증 outcome −1 이면 server.report_verification 이 이것을 돌린다.
 verifying 뒤에는 policy.yaml verification_timeout_s 안에 검증 카드(server.report_verification)가 와야 한다.
 안 오면 escalated "검증 응답 없음" 으로 닫는다 (incident.verification_timer).
 
@@ -94,6 +100,16 @@ def _evidence_refs(es: EvidenceSet) -> list[dict]:
     return refs
 
 
+def execution_view(res: dict, now: datetime) -> dict:
+    """actions[0].executed / rolled_back 에 남기는 모양: {ok, command, output(마지막 줄), at}."""
+    return {"ok": res.get("ok"), "command": res.get("command"),
+            "output": actuator.short_reason(res.get("output") or ""), "at": iso(now)}
+
+
+def execute_enabled() -> bool:
+    return os.environ.get("RCA_EXECUTE") == "1"
+
+
 def _escalate(inc: Incident, note: str) -> Incident:
     inc.status, inc.note = "escalated", note
     print(f"[rca] {inc.incident_id} escalated: {note}", flush=True)
@@ -163,8 +179,22 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     gate.record_attempt(inc.service, cand.action_id, now)
     parameters = _parameters(cand, target)
     action = {**cand.view(), "t0": t0, "gate": d.result, "dry_run": d.dry_run, "state": state.source,
-              "target": target, "parameters": parameters, "verification": None}
+              "target": target, "parameters": parameters, "executed": None,
+              "rollback_command": actuator.rollback_command(cand, target), "rolled_back": None, "verification": None}
     inc.actions = [action]
+
+    # 실제 적용 — RCA_EXECUTE=1 + 게이트 auto + dry-run 이 진짜로 통과(ok True)했을 때만
+    if execute_enabled():
+        if d.dry_run and d.dry_run.get("ok") is True:
+            ex = await asyncio.to_thread(actuator.execute, cand, target)
+            action["executed"] = execution_view(ex, datetime.now(timezone.utc))
+            print(f"[rca] {inc.incident_id} execute {cand.action_id}: ok={ex['ok']} {ex['command']} → {action['executed']['output']}",
+                  flush=True)
+            if ex["ok"] is not True:
+                return _escalate(inc, f"실행 실패: {ex.get('reason') or action['executed']['output']}")
+        else:
+            why = (d.dry_run or {}).get("reason", "dry-run 결과 없음")
+            print(f"[rca] {inc.incident_id} execute {cand.action_id} 건너뜀 — dry-run 확인 못 함 ({why})", flush=True)
     res = await clients.acall("metric", "start_verification", incident_id=inc.incident_id, service=inc.service,
                               action_id=cand.action_id, target=f"deployment/{inc.service}", parameters=parameters,
                               t0=t0, affected_services=_affected_services(inc, es), level=inc.level)

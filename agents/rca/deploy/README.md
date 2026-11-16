@@ -2,6 +2,10 @@
 
 클러스터 담당자가 할 것 (관리자 권한 필요, 5분):
 
+- `rca-serviceaccount.yaml` 은 네임스페이스 `train-ticket` 기준이다. 다른 네임스페이스(예: 이 PC kind 의 `default`)면
+  파일 안 `namespace:` **세 곳**(ServiceAccount · Role · RoleBinding) 을 치환해서 적용하고, RCA 쪽은 `RCA_NAMESPACE` 를 같은 값으로 둔다.
+- kind 클러스터의 서버 주소는 `https://127.0.0.1:<포트>` 라서 아래서 만드는 kubeconfig 는 **같은 PC 에서만** 유효하다.
+
 ```bash
 # 1. 계정·권한 만들기
 kubectl apply -f rca-serviceaccount.yaml
@@ -46,4 +50,5 @@ kubectl auth can-i get pods -n default          # no  (다른 네임스페이스
 kubectl scale deployment/ts-order-service --replicas=3 --dry-run=server   # dry-run 통과 확인
 ```
 
-RCA 서버는 `KUBECONFIG` 환경변수가 가리키는 파일로 kubectl 을 실행한다. 실제 적용은 `RCA_EXECUTE=1` 일 때만 (기본 dry-run).
+RCA 서버는 `KUBECONFIG` 환경변수가 가리키는 파일로 kubectl 을 실행하고, 모든 명령에 `-n $RCA_NAMESPACE`(기본 `default`) 를 붙인다.
+실제 적용은 `RCA_EXECUTE=1` 일 때만 (기본 dry-run).

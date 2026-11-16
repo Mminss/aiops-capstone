@@ -54,6 +54,26 @@ T+5m 검증 카드(outcome +1)를 받으면 장애는 `resolved`로 닫히고(`c
 (클러스터가 있으면 현재 한도 × 1.5, 최대 4Gi). 실제 적용(`execute`)은 `RCA_EXECUTE=1`이 아니면 항상 거부.
 검증 카드가 `policy.yaml verification_timeout_s`(180초) 안에 안 오면 `escalated` "검증 응답 없음"으로 닫힌다.
 판정 기록은 `data/gate_decisions.jsonl`, 점수표는 `data/scoreboard.json`·`score_history.jsonl` (모두 gitignore).
+`--outcome -1`(또는 `0`)로 검증 카드의 outcome을 바꿀 수 있다 — −1이면 실제 적용된 조치는 롤백 뒤 `rolled_back`, 아니면 `escalated`.
+
+## 실제 실행 켜기 (kind 등 진짜 클러스터, SPEC 8절)
+
+기본은 **dry-run까지**다. 아래 둘을 켜면 게이트가 `auto`이고 `--dry-run=server`가 진짜로 성공한 조치만 실제로 적용한다.
+
+```bash
+export RCA_NAMESPACE=default      # kubectl 명령마다 -n 으로 붙음. 기본 default (Windows: $env:RCA_NAMESPACE = "default")
+export RCA_EXECUTE=1              # 이게 없으면 execute·rollback 은 무조건 거부
+export KUBECONFIG=...             # 최소 권한 계정 권장 — deploy/README.md (rca-actuator ServiceAccount)
+python tests/run_scenario.py --inproc               # A3: 현재 한도 2Gi → 3072Mi 로 실제 적용, 검증 +1 → resolved
+python tests/run_scenario.py --inproc --outcome -1  # 검증 −1 → rollback_command(이전 한도) 실행 → rolled_back
+```
+
+주의:
+- `RCA_EXECUTE=1`은 **Deployment를 진짜로 바꾼다** (파드가 롤링 교체된다). 시연 뒤엔 환경변수를 지우고 한도·replicas를 확인할 것.
+- dry-run이 `ok None`(kubectl·클러스터 없음)이면 `RCA_EXECUTE=1`이어도 실행하지 않는다. 실패하면 `escalated` "실행 실패".
+- 롤백은 카탈로그 `rollback_cmd`가 있는 조치(A1·A3·A12)만. A11(rollout undo)·A6·A7은 −1이어도 `escalated` "수동 롤백 필요".
+- A3 롤백 값은 실행 전에 읽은 한도, A1 롤백 값(`<current>`)은 지금 Metric 응답 또는 `policy.yaml assume_replicas` 가정값이다 — Deployment에서 읽는 건 다음.
+- kubectl 명령이 Windows에서 한 번에 3~5초 걸린다 (dry-run 2번 + 실행 1번 ≈ 10초). 이벤트 루프는 막지 않는다.
 
 ## 팀원용: RCA 부르기
 

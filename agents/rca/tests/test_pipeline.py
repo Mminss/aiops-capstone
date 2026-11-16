@@ -191,3 +191,70 @@ def test_a3_at_max_value_is_blocked_at_gate_3(monkeypatch, capsys):
     assert d["result"] == "block" and d["gate"] == 3
     assert "한도 상향 아님(현재 4Gi ≥ 새 값 4096Mi)" in d["reason"]
     assert inc.status == "escalated" and inc.actions == []                          # A11 승인 필요 · A3 block → auto 없음
+
+
+# ---- 실제 적용 경로: RCA_EXECUTE=1 + 게이트 auto + dry-run ok True 일 때만 actuator.execute ----
+def kubectl_commands(ran):
+    """kubectl 호출 순서 (조회 `get` 은 뺀다 — 현재 한도 읽기는 A3 target 을 만들 때 중간에 끼어든다)."""
+    return [" ".join(a) for a in ran if a[1] != "get"]
+
+
+def test_execute_runs_when_enabled_and_dry_run_ok(monkeypatch, capsys):
+    from tests.test_actuator import fake_kubectl
+    fake_agents(monkeypatch)
+    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")                 # get(현재 한도)=2Gi, dry-run·execute 는 returncode 0
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    assert inc.status == "verifying"
+    a = inc.actions[0]
+    assert a["action_id"] == "A3" and a["dry_run"]["ok"] is True
+    assert a["executed"]["ok"] is True and a["executed"]["at"] and a["executed"]["output"] == "2Gi"
+    assert a["executed"]["command"] == "kubectl set resources deployment/ts-order-service --limits=memory=3072Mi -n default"
+    assert a["rollback_command"] == "kubectl set resources deployment/ts-order-service --limits=memory=2Gi"   # 실행 전 한도
+    assert a["rolled_back"] is None
+    cmds = kubectl_commands(ran)
+    assert cmds[-1] == a["executed"]["command"]                                    # 실제 적용은 맨 마지막, --dry-run 없이
+    assert len(cmds) == 3 and all("--dry-run=server" in c for c in cmds[:-1])       # 그 앞은 A11·A3 dry-run 뿐
+    assert "execute A3: ok=True" in capsys.readouterr().out
+
+
+def test_execute_skipped_without_env(monkeypatch, capsys):
+    from tests.test_actuator import fake_kubectl
+    fake_agents(monkeypatch)
+    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert inc.status == "verifying" and a["dry_run"]["ok"] is True
+    assert a["executed"] is None and a["rollback_command"].endswith("--limits=memory=2Gi")
+    assert all("--dry-run=server" in c for c in kubectl_commands(ran))              # 전부 dry-run, 실제 적용 없음
+
+
+def test_execute_skipped_when_dry_run_not_confirmed(monkeypatch, capsys):
+    """kubectl 이 없어 dry-run ok None → RCA_EXECUTE=1 이어도 실행하지 않고 start_verification 까지만."""
+    fake_agents(monkeypatch)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert inc.status == "verifying" and a["dry_run"]["ok"] is None and a["executed"] is None
+    assert "건너뜀" in capsys.readouterr().out
+
+
+def test_execute_failure_escalates(monkeypatch, capsys):
+    from tests.test_actuator import fake_kubectl
+    calls = fake_agents(monkeypatch)
+    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")
+    real_run = actuator.subprocess.run
+
+    def run_(args, **kw):
+        if "--dry-run=server" not in args and "set" in args:                         # 실제 적용만 실패
+            ran.append(args)
+            return actuator.subprocess.CompletedProcess(args, 1, "", 'Error from server (Forbidden): deployments.apps "ts-order-service" is forbidden')
+        return real_run(args, **kw)
+
+    monkeypatch.setattr(actuator.subprocess, "run", run_)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert inc.status == "escalated" and inc.note.startswith("실행 실패: ") and "Forbidden" in inc.note
+    assert a["executed"]["ok"] is False and a["verification"] is None
+    assert not any((ag, t) == ("metric", "start_verification") for ag, t, _ in calls)   # 실패하면 검증 요청 안 보냄

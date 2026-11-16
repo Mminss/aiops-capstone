@@ -10,16 +10,18 @@ from datetime import datetime, timezone
 from mcp.server.fastmcp import FastMCP
 
 from common.envelope import Envelope, new_res_id, parse_card, reject
-from rca import clients, gate, pipeline, planner
+from rca import actuator, clients, gate, pipeline, planner
 from rca.incidents import KEEP_SECONDS, Incident, IncidentStore, iso
 from rca.level import LevelJudge
 
 EVIDENCE_TYPES = {"detection", "prediction", "evidence"}
 NO_RERUN = {"executing", "verifying"}   # 조치가 나간 뒤엔 카드가 더 와도 다시 돌리지 않는다 (검증 결과를 기다림)
-# 검증 카드 context.outcome → (상태, note). 세 경우 모두 closed_at 을 채운다 (SPEC 5절)
+# 검증 카드 context.outcome → (상태, note). 세 경우 모두 closed_at 을 채운다 (SPEC 2절)
+# −1 은 RCA_EXECUTE=1 이고 조치가 실제로 적용됐고 rollback_command 가 있으면 롤백을 돌린 뒤 rolled_back(실패하면 escalated "롤백 실패")
 OUTCOMES = {1: ("resolved", None),
             0: ("escalated", "조치 효과 없음 — 사람 확인"),
             -1: ("escalated", "악화 — 수동 롤백 필요")}
+ROLLING_BACK_NOTE = "악화 — 롤백 실행 중"
 
 mcp = FastMCP("rca", host="0.0.0.0", port=8105, stateless_http=True)
 store = IncidentStore()
@@ -180,6 +182,8 @@ def _report_verification(card: dict) -> dict:
     res = {"accepted": True, "msg_id": new_res_id(now), "reply_to": env.msg_id}
     if not inc.is_open:                 # 타임아웃 등으로 이미 닫힌 뒤 늦게 온 카드 — 기록만
         res["note"] = f"already_closed ({inc.status})"
+    elif outcome == -1 and _rollback_possible(inc):
+        _start_rollback(inc, env, outcome)
     else:
         status, note = OUTCOMES[outcome]
         inc.outcome = outcome
@@ -188,6 +192,49 @@ def _report_verification(card: dict) -> dict:
         _after_close(inc, env)
     store.seen_msg[env.msg_id] = res
     return res
+
+
+def _rollback_possible(inc: Incident) -> bool:
+    """RCA_EXECUTE=1 + 조치가 실제로 적용됨(executed.ok True) + rollback_command 있음 + 이벤트 루프 안."""
+    if not pipeline.execute_enabled() or not inc.actions:
+        return False
+    a = inc.actions[0]
+    if not ((a.get("executed") or {}).get("ok") is True and a.get("rollback_command")):
+        return False
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:                # 동기 테스트 — 뒤에서 돌릴 수 없으니 수동 롤백 경로로
+        return False
+    return True
+
+
+def _start_rollback(inc: Incident, ver: Envelope, outcome: int):
+    """outcome −1: 롤백을 뒤에서 돌리고 결과로 닫는다. 도는 동안 status executing · note "롤백 실행 중" (closed_at 은 아직 없음)."""
+    inc.outcome = outcome
+    inc.status, inc.note = "executing", ROLLING_BACK_NOTE
+    if inc.verification_timer is not None:
+        inc.verification_timer.cancel()
+        inc.verification_timer = None
+    print(f"[rca] {inc.incident_id} outcome {outcome:+d} → 롤백 실행: {inc.actions[0]['rollback_command']}", flush=True)
+    task = asyncio.get_running_loop().create_task(_rollback_then_close(inc, ver))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+async def _rollback_then_close(inc: Incident, ver: Envelope):
+    a = inc.actions[0]
+    try:
+        rb = await asyncio.to_thread(actuator.rollback, a["rollback_command"])
+    except Exception as e:              # 롤백이 죽어도 장애는 닫는다
+        rb = {"ok": False, "command": a["rollback_command"], "output": f"{type(e).__name__}: {e}", "reason": str(e)}
+    a["rolled_back"] = pipeline.execution_view(rb, datetime.now(timezone.utc))
+    if rb.get("ok") is True:
+        inc.close("rolled_back", None)
+        print(f"[rca] {inc.incident_id} rolled_back: {rb['command']} → {a['rolled_back']['output']}", flush=True)
+    else:
+        inc.close("escalated", f"롤백 실패: {rb.get('reason') or a['rolled_back']['output']}")
+        print(f"[rca] {inc.incident_id} escalated: {inc.note}", flush=True)
+    await _finish(inc, ver)
 
 
 def _after_close(inc: Incident, ver: Envelope):

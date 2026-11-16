@@ -385,3 +385,81 @@ def test_verification_card_cancels_timeout(monkeypatch, capsys):
     res, _, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
     assert inc["status"] == "resolved" and inc["note"] is None
+
+
+# ---- outcome −1 + RCA_EXECUTE=1: 롤백 실행 → rolled_back ----
+def _executed_flow(monkeypatch, outcome, rollback_rc=0, env="1"):
+    """실제 적용된 조치(가짜 kubectl, RCA_EXECUTE=1)에 검증 카드를 보낸다. rollback_rc 는 롤백 명령의 반환코드."""
+    from tests.test_actuator import fake_kubectl
+    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")
+    real_run = server.actuator.subprocess.run
+
+    def run_(args, **kw):
+        if "--limits=memory=2Gi" in args:                                          # 롤백 명령만 rollback_rc
+            ran.append(args)
+            return server.actuator.subprocess.CompletedProcess(args, rollback_rc, "deployment.apps/ts-order-service resource requirements updated" if rollback_rc == 0 else "", "" if rollback_rc == 0 else "Error from server (Forbidden): cannot patch")
+        return real_run(args, **kw)
+
+    monkeypatch.setattr(server.actuator.subprocess, "run", run_)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+
+    async def then(inc_id):
+        inc = server.store.incidents[inc_id]
+        assert inc.actions[0]["executed"]["ok"] is True                           # 실제 적용됨
+        if env != "1":
+            monkeypatch.delenv("RCA_EXECUTE")
+        return server.report_verification(verification_card(inc_id, outcome))
+
+    res, ver_res, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    return res[0]["incident_id"], ver_res, calls, ran
+
+
+def test_outcome_minus_one_rolls_back_and_closes_rolled_back(monkeypatch, capsys):
+    inc_id, ver_res, calls, ran = _executed_flow(monkeypatch, -1)
+    inc = server.get_incident(incident_id=inc_id)
+    assert ver_res["accepted"] is True
+    assert inc["status"] == "rolled_back" and inc["note"] is None and inc["closed_at"] is not None and inc["outcome"] == -1
+    a = inc["actions"][0]
+    assert a["rolled_back"]["ok"] is True and a["rolled_back"]["at"]
+    assert a["rolled_back"]["command"] == "kubectl set resources deployment/ts-order-service --limits=memory=2Gi -n default"
+    assert " ".join(ran[-1]) == a["rolled_back"]["command"]                       # 롤백이 마지막 kubectl
+    se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
+    assert len(se) == 1 and se[0]["outcome"] == -1 and se[0]["resolved_at"] == inc["closed_at"]
+    assert inc["evaluation"] == {"accepted": True, "knowledge_id": "KN-0032"}
+    assert server.store.incidents[inc_id].verification_timer is None
+
+
+def test_rollback_failure_escalates(monkeypatch, capsys):
+    inc_id, _, calls, _ = _executed_flow(monkeypatch, -1, rollback_rc=1)
+    inc = server.get_incident(incident_id=inc_id)
+    assert inc["status"] == "escalated" and inc["note"].startswith("롤백 실패: ") and "Forbidden" in inc["note"]
+    assert inc["closed_at"] is not None and inc["actions"][0]["rolled_back"]["ok"] is False
+    assert any((ag, t) == ("knowledge", "store_evaluation") for ag, t, _ in calls)
+
+
+def test_outcome_minus_one_without_execute_env_is_manual_rollback(monkeypatch, capsys):
+    """조치는 적용됐지만 검증 시점에 RCA_EXECUTE 가 꺼져 있으면 롤백을 돌리지 않는다 — 수동 롤백 escalated."""
+    inc_id, _, _, ran = _executed_flow(monkeypatch, -1, env="")
+    inc = server.get_incident(incident_id=inc_id)
+    assert inc["status"] == "escalated" and inc["note"] == "악화 — 수동 롤백 필요" and inc["actions"][0]["rolled_back"] is None
+    assert not any("--limits=memory=2Gi" in a for a in ran)
+
+
+def test_outcome_plus_one_after_execute_resolves_without_rollback(monkeypatch, capsys):
+    inc_id, _, _, ran = _executed_flow(monkeypatch, 1)
+    inc = server.get_incident(incident_id=inc_id)
+    assert inc["status"] == "resolved" and inc["actions"][0]["rolled_back"] is None
+    assert not any("--limits=memory=2Gi" in a for a in ran)
+
+
+def test_outcome_minus_one_dry_run_only_is_manual_rollback(monkeypatch, capsys):
+    """kubectl 없음(dry-run 까지) 이면 RCA_EXECUTE=1 이어도 적용된 게 없으니 롤백 없이 escalated."""
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+
+    async def then(inc_id):
+        assert server.store.incidents[inc_id].actions[0]["executed"] is None
+        return server.report_verification(verification_card(inc_id, -1))
+
+    res, _, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert inc["status"] == "escalated" and inc["note"] == "악화 — 수동 롤백 필요"

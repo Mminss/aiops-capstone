@@ -1,15 +1,22 @@
-"""액추에이터. 이번 주는 dry-run만.
+"""액추에이터. dry-run · 실제 적용(execute) · 롤백(rollback). kubectl 은 subprocess 로 돈다.
 
     actuator.dry_run(candidate, {"name": "ts-order-service", "value": "3072Mi", "current": 2})
-    → {"ok": True | False | None, "command": "kubectl ... --dry-run=server", "output": "...", "reason": "..."}
+    → {"ok": True | False | None, "command": "kubectl ... --dry-run=server -n default", "output": "...", "reason": "..."}
       ok None = kubectl 이 없거나 클러스터가 없어 확인 못 함 (게이트 3은 경고로 통과)
       output = kubectl stdout+stderr 원문 전체 (디버그용)
       reason = 게이트 판정에 올라가는 한 줄 — stderr 의 마지막 비어 있지 않은 줄, REASON_MAX 자까지.
                kubectl 이 앞에 찍는 memcache.go 같은 경고 줄은 들어가지 않는다.
 
-카탈로그 execute 템플릿의 <name>, <value>, <current+2> 같은 자리를 target 으로 채워 `--dry-run=server` 로 돌린다.
+네임스페이스: 모든 kubectl 명령 끝에 `-n <RCA_NAMESPACE>` (환경변수, 기본 default. .env.example) 를 붙인다.
+
+dry-run 명령: 카탈로그 actions.<id>.dry_run 이 있으면 그 템플릿(--dry-run=server 포함), 없으면 execute 템플릿 + --dry-run=server.
+    rollout restart(A7)·rollout pause(A12) 는 kubectl 에 --dry-run 플래그가 없어 같은 효과의 `kubectl patch ... --dry-run=server` 를 dry_run 에 둔다.
+    자리: <name>, <value>, <current+2> 는 target 에서, <now> 는 dry_run 을 부른 시각(ISO) 으로 채운다.
+    명령 문자열은 shlex 로 쪼개 subprocess.run 에 리스트로 넘긴다 — Windows 에서도 -p '{"spec":…}' 의 JSON 인용부호가 깨지지 않는다.
 target 에 current_memory 가 있으면(A3) 새 값 <value> 가 그보다 크지 않을 때 ok False — "한도 상향 아님" (게이트 3 block).
-execute() 는 환경변수 RCA_EXECUTE=1 이 아니면 무조건 거부한다 (기본). 파이프라인은 부르지 않는다.
+
+execute(candidate, target) 는 환경변수 RCA_EXECUTE=1 이 아니면 무조건 거부한다 (기본). 파이프라인이 게이트 auto + dry-run ok True 일 때만 부른다.
+rollback(command) 은 파이프라인이 실행 때 채워 둔 카탈로그 rollback_cmd 를 돌린다 (검증 outcome −1). 같은 RCA_EXECUTE 규칙.
 
 메모리 한도(A3):
     actuator.current_memory_limit("ts-order-service")        # kubectl get deployment … limits.memory. 못 읽으면 None
@@ -22,12 +29,16 @@ import re
 import shlex
 import shutil
 import subprocess
+from datetime import datetime, timezone
 
+from rca.incidents import iso
 from rca.planner import ActionCandidate
 
 KUBECTL = "kubectl"
 TIMEOUT_S = 15
 REASON_MAX = 200
+DEFAULT_NAMESPACE = "default"
+DRY_RUN_FLAG = "--dry-run=server"
 # kubectl 은 있는데 클러스터에 못 붙을 때 stderr 에 나오는 말 — 이 경우도 "확인 못 함"(None)
 NO_CLUSTER_HINTS = ("unable to connect to the server", "connection to the server", "connection refused",
                     "no configuration has been provided", "dial tcp", "no such host")
@@ -35,6 +46,11 @@ MEMORY_LIMIT_JSONPATH = "{.spec.template.spec.containers[0].resources.limits.mem
 MI = 1024 ** 2
 MEM_UNITS = {"": 1, "Ki": 1024, "Mi": MI, "Gi": 1024 ** 3, "Ti": 1024 ** 4,      # k8s quantity 접미사
              "k": 1000, "M": 1000 ** 2, "G": 1000 ** 3, "T": 1000 ** 4}
+
+
+def namespace() -> str:
+    """kubectl 에 붙일 네임스페이스. 환경변수 RCA_NAMESPACE, 없으면 default."""
+    return os.environ.get("RCA_NAMESPACE") or DEFAULT_NAMESPACE
 
 
 # ---- 메모리 한도 (A3) ----
@@ -104,27 +120,42 @@ def _result(ok, command: str, output: str, reason: str | None = None) -> dict:
             "reason": reason if reason is not None else short_reason(output)}
 
 
+def argv(command: str) -> list[str]:
+    """명령 문자열 → subprocess 인자 리스트 + ["-n", 네임스페이스]. 작은따옴표로 감싼 JSON 은 한 인자로 남는다."""
+    return shlex.split(command) + ["-n", namespace()]
+
+
 def _run(command: str) -> dict:
+    args = argv(command)
+    full = f"{command} -n {namespace()}"
     try:
-        p = subprocess.run(shlex.split(command), capture_output=True, text=True, timeout=TIMEOUT_S)
+        p = subprocess.run(args, capture_output=True, text=True, timeout=TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as e:
-        return _result(None, command, f"kubectl 실행 실패: {type(e).__name__}: {e}")
+        return _result(None, full, f"kubectl 실행 실패: {type(e).__name__}: {e}")
     out = (p.stdout + p.stderr).strip()
     if p.returncode == 0:
-        return _result(True, command, out)
+        return _result(True, full, out)
     if any(h in out.lower() for h in NO_CLUSTER_HINTS):
-        return _result(None, command, f"클러스터 없음: {out}", short_reason(out, "클러스터 없음: "))
-    return _result(False, command, out)
+        return _result(None, full, f"클러스터 없음: {out}", short_reason(out, "클러스터 없음: "))
+    return _result(False, full, out)
+
+
+def dry_run_command(candidate: ActionCandidate, target: dict, now: datetime | None = None) -> str:
+    """게이트 3에 돌릴 명령. 카탈로그 dry_run 템플릿이 있으면 그것(없으면 execute + --dry-run=server). KeyError = 못 채운 자리."""
+    at = iso(now or datetime.now(timezone.utc))
+    if candidate.dry_run_template:
+        command = fill(candidate.dry_run_template, {**target, "now": at})
+        return command if DRY_RUN_FLAG in command else f"{command} {DRY_RUN_FLAG}"
+    return f"{fill(candidate.execute, {**target, 'now': at})} {DRY_RUN_FLAG}"
 
 
 def dry_run(candidate: ActionCandidate, target: dict) -> dict:
-    template = candidate.execute
-    if not template:
+    if not candidate.execute and not candidate.dry_run_template:
         return _result(False, "", f"{candidate.action_id}: 카탈로그에 execute 없음")
     try:
-        command = f"{fill(template, target)} --dry-run=server"
+        command = dry_run_command(candidate, target)
     except KeyError as e:
-        return _result(False, template, f"채울 수 없는 자리 <{e.args[0]}>")
+        return _result(False, candidate.dry_run_template or candidate.execute, f"채울 수 없는 자리 <{e.args[0]}>")
     if why := _not_a_raise(target):
         return _result(False, command, why)
     note = f" (가정값: {', '.join(target['assumed'])})" if target.get("assumed") else ""
@@ -134,15 +165,35 @@ def dry_run(candidate: ActionCandidate, target: dict) -> dict:
     return r | {"reason": r["reason"] + note} if note else r
 
 
-def execute(candidate: ActionCandidate, target: dict) -> dict:
-    """실제 적용. RCA_EXECUTE=1 이 아니면 거부하고 로그만. 이번 주엔 부르는 코드가 없다."""
-    try:
-        command = fill(candidate.execute or "", target)
-    except KeyError as e:
-        return _result(False, candidate.execute, f"채울 수 없는 자리 <{e.args[0]}>") | {"executed": False}
+def _apply(command: str, what: str) -> dict:
+    """실제 적용 공통. RCA_EXECUTE=1 이 아니면 거부하고 로그만."""
     if os.environ.get("RCA_EXECUTE") != "1":
-        print(f"[rca] execute 거부 (RCA_EXECUTE=1 아님): {command}", flush=True)
+        print(f"[rca] {what} 거부 (RCA_EXECUTE=1 아님): {command}", flush=True)
         return _result(False, command, "RCA_EXECUTE=1 아님 — 실제 실행 거부") | {"executed": False}
     if shutil.which(KUBECTL) is None:
         return _result(None, command, "kubectl 없음") | {"executed": False}
     return _run(command) | {"executed": True}
+
+
+def execute(candidate: ActionCandidate, target: dict) -> dict:
+    """실제 적용 (카탈로그 execute 템플릿). RCA_EXECUTE=1 이 아니면 거부하고 로그만."""
+    try:
+        command = fill(candidate.execute or "", target)
+    except KeyError as e:
+        return _result(False, candidate.execute, f"채울 수 없는 자리 <{e.args[0]}>") | {"executed": False}
+    return _apply(command, "execute")
+
+
+def rollback_command(candidate: ActionCandidate, target: dict) -> str | None:
+    """카탈로그 rollback_cmd 를 실행 때의 target 으로 채운 것. 없거나(A11 등) 자리를 못 채우면 None."""
+    if not candidate.rollback_cmd:
+        return None
+    try:
+        return fill(candidate.rollback_cmd, target)
+    except KeyError:
+        return None
+
+
+def rollback(command: str) -> dict:
+    """롤백 실행 (파이프라인이 실행 때 채워 둔 rollback_command). RCA_EXECUTE=1 이 아니면 거부."""
+    return _apply(command, "rollback")

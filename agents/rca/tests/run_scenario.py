@@ -4,14 +4,18 @@
     python -m rca.server                      # agents/rca 에서, 다른 창
     python tests/run_scenario.py              # RCA 서버에 HTTP 로 보낸다 (기본 http://localhost:8105/mcp)
     python tests/run_scenario.py --inproc     # RCA 서버 없이 도구 함수를 이 프로세스에서 직접 부른다 (mock 4개는 필요)
+    python tests/run_scenario.py --inproc --outcome -1   # 검증 카드 outcome 을 −1 로 (기본 +1)
 
 대본: T+1m Log 예측 카드 → L1 · T+2m Metric 예측 카드 → L2 → (뒤에서 파이프라인) → T+5m Metric 검증 카드(outcome +1)
       → resolved · closed_at · (뒤에서) 점수표 갱신 + knowledge.store_evaluation.
-끝에 cause == memory_leak, actions[0] ∈ {A3, A11}, status == resolved, store_evaluation 응답(evaluation) 있음이면 종료 코드 0.
+끝에 cause == memory_leak, actions[0] ∈ {A3, A11}, status 가 기대값, store_evaluation 응답(evaluation) 있음이면 종료 코드 0.
+기대 status: outcome +1 → resolved · 0 → escalated · −1 → RCA_EXECUTE=1 이고 실제 적용됐으면 rolled_back, 아니면 escalated.
+RCA_EXECUTE=1 이면 (kind 등 진짜 클러스터에서) 조치가 실제로 적용된다 — actions[0].executed 가 찍힌다.
 """
 import asyncio
 import json
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -27,6 +31,7 @@ from mcp.client.streamable_http import streamablehttp_client    # noqa: E402
 from tests.cards import log_prediction, metric_prediction      # noqa: E402
 
 FINAL = {"verifying", "escalated", "resolved", "rolled_back"}
+EXPECTED_STATUS = {1: "resolved", 0: "escalated", -1: "escalated"}      # −1 은 실제 적용됐으면 rolled_back (main 에서 바꿈)
 WAIT_S = 60
 CLOSE_WAIT_S = 15       # 검증 카드 뒤 store_evaluation 까지 (5초 타임아웃 × 재시도 1회 + 여유)
 
@@ -84,7 +89,7 @@ def step(title, res):
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
-async def main(rca):
+async def main(rca, outcome=1):
     tag = int(time.time() * 1000)
     r1 = await rca.call("report_evidence", card=log_prediction(msg_id=f"log-{tag}"))
     step("T+1m Log 예측 카드", r1)
@@ -110,32 +115,49 @@ async def main(rca):
     for a in inc["actions"]:
         print(f"     {a['action_id']} {a['name']} t0={a['t0']} dry_run.ok={a['dry_run']['ok']} "
               f"parameters={a['parameters']} verification={a['verification']}\n       {a['dry_run']['command']}")
+        print(f"       executed={a.get('executed')}\n       rollback_command={a.get('rollback_command')}")
 
+    expected = EXPECTED_STATUS[outcome]
     if inc["actions"]:
         a = inc["actions"][0]
+        if outcome == -1 and (a.get("executed") or {}).get("ok") is True and a.get("rollback_command"):
+            expected = "rolled_back"
         ver = metric_prediction(msg_id=f"met-ver-{tag}", type="verification", incident_id=inc_id,
                                 probability=None, horizon_min=None, burn_rate=None, evidence=[],
-                                context={"action_id": a["action_id"], "t0": a["t0"], "outcome": 1, "decided_at_s": 95,
+                                context={"action_id": a["action_id"], "t0": a["t0"], "outcome": outcome, "decided_at_s": 95,
                                          "confidence": 0.9, "method": "checkpoints", "revised": False,
                                          "before": {"p99_ms": 820}, "after": {"p99_ms": 210}, "side_effect": False})
-        step("T+5m Metric 검증 카드 (outcome +1)", await rca.call("report_verification", card=ver))
+        step(f"T+5m Metric 검증 카드 (outcome {outcome:+d})", await rca.call("report_verification", card=ver))
         inc = await rca.settle_close(inc_id)
         step("닫힌 뒤 — get_incident", {k: inc[k] for k in ("status", "note", "outcome", "closed_at", "evaluation")})
+        if inc["actions"][0].get("rolled_back") is not None:
+            print(f"   rolled_back={inc['actions'][0]['rolled_back']}")
 
     ok_cause = inc["cause"] == "memory_leak"
     ok_action = bool(inc["actions"]) and inc["actions"][0]["action_id"] in ("A3", "A11")
-    ok_status = inc["status"] == "resolved" and inc["closed_at"] is not None
+    ok_status = inc["status"] == expected and inc["closed_at"] is not None
     ok_eval = isinstance(inc["evaluation"], dict) and inc["evaluation"].get("accepted") is True
     print(f"\n== 요약 {inc_id} · {inc['service']} · level {inc['level']}")
     print(f"   cause   = {inc['cause']} ({inc['confidence']})  {'OK' if ok_cause else 'FAIL'}")
     print(f"   actions = {[a['action_id'] for a in inc['actions']]}  {'OK' if ok_action else 'FAIL'}")
-    print(f"   status  = {inc['status']}  {'OK' if ok_status else 'FAIL'}" + (f"  note: {inc['note']}" if inc["note"] else ""))
+    print(f"   status  = {inc['status']} (기대 {expected})  {'OK' if ok_status else 'FAIL'}" + (f"  note: {inc['note']}" if inc["note"] else ""))
+    if inc["actions"]:
+        ex = inc["actions"][0].get("executed")
+        print(f"   execute = {'RCA_EXECUTE=1 — ' + ('적용됨 ok=' + str(ex['ok']) if ex else '적용 안 됨(dry-run 확인 못 함)') if os.environ.get('RCA_EXECUTE') == '1' else 'dry-run 까지 (RCA_EXECUTE 없음)'}")
     print(f"   gate    = " + ", ".join(f"{d['action_id']}→{d['result']}" for d in inc["gate_decisions"]))
     print(f"   store_evaluation = {inc['evaluation']}  {'OK' if ok_eval else 'FAIL (확인 불가)'}")
     return 0 if ok_cause and ok_action and ok_status and ok_eval else 1
 
 
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    rca = InProc() if "--inproc" in sys.argv else Http(args[0] if args else "http://localhost:8105/mcp")
-    sys.exit(asyncio.run(main(rca)))
+    argv = sys.argv[1:]
+    outcome = 1
+    if "--outcome" in argv:
+        i = argv.index("--outcome")
+        outcome = int(argv[i + 1])
+        del argv[i:i + 2]
+    if outcome not in EXPECTED_STATUS:
+        sys.exit(f"--outcome 은 1, 0, -1 중 하나 (받음: {outcome})")
+    args = [a for a in argv if not a.startswith("--")]
+    rca = InProc() if "--inproc" in argv else Http(args[0] if args else "http://localhost:8105/mcp")
+    sys.exit(asyncio.run(main(rca, outcome)))

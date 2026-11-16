@@ -266,3 +266,85 @@ mock metric 콘솔의 start_verification 인자: `target "deployment/ts-order-se
 - `escalated`(0/−1)로 닫힌 뒤 사람 확인·수동 롤백을 알리는 경로 없음. `rolled_back` 상태는 아직 안 씀.
 - 11/17~ 실제 클러스터: replicas·CPU limit도 Deployment에서 읽어 `assume_replicas`·`cpu_limit_cores` 가정 제거 (메모리 한도는 이번에 kubectl로 읽음).
 - 대본에서 Log 카드(L1) 첫 바퀴가 "원인 없음 → escalated"로 찍힌 뒤 Metric 카드 바퀴에서 덮인다 — 두 카드가 바로 이어 오면 첫 바퀴가 돌 때 이미 L2라서. 결과엔 영향 없지만 로그가 헷갈림.
+
+## 2026-11-17 (화) — 실제 실행·롤백 (kind 클러스터, 브랜치 rca/execute)
+
+### 시킨 것
+이 PC에 kind 클러스터(`kind-aiops`) + `default/ts-order-service`(nginx, replicas 2, limit 2Gi) + SA `rca-actuator`. 단계마다 pytest, 커밋 안 함.
+1. `RCA_NAMESPACE`(기본 default, `.env.example`)를 모든 kubectl 명령에 `-n`으로. `deploy/README.md`에 네임스페이스 치환·kind 127.0.0.1 주의.
+2. 조치별 dry-run 템플릿: `rollout restart`(A7)·`rollout pause`(A12)는 `--dry-run`이 없다 → 카탈로그 `dry_run` 키(patch --dry-run=server). JSON은 리스트로 subprocess에.
+3. 실제 적용 경로: 게이트 auto + dry-run ok True + `RCA_EXECUTE=1`이면 `actuator.execute`(to_thread) → `actions[0].executed`. 실패 → escalated "실행 실패".
+   카탈로그 `rollback_cmd`(A3 이전 한도 · A1 원래 replicas · A12 resume, A11 없음) → 검증 −1이면 롤백 후 `rolled_back`.
+4. kind에서 진짜로: `RCA_EXECUTE=1 run_scenario --inproc` → 3072Mi, rollout 정상. `--outcome -1` → 롤백 → 2Gi. 끝에 2Gi 원복, 환경변수 해제.
+5. SPEC 8절 · README · DEVLOG · pytest · mock 종료.
+
+### 결과
+- pytest **152개 통과** (11/17 오전 135 → +17: actuator 9 · pipeline 4 · server 5, 기존 2개 수정).
+- 사전 확인(오전, 코드 수정 없이): admin kubeconfig와 SA `rca-actuator` 최소 권한 kubeconfig 둘 다 `--inproc` 대본이 게이트 3 "dry-run ok"(ok=True) · A3 3072Mi · resolved, 한도 2Gi 유지.
+  SA로 `delete namespace`·`get secrets -A`·`delete deployment`·`get pods -n kube-system`·`get configmaps` 전부 Forbidden. 이때 발견한 것 → 이번 1·2번.
+- A7·A12 dry-run을 kind에서 직접 (`actuator.dry_run`, 코드 2번 뒤):
+```
+A7:  ok=True  kubectl patch deployment/ts-order-service -p '{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"2026-11-16T16:09:25.514Z"}}}}}' --dry-run=server -n default
+A12: ok=True  kubectl patch deployment/ts-order-service -p '{"spec":{"paused":true}}' --dry-run=server -n default
+A3·A11·A1 도 ok=True. 끝난 뒤 generation 2 · paused 없음 · restartedAt 없음 (dry-run 이라 안 바뀜)
+```
+- mock 4개 + `RCA_EXECUTE=1 python tests/run_scenario.py --inproc` (kind, admin kubeconfig, 시작 한도 2Gi):
+```
+[rca] INC-20261116-001 gate A3: auto @5 policy — auto_if 전부 만족: reversible=True, min_confidence=0.8
+[rca] INC-20261116-001 execute A3: ok=True kubectl set resources deployment/ts-order-service --limits=memory=3072Mi -n default → deployment.apps/ts-order-service resource requirements updated
+[rca] INC-20261116-001 verifying: A3 t0=2026-11-16T16:13:02.558Z max_wait_s=120 (검증 카드 180초 대기)
+   actions:
+     A3 raise_memory_limit dry_run.ok=True parameters={'memory': '3072Mi'} verification={'accepted': True, 'max_wait_s': 120}
+       executed={'ok': True, 'command': '… --limits=memory=3072Mi -n default', 'output': 'deployment.apps/ts-order-service resource requirements updated', 'at': '2026-11-16T16:13:13.554Z'}
+       rollback_command=kubectl set resources deployment/ts-order-service --limits=memory=2Gi
+[rca] INC-20261116-001 resolved (outcome +1) · 점수표 memory_leak/L2/A3 reward=+1 → 0.904 · store_evaluation → KN-0032
+== 요약  cause OK · actions ['A3'] OK · status resolved (기대 resolved) OK · execute = RCA_EXECUTE=1 — 적용됨 ok=True   (exit 0)
+$ kubectl get deployment ts-order-service -o jsonpath='{…limits.memory}'   → 3Gi   (= 3072Mi. k8s 가 Gi 로 정규화해 보여줌)
+$ kubectl rollout status deployment/ts-order-service                        → successfully rolled out
+```
+- 2Gi로 되돌린 뒤 `RCA_EXECUTE=1 python tests/run_scenario.py --inproc --outcome -1`:
+```
+[rca] INC-20261116-001 execute A3: ok=True … --limits=memory=3072Mi -n default → resource requirements updated
+[rca] INC-20261116-001 outcome -1 → 롤백 실행: kubectl set resources deployment/ts-order-service --limits=memory=2Gi
+[rca] INC-20261116-001 rolled_back: kubectl set resources deployment/ts-order-service --limits=memory=2Gi -n default → resource requirements updated
+[rca] INC-20261116-001 점수표 memory_leak/L2/A3 reward=-1 → 0.3328 · store_evaluation → KN-0032
+   "status": "rolled_back", "note": null, "closed_at": "2026-11-16T16:14:02.611Z"
+   rolled_back={'ok': True, 'command': '… --limits=memory=2Gi -n default', 'at': '2026-11-16T16:14:02.611Z'}
+== 요약  status rolled_back (기대 rolled_back) OK   (exit 0)
+$ kubectl get deployment … limits.memory → 2Gi · rollout status → successfully rolled out   (generation 6: 실행 1 + 수동 원복 1 + 실행 1 + 롤백 1)
+```
+- 끝: 한도 2Gi · replicas 2 · paused 없음. `RCA_EXECUTE`·`KUBECONFIG` 비움, mock 4개 종료. 커밋 없음.
+
+### 부족했던 점
+1. **`rollout restart`·`rollout pause`·`rollout resume`에 `--dry-run`이 없다** (kubectl v1.36). 기존 코드는 execute 뒤에 무조건 `--dry-run=server`를 붙여 A7·A12는 RBAC와 무관하게 게이트 3에서 항상 block 됐을 것 (`error: unknown flag`). 이번 대본은 A3라 안 드러났다.
+2. **`deploy/rca-serviceaccount.yaml`은 `train-ticket`, 이 PC는 `default`** — 그대로 apply 불가. 오전엔 스크래치 사본으로 치환해 적용했다. kubectl 명령에 네임스페이스가 없어서 kubeconfig context의 namespace에 기대고 있었다.
+3. k8s가 `3072Mi`를 `3Gi`로 정규화해 보여준다 — `parameters.memory`는 `3072Mi`인데 `kubectl get`은 `3Gi`. 값은 같지만 검증 쪽(Metric)이 문자열 비교하면 어긋날 수 있다.
+4. Windows에서 kubectl 한 번이 3~5초 — dry-run 2번 + 현재 한도 읽기 + 실행이면 파이프라인 ~15초. to_thread라 루프는 안 막힌다.
+5. outcome −1 롤백은 subprocess라 검증 카드 응답 안에서 동기로 돌릴 수 없다 → 뒤에서 돌리고, 도는 동안 상태를 어떻게 보일지 정해야 했다.
+6. `test_execute_runs_when_enabled_and_dry_run_ok`에서 kubectl 호출 순서를 "get → dry-run → …"으로 가정했는데 실제는 A11 dry-run → (A3 target) get → A3 dry-run → 실행. 테스트를 `get` 빼고 보게 고쳤다.
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| 1 | 카탈로그 `actions.<id>.dry_run`(선택, `--dry-run=server` 포함) — A7 `kubectl patch … restartedAt=<now>`, A12 `kubectl patch … paused:true`. `actuator.dry_run_command`가 있으면 그것, 없으면 execute + 플래그. `<now>`는 dry-run 시각. 명령은 `shlex.split` → 리스트로 `subprocess.run` (Windows list2cmdline이 JSON 따옴표를 `\"`로 이스케이프해 kubectl이 그대로 받는다 — kind에서 ok=True 확인) |
+| 2 | `actuator.namespace()` = `RCA_NAMESPACE` 또는 `default`. `_run`이 모든 argv 끝에 `["-n", ns]`, 기록되는 command 문자열에도 `-n ns`. `.env.example`에 `RCA_NAMESPACE=default`. yaml은 그대로 두고 `deploy/README.md`에 세 곳 치환 + kind 127.0.0.1 한 줄 |
+| 3 | SPEC 8절·README에 명시: `parameters.memory`는 RCA가 보낸 값(`3072Mi`), 클러스터 표기는 `3Gi`일 수 있음 — Metric 검증이 값을 볼 땐 quantity 비교 필요 (남은 것) |
+| 4 | 그대로 둠 (to_thread). README 주의에 적음 |
+| 5 | `server._start_rollback`: 검증 타이머 취소 → `status executing`, `note "악화 — 롤백 실행 중"`, `closed_at` 아직 없음 → 뒤에서 `actuator.rollback(actions[0].rollback_command)`(to_thread) → ok면 `close("rolled_back")`, 아니면 `close("escalated", "롤백 실패: …")` → 점수표·store_evaluation. 새 status 값은 안 늘렸다 |
+| 6 | 테스트 helper `kubectl_commands(ran)`이 `get`을 거른다 |
+
+그 밖에 결정한 것:
+- 실행 조건은 **dry-run `ok is True`** — `None`(kubectl·클러스터 없음)이면 `RCA_EXECUTE=1`이어도 건너뛰고 로그 "dry-run 확인 못 함". 실행 실패면 `start_verification`을 보내지 않는다 (검증할 게 없음).
+- `rollback_command`는 **실행 때** 채워 둔다 (A3는 실행 전 읽은 `current_memory`). 검증 시점에 `RCA_EXECUTE`가 꺼져 있거나 `executed.ok`가 True가 아니면 롤백을 돌리지 않고 기존대로 `escalated "악화 — 수동 롤백 필요"`.
+- `actuator.execute`는 execute 템플릿 그대로(`rollout restart`), `dry_run` 템플릿은 게이트 3 전용. 테스트 `test_execute_ignores_dry_run_template`.
+- `run_scenario.py --outcome {1,0,-1}`: 기대 status를 outcome과 `executed`로 정한다 (−1 + 적용됨 + rollback_command → `rolled_back`).
+- `get_incident actions[0]`에 `executed`·`rollback_command`·`rolled_back` 추가 (SPEC 2절).
+
+### 남은 것
+- **A1 롤백 값 `<current>`가 가정값**(`policy.yaml assume_replicas`)일 수 있다 — replicas·CPU limit를 Deployment에서 읽는 일(11/15부터 남은 것)과 함께. 그 전엔 A1 실제 실행은 켜지 말 것.
+- Metric이 `parameters.memory`(`3072Mi`)와 클러스터 값(`3Gi`)을 비교한다면 quantity 단위 비교로 합의.
+- `rolled_back`·`escalated "롤백 실패"` 뒤 사람 알림 경로 없음. `require_approval`·`hold`도 여전히 escalated로만.
+- SA `rca-actuator`로 실제 실행(RCA_EXECUTE=1)은 아직 안 돌려 봄 — dry-run·현재 한도 읽기만 확인. Role에 `deployments patch`가 있으니 `set resources`는 되겠지만 확인 필요.
+- 대본 첫 바퀴(L1) "원인 없음 → escalated" 로그는 그대로 (결과엔 영향 없음).
+- `data/rca-kubeconfig.yaml`(SA 토큰 2시간)과 kind의 `default/rca-actuator` SA·Role·RoleBinding이 남아 있다.
+

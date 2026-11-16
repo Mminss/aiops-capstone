@@ -50,7 +50,11 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 |---|---|---|
 | +1 | `resolved` | null |
 | 0 | `escalated` | `조치 효과 없음 — 사람 확인` |
-| −1 | `escalated` | `악화 — 수동 롤백 필요` |
+| −1 (조치가 실제 적용됐고 `RCA_EXECUTE=1`이고 카탈로그 `rollback_cmd`가 있으면) | 롤백 실행 → `rolled_back` (롤백 실패면 `escalated`) | null / `롤백 실패: …` |
+| −1 (그 밖에: dry-run까지만, RCA_EXECUTE 없음, A11처럼 rollback_cmd 없음) | `escalated` | `악화 — 수동 롤백 필요` |
+
+−1 롤백은 뒤에서 돈다(kubectl subprocess, to_thread). 도는 동안 `status: executing`, `note: 악화 — 롤백 실행 중`, `closed_at: null`이고 끝나면 닫힌다.
+롤백 결과는 `actions[0].rolled_back = {ok, command, output, at}`. 8절 참고.
 
 닫힌 뒤 뒤에서(응답은 기다리지 않음) ① 점수표 `planner.update(cause, level, action_id, reward=outcome)` (1차는 reward = outcome 그대로)
 ② `knowledge.store_evaluation`(3절 payload). ②가 실패하면 "확인 불가"로 남기고 장애는 닫힌 채로 (`evaluation: null`).
@@ -67,6 +71,8 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 status 값: `received diagnosing planned awaiting_approval executing verifying resolved rolled_back escalated`
 11/17 추가 필드: `symptom`(진단 때 search_cases에 보낸 query 문장) · `outcome`(검증 카드 값) · `evaluation`(store_evaluation 응답, 확인 불가면 null)
 · `actions[].target`(dry-run에 채운 값. A3면 `{value, current_memory, assumed}`) · `actions[].parameters`(start_verification에 보낸 것).
+11/17 추가(실행 주): `actions[].executed`(실제 적용 결과 `{ok, command, output, at}`, dry-run까지만이면 null) · `actions[].rollback_command`(실행 때 채운 롤백 명령, 없으면 null)
+· `actions[].rolled_back`(outcome −1 롤백 결과, 같은 모양. 안 돌렸으면 null). 8절.
 service로 조회하면 열린 장애, 없으면 가장 최근 것.
 
 ### 거절 응답 (세 도구 공통)
@@ -149,3 +155,33 @@ T+1m Log 예측 카드 → L1, INC 발급 · T+2m Metric 예측 카드 → attac
 Trace detection 카드 = 위 EV-12 evidence를 담은 봉투, type `detection`, burn_rate·probability 없음 → level.py는 0을 돌려준다.
 RCA 처리: 열린 장애가 있으면 attached, 없으면 Level 0 보관(note). 단계는 올리지 않는다.
 Trace는 **이미 `data` 객체·`tr-ev-n` 지속 증가·같은 msg_id 재시도**를 쓴다 (1절 제안과 동일).
+
+## 8. 실제 적용 · 롤백 (11/17, RCA 내부 — 다른 에이전트와의 메시지는 바뀌지 않는다)
+
+환경변수 두 개 (`.env.example`):
+
+| 변수 | 기본 | 뜻 |
+|---|---|---|
+| `RCA_NAMESPACE` | `default` | RCA가 돌리는 **모든** kubectl 명령 끝에 `-n <값>`을 붙인다 (현재 한도 읽기·dry-run·실행·롤백). 카탈로그 템플릿에는 쓰지 않는다 |
+| `RCA_EXECUTE` | 없음 | `1`일 때만 실제 적용·롤백. 없으면 dry-run까지 (actions[0].executed null) |
+
+조치 한 번의 순서 (pipeline.run): 게이트 5단계 → 첫 `auto` 후보 → **`RCA_EXECUTE=1`이고 dry-run `ok`가 `True`(진짜 `--dry-run=server` 성공)일 때만** 카탈로그 `execute`를 돌린다.
+dry-run `ok`가 `None`(kubectl·클러스터 없음)이면 `RCA_EXECUTE=1`이어도 실행하지 않는다. 실행 결과는 `actions[0].executed = {ok, command, output(마지막 줄), at}`.
+실패하면 `escalated` note `실행 실패: …` 이고 `metric.start_verification`은 보내지 않는다. 성공하면 지금처럼 `start_verification` → `verifying`.
+
+dry-run 명령: 카탈로그 `actions.<id>.dry_run`(있으면 그것, `--dry-run=server` 포함) 아니면 `execute + --dry-run=server`.
+`kubectl rollout restart`(A7)·`rollout pause`(A12)는 `--dry-run` 플래그가 없어 같은 효과의 `kubectl patch … --dry-run=server`를 `dry_run`에 둔다 (`<now>` = dry-run 시각 ISO).
+명령 문자열은 shlex로 쪼개 리스트로 subprocess에 넘긴다 — Windows에서도 `-p '{"spec":…}'`의 JSON이 그대로 간다.
+
+롤백: 카탈로그 `rollback_cmd`를 **실행 때의 target**으로 채워 `actions[0].rollback_command`에 둔다.
+
+| 조치 | rollback_cmd | 채우는 값 |
+|---|---|---|
+| A1 scale_out | `kubectl scale deployment/<name> --replicas=<current>` | `<current>` = 실행 전 replicas (지금은 Metric 응답 또는 policy 가정값 `assume_replicas`) |
+| A3 raise_memory_limit | `kubectl set resources deployment/<name> --limits=memory=<current_memory>` | `<current_memory>` = 실행 전에 kubectl로 읽은 한도 (예 `2Gi`) |
+| A12 pause_rollout | `kubectl rollout resume deployment/<name>` | — |
+| A11 rollback | 없음 — `rollout undo` 자체가 롤백 | −1이면 `escalated` 수동 롤백 |
+| A6 · A7 | 없음 (되돌릴 수 없음) | −1이면 `escalated` 수동 롤백 |
+
+검증 카드 outcome −1 → 2절 표. 롤백 뒤 `rolled_back`으로 닫고 점수표 갱신(reward −1) + `knowledge.store_evaluation`(outcome −1)은 그대로 나간다.
+kind 확인 결과(11/17): A3 2Gi → 실행 `3072Mi`(k8s 표기 `3Gi`) → −1 → 롤백 → `2Gi`, status `rolled_back`.
