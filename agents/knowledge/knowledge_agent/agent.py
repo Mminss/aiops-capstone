@@ -15,7 +15,28 @@ CAUSES = {
     "connection_pool_exhaustion", "node_issue", "abnormal_traffic", "config_error",
 }
 INCIDENT_ID = re.compile(r"^INC-\d{8}-\d{3}$")
-TOKEN = re.compile(r"[a-zA-Z0-9_]+")
+TOKEN = re.compile(r"\w+")  # 유니코드: RCA query는 증거 detail(한국어)을 이어 붙인 문장
+# query에 이 말이 들어 있으면 해당 원인 사례에 가점. 한국어 query로 영어 symptom 사례도 찾게 한다.
+CAUSE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "connection_pool_exhaustion": ("커넥션", "연결 풀", "풀 고갈", "connection pool", "pool exhaust", "hikari"),
+    "memory_leak": ("메모리", "누수", "oom", "memory", "leak"),
+    "resource_shortage": ("cpu", "자원 부족", "리소스 부족", "스로틀", "throttl"),
+    "deploy_regression": ("배포", "롤아웃", "deploy", "rollout"),
+    "downstream_dependency": ("하위", "의존", "downstream", "dependency"),
+    "node_issue": ("노드", "node", "notready"),
+    "abnormal_traffic": ("트래픽", "요청 급증", "traffic"),
+    "config_error": ("설정", "configmap", "config"),
+}
+
+
+def tokens(text: str) -> set[str]:
+    """2글자 이상 단어. 한국어는 '고갈' '지연'처럼 2글자 핵심어가 많아 3글자 기준이면 다 빠진다."""
+    return {word for word in TOKEN.findall(text.lower()) if len(word) >= 2}
+
+
+def query_causes(query: str) -> set[str]:
+    text = query.lower()
+    return {cause for cause, words in CAUSE_KEYWORDS.items() if any(word in text for word in words)}
 
 
 class KnowledgeAgent:
@@ -29,17 +50,19 @@ class KnowledgeAgent:
         started = time.perf_counter()
         if incident_id is not None and not INCIDENT_ID.fullmatch(incident_id):
             raise ValueError("incident_id must match INC-YYYYMMDD-NNN")
-        words = {word.lower() for word in TOKEN.findall(query) if len(word) > 2}
+        words = tokens(query)
+        causes = query_causes(query)
         ranked: list[tuple[float, Incident, KnowledgeRecord]] = []
         for incident, record in self.store.list_cases():
             text = f"{incident.symptom} {incident.cause}".lower()
             overlap = sum(word in text for word in words)
-            score = overlap * 3
+            cause_hit = incident.cause in causes
+            score = overlap * 3 + (6 if cause_hit else 0)
             score += 5 if incident.service_id == service else 0
             score += 2 if record.validation_status == "validated" else 0
             score += 1.5 if version and incident.version == version else 0
             score += 0.5 if config_version and incident.config_version == config_version else 0
-            if overlap or incident.service_id == service:
+            if overlap or cause_hit or incident.service_id == service:
                 ranked.append((score, incident, record))
         ranked.sort(key=lambda item: item[0], reverse=True)
 

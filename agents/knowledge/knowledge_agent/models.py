@@ -75,7 +75,8 @@ class Action(Base):
     target: Mapped[str | None] = mapped_column(String(256))
     outcome: Mapped[int] = mapped_column(Integer)
     reward: Mapped[float | None] = mapped_column(Float)
-    side_effect: Mapped[bool | None] = mapped_column()
+    # Metric 검증 결과 그대로: 영향받은 서비스 목록(["ts-order-mysql"]) 또는 bool(명세 예시 false)
+    side_effect: Mapped[Any] = mapped_column(JSON, nullable=True)
     executed_at: Mapped[datetime | None] = mapped_column()
 
 

@@ -44,7 +44,7 @@ def build_server(agent: KnowledgeAgent) -> FastMCP:
                            msg_id: str | None = None) -> dict:
         return agent.search_cases(service, query, incident_id, version, config_version, msg_id)
 
-    @mcp.tool(name="store_evaluation", description="종료된 장애 평가 저장. 같은 incident_id는 정정")
+    @mcp.tool(name="store_evaluation", description="종료된 장애 평가 저장. 같은 incident_id는 정정. symptom(증상 문장)을 주면 검색에 쓰인다")
     async def store_evaluation(
         incident_id: str, service: str, opened_at: str, resolved_at: str,
         cause: str, action_id: str, outcome: int, confidence: float | None = None,
@@ -53,6 +53,7 @@ def build_server(agent: KnowledgeAgent) -> FastMCP:
         evidence_refs: list[dict[str, Any]] | None = None,
         version: str | None = None, config_version: str | None = None,
         ground_truth_cause: str | None = None, status: str = "resolved",
+        symptom: str | None = None,
         msg_id: str | None = None,
     ) -> dict:
         return agent.store_evaluation(locals())

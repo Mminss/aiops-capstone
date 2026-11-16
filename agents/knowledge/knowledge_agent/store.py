@@ -93,7 +93,7 @@ class KnowledgeStore:
             incident = Incident(incident_id=payload["incident_id"], service_id=service_id)
             session.add(incident)
         incident.service_id = service_id
-        incident.symptom = payload.get("symptom", incident.symptom or "")
+        incident.symptom = payload.get("symptom") or incident.symptom or ""
         incident.cause = payload["cause"]
         incident.status = payload.get("status", "resolved")
         incident.opened_at = parse_time(payload["opened_at"])

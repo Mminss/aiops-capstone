@@ -91,3 +91,43 @@ async def test_mcp_contract(agent):
         })
         assert not saved.isError and '"accepted":true' in saved.content[0].text.replace(" ", "")
 
+
+
+BASE = {
+    "incident_id": "INC-20261116-001", "service": "ts-order-service",
+    "opened_at": "2026-11-16T01:00:00.000Z", "resolved_at": "2026-11-16T01:02:00.000Z",
+    "cause": "connection_pool_exhaustion", "action_id": "A1", "outcome": 1, "confidence": 0.9,
+}
+
+
+def test_korean_query_ranks_matching_cause_first(agent):
+    """리뷰 2: RCA query는 한국어 detail. 같은 서비스 사례가 동점이 되어 시드 순서로 나오면 안 된다."""
+    # 영어 토큰(p99, OOMKilled)이 섞이면 예전 정규식으로도 우연히 맞으므로 한국어만으로 확인
+    result = agent.search_cases("ts-order-service", "커넥션 풀 고갈 · 지연 급증", "INC-20261116-001")
+    assert result["evidence"][0]["data"]["cause"] == "connection_pool_exhaustion"
+    result = agent.search_cases("ts-order-service", "배포 직후 오류율 증가")
+    assert result["evidence"][0]["data"]["cause"] == "deploy_regression"
+
+
+async def test_store_evaluation_accepts_side_effect_list(agent, store):
+    """리뷰 1: Metric 검증 결과의 side_effect는 영향받은 서비스 목록."""
+    actions = [{"action_id": "A1", "t0": "2026-11-16T01:00:30.000Z", "outcome": 1, "reward": 0.8,
+                "side_effect": ["ts-order-mysql"]}]
+    async with Client(build_server(agent)) as client:
+        saved = await client.call_tool("store_evaluation", {**BASE, "actions": actions})
+        assert not saved.isError, saved.content[0].text
+    agent.store_evaluation({**BASE, "actions": [{**actions[0], "side_effect": False}]})  # 명세 예시 bool도 그대로
+    with store.sessions() as session:
+        assert session.get(Incident, BASE["incident_id"]).actions[0].side_effect is False
+
+
+async def test_stored_symptom_is_searchable(agent):
+    """리뷰 3: RCA가 넘긴 증상 문장으로 저장한 사례가 증상 검색에 걸린다."""
+    async with Client(build_server(agent)) as client:
+        saved = await client.call_tool("store_evaluation", {
+            **BASE, "cause": "downstream_dependency", "action_id": "A15",
+            "symptom": "ts-payment-service 구간 타임아웃 급증",
+        })
+        assert not saved.isError
+    result = agent.search_cases("ts-order-service", "ts-payment-service 구간 타임아웃")
+    assert result["evidence"][0]["data"]["past_incident_id"] == BASE["incident_id"]
