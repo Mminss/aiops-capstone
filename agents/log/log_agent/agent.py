@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import logging
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable
@@ -14,6 +14,7 @@ from aiops_common.envelope import IdGen, evidence, from_iso, make_card, now_utc,
 from aiops_common.policy import Policy
 from aiops_common.rca_client import RcaClient
 
+from .peers import MAX_TRACE_IDS, MetricProbe, TraceChecker, summarize_traces, trace_id_of
 from .source import LogSource, parse_k8s_event
 from .templates import ERROR_LEVELS, TemplateBook, level_of
 
@@ -82,8 +83,12 @@ class LogAgent:
         predictor: FixedLogPredictor | None = None,
         clock: Callable[[], datetime] = now_utc,
         k8s_events: LogSource | None = None,
+        metric: MetricProbe | None = None,
+        trace: TraceChecker | None = None,
     ):
         self.source = source
+        self.metric = metric  # 에러가 지표에도 보이는지 (보이면 Metric 카드에 맡김). 없으면 확인 안 함
+        self.trace = trace  # 로그에 찍힌 trace_id 를 trace.check_trace_ids 로 확인. 없으면 확인 안 함
         self.k8s_events = k8s_events  # event exporter 가 Loki 에 넣은 K8s 이벤트. 없으면 get_k8s_reasons 는 빈 목록
         self.rca = rca
         self.policy = policy or Policy()
@@ -97,6 +102,8 @@ class LogAgent:
         self._cursor: dict[str, datetime] = {}
         self._active: dict[str, set[str]] = defaultdict(set)  # 이미 카드를 보낸, 아직 높은 템플릿
         self._last_pred: dict[str, tuple[datetime, float]] = {}  # 서비스 → 마지막 예측 카드 (시각, 확률)
+        # 서비스 → 템플릿 → 최근 (시각, trace_id). 카드 만들 때 trace.check_trace_ids 로 넘긴다
+        self._trace_ids: dict[str, dict[str, deque]] = defaultdict(lambda: defaultdict(lambda: deque(maxlen=50)))
 
     # ------------------------------------------------------------ 수집
 
@@ -110,6 +117,8 @@ class LogAgent:
         if lv and tid not in self._levels:
             self._levels[tid] = lv
         self._counts[service][self._minute(at)][tid] += 1
+        if trace_id := trace_id_of(line):
+            self._trace_ids[service][tid].append((at, trace_id))
         return tid
 
     async def ingest(self, service: str) -> int:
@@ -172,13 +181,43 @@ class LogAgent:
         self._active[service] = still_high
         if not hot:
             return None
+        window = timedelta(minutes=rule["window_min"])
+        if await self._visible_in_metrics(service, at - window, at):
+            return None
         hot.sort(key=lambda tc: -tc.ratio)
+        evidence_items = []
+        for tc in hot:
+            ev = self._evidence(tc, rule["window_min"])
+            if (traces := await self._check_traces(service, tc.template_id, at - window)) is not None:
+                ev["data"]["trace_check"] = traces
+            evidence_items.append(ev)
         card = make_card(
             msg_id=self.ids.msg_id(service, at), type="detection", source="log", service=service,
-            observed_at=at, basis="trend", evidence=[self._evidence(tc, rule["window_min"]) for tc in hot],
+            observed_at=at, basis="trend", evidence=evidence_items,
         )
         await self.rca.report_evidence(card)
         return card
+
+    async def _visible_in_metrics(self, service: str, start: datetime, end: datetime) -> bool:
+        """명세: Log detection 은 지표에 안 보이는 에러만. 같은 구간 에러율이 정상 기준을 넘으면 Metric 카드에 맡긴다.
+        Metric 이 없거나 응답이 없으면 False (카드를 보낸다)."""
+        if self.metric is None:
+            return False
+        rate = await self.metric.error_rate(service, start, end)
+        if rate is None or rate <= self.policy["normal"]["max_error_rate"]:
+            return False
+        log.info("%s 로그 에러 급증이 지표에도 보임 (에러율 %.4f) → Log detection 카드 생략", service, rate)
+        return True
+
+    async def _check_traces(self, service: str, template_id: str, since: datetime) -> dict | None:
+        """그 템플릿 로그에 찍힌 최근 trace_id 를 Trace 에 확인. trace_id 가 없거나 Trace 가 응답하지 않으면 None."""
+        if self.trace is None:
+            return None
+        ids = list(dict.fromkeys(t for at, t in reversed(self._trace_ids[service][template_id]) if at >= since))
+        if not ids:
+            return None
+        results = await self.trace.check(service, ids[:MAX_TRACE_IDS], self.rca.incidents.get(service))
+        return None if results is None else summarize_traces(results)
 
     async def predict(self, service: str) -> dict | None:
         """1분마다. 확률이 θ(초안 0.5) 이상이면 prediction 카드. 늘고 있는 템플릿을 증거로 붙인다.
