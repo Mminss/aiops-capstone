@@ -177,11 +177,14 @@ dry-run 명령: 카탈로그 `actions.<id>.dry_run`(있으면 그것, `--dry-run
 
 | 조치 | rollback_cmd | 채우는 값 |
 |---|---|---|
-| A1 scale_out | `kubectl scale deployment/<name> --replicas=<current>` | `<current>` = 실행 전 replicas (지금은 Metric 응답 또는 policy 가정값 `assume_replicas`) |
+| A1 scale_out | `kubectl scale deployment/<name> --replicas=<current>` | `<current>` = 실행 전 replicas: Metric 응답 → Deployment `.spec.replicas`(kubectl) → policy 가정값 `assume_replicas`(가정값 표시) |
 | A3 raise_memory_limit | `kubectl set resources deployment/<name> --limits=memory=<current_memory>` | `<current_memory>` = 실행 전에 kubectl로 읽은 한도 (예 `2Gi`) |
 | A12 pause_rollout | `kubectl rollout resume deployment/<name>` | — |
 | A11 rollback | 없음 — `rollout undo` 자체가 롤백 | −1이면 `escalated` 수동 롤백 |
 | A6 · A7 | 없음 (되돌릴 수 없음) | −1이면 `escalated` 수동 롤백 |
 
 검증 카드 outcome −1 → 2절 표. 롤백 뒤 `rolled_back`으로 닫고 점수표 갱신(reward −1) + `knowledge.store_evaluation`(outcome −1)은 그대로 나간다.
-kind 확인 결과(11/17): A3 2Gi → 실행 `3072Mi`(k8s 표기 `3Gi`) → −1 → 롤백 → `2Gi`, status `rolled_back`.
+kind 확인 결과(11/17): A3 2Gi → 실행 `3072Mi`(k8s 표기 `3Gi`) → −1 → 롤백 → `2Gi`, status `rolled_back`. admin kubeconfig와 SA `rca-actuator`(deploy/) 둘 다.
+
+게이트 2 입력(11/17 오후): `replicas` = Metric 응답 → Deployment `.spec.replicas`(kubectl) → `policy.yaml assume_replicas`(가정값 표시),
+`cpu_limit_cores` = Deployment `limits.cpu`(kubectl, "2"·"500m" → 코어) → `policy.yaml cpu_limit_cores`(가정값 표시). 둘 다 Deployment에서 읽히면 reason에 "(가정값)"이 없다.

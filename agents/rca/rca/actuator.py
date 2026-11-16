@@ -18,6 +18,9 @@ target 에 current_memory 가 있으면(A3) 새 값 <value> 가 그보다 크지
 execute(candidate, target) 는 환경변수 RCA_EXECUTE=1 이 아니면 무조건 거부한다 (기본). 파이프라인이 게이트 auto + dry-run ok True 일 때만 부른다.
 rollback(command) 은 파이프라인이 실행 때 채워 둔 카탈로그 rollback_cmd 를 돌린다 (검증 outcome −1). 같은 RCA_EXECUTE 규칙.
 
+Deployment 현재 값 (kubectl get deployment/<name> -o jsonpath=…, kubectl·클러스터 없거나 값이 비면 None):
+    actuator.current_replicas("ts-order-service")            # .spec.replicas → int. 게이트 2 replicas · A1 <current> (롤백 값)
+    actuator.current_cpu_limit_cores("ts-order-service")     # 첫 컨테이너 limits.cpu → float 코어 ("2" → 2.0, "500m" → 0.5)
 메모리 한도(A3):
     actuator.current_memory_limit("ts-order-service")        # kubectl get deployment … limits.memory. 못 읽으면 None
     actuator.memory_target("2Gi", {"increase_factor": 1.5, "default_value": "1Gi", "max_value": "4Gi"})
@@ -43,6 +46,8 @@ DRY_RUN_FLAG = "--dry-run=server"
 NO_CLUSTER_HINTS = ("unable to connect to the server", "connection to the server", "connection refused",
                     "no configuration has been provided", "dial tcp", "no such host")
 MEMORY_LIMIT_JSONPATH = "{.spec.template.spec.containers[0].resources.limits.memory}"
+CPU_LIMIT_JSONPATH = "{.spec.template.spec.containers[0].resources.limits.cpu}"
+REPLICAS_JSONPATH = "{.spec.replicas}"
 MI = 1024 ** 2
 MEM_UNITS = {"": 1, "Ki": 1024, "Mi": MI, "Gi": 1024 ** 3, "Ti": 1024 ** 4,      # k8s quantity 접미사
              "k": 1000, "M": 1000 ** 2, "G": 1000 ** 3, "T": 1000 ** 4}
@@ -67,16 +72,54 @@ def fmt_mi(mi: int) -> str:
     return f"{int(mi)}Mi"
 
 
-def current_memory_limit(name: str) -> str | None:
-    """Deployment 첫 컨테이너의 limits.memory ("2Gi" 같은 원문). kubectl·클러스터가 없거나 값이 비어 있으면 None."""
+def _deployment_field(name: str, jsonpath: str, what: str) -> str | None:
+    """kubectl get deployment/<name> -o jsonpath=<jsonpath> 의 원문. kubectl·클러스터가 없거나 값이 비어 있으면 None."""
     if shutil.which(KUBECTL) is None:
         return None
-    r = _run(f"{KUBECTL} get deployment/{name} -o jsonpath={MEMORY_LIMIT_JSONPATH}")
+    r = _run(f"{KUBECTL} get deployment/{name} -o jsonpath={jsonpath}")
     if not r["ok"]:
-        print(f"[rca] {name} 메모리 한도 확인 불가 ({r['reason']})", flush=True)
+        print(f"[rca] {name} {what} 확인 불가 ({r['reason']})", flush=True)
         return None
     value = r["output"].strip().strip("'\"")
     return value or None
+
+
+def current_memory_limit(name: str) -> str | None:
+    """Deployment 첫 컨테이너의 limits.memory ("2Gi" 같은 원문). kubectl·클러스터가 없거나 값이 비어 있으면 None."""
+    return _deployment_field(name, MEMORY_LIMIT_JSONPATH, "메모리 한도")
+
+
+def current_replicas(name: str) -> int | None:
+    """Deployment .spec.replicas. kubectl·클러스터가 없거나 정수가 아니면 None."""
+    value = _deployment_field(name, REPLICAS_JSONPATH, "replicas")
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        print(f"[rca] {name} replicas 값을 읽을 수 없음: '{value}'", flush=True)
+        return None
+
+
+def parse_cpu_cores(value) -> float:
+    """k8s CPU 양 → 코어 수. "2" → 2.0, "500m" → 0.5, "1.5" → 1.5. 못 읽으면 ValueError."""
+    text = str(value).strip()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(m?)", text)
+    if not m:
+        raise ValueError(f"CPU 양을 읽을 수 없음: '{value}'")
+    return float(m.group(1)) / (1000 if m.group(2) else 1)
+
+
+def current_cpu_limit_cores(name: str) -> float | None:
+    """Deployment 첫 컨테이너의 limits.cpu 를 코어 수로. kubectl·클러스터가 없거나 값이 비어 있거나 못 읽으면 None."""
+    value = _deployment_field(name, CPU_LIMIT_JSONPATH, "CPU 한도")
+    if value is None:
+        return None
+    try:
+        return parse_cpu_cores(value)
+    except ValueError as e:
+        print(f"[rca] {name} {e}", flush=True)
+        return None
 
 
 def memory_target(current: str | None, params: dict) -> dict:

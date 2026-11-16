@@ -38,8 +38,8 @@ def test_state_from_series_and_policy(monkeypatch, capsys):
     fake_agents(monkeypatch)
     ic = load_policy()["impact_check"]
     inc = run(incident(metric_prediction()))
-    # get_series mock: cpu_cores [0.61, 0.63, null, 0.70] → 0.70 / (replicas × cpu_limit_cores), replicas 는 가정값
-    assert f"cpu_cores 0.7 / (replicas {ic['assume_replicas']} × limit {ic['cpu_limit_cores']})" in inc.actions[0]["state"]
+    # get_series mock: cpu_cores [0.61, 0.63, null, 0.70] → 0.70 / (replicas × cpu_limit_cores), kubectl 없음 → 둘 다 가정값
+    assert f"cpu_cores 0.7 / (replicas {ic['assume_replicas']} × limit {ic['cpu_limit_cores']} (가정))" in inc.actions[0]["state"]
     assert f"replicas 가정 {ic['assume_replicas']}" in inc.actions[0]["state"]
     assert all(d["checks"][1]["reason"].endswith("(가정값)") for d in inc.gate_decisions)
 
@@ -258,3 +258,76 @@ def test_execute_failure_escalates(monkeypatch, capsys):
     assert inc.status == "escalated" and inc.note.startswith("실행 실패: ") and "Forbidden" in inc.note
     assert a["executed"]["ok"] is False and a["verification"] is None
     assert not any((ag, t) == ("metric", "start_verification") for ag, t, _ in calls)   # 실패하면 검증 요청 안 보냄
+
+
+# ---- 게이트 2 입력: replicas·CPU limit 를 Deployment(kubectl) 에서 읽는다. 못 읽으면 policy 가정값 ----
+def fake_deployment(monkeypatch, replicas="2", cpu="2", memory="2Gi"):
+    """kubectl get deployment … jsonpath 별로 다른 값을 주는 가짜 kubectl. 나머지 명령(dry-run·실행)은 returncode 0."""
+    import subprocess
+    ran = []
+    by_path = {actuator.REPLICAS_JSONPATH: replicas, actuator.CPU_LIMIT_JSONPATH: cpu, actuator.MEMORY_LIMIT_JSONPATH: memory}
+
+    def run_(args, **kw):
+        ran.append(args)
+        out = next((v for k, v in by_path.items() if f"jsonpath={k}" in args), "")
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(actuator.shutil, "which", lambda name: "C:/bin/kubectl.exe")
+    monkeypatch.setattr(actuator.subprocess, "run", run_)
+    return ran
+
+
+def test_replicas_and_cpu_limit_from_deployment_without_assumption(monkeypatch, capsys):
+    fake_agents(monkeypatch)
+    ran = fake_deployment(monkeypatch, replicas="2", cpu="2")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert a["state"] == "replicas 2 (deployment), cpu_cores 0.7 / (replicas 2 × limit 2.0 (deployment))"
+    for d in inc.gate_decisions:
+        assert d["checks"][1]["reason"] == "대체 규칙 만족: replicas 2 ≥ 2, cpu_ratio 0.17 < 0.6"     # (가정값) 없음
+    assert a["target"]["current"] == 2
+    gets = [x for x in ran if x[1] == "get"]
+    assert [x[4] for x in gets] == [f"jsonpath={actuator.REPLICAS_JSONPATH}", f"jsonpath={actuator.CPU_LIMIT_JSONPATH}",
+                                    f"jsonpath={actuator.MEMORY_LIMIT_JSONPATH}"]
+
+
+def test_build_state_values_from_deployment():
+    pol = {"impact_check": {"min_replicas": 2, "max_cpu_ratio": 0.6, "cpu_limit_cores": 2.0, "assume_replicas": 2}}
+    es = EvidenceSet(series={"cpu_cores": [0.61, 0.63, None, 0.70]})
+    st = pipeline.build_state(es, pol, None)                                       # service 없음 → kubectl 안 부름 → 가정값
+    assert st.replicas == 2 and st.assumed == ["replicas", "cpu_limit_cores"]
+
+
+def test_build_state_prefers_metric_replicas_then_deployment(monkeypatch):
+    pol = {"impact_check": {"min_replicas": 2, "max_cpu_ratio": 0.6, "cpu_limit_cores": 2.0, "assume_replicas": 2}}
+    fake_deployment(monkeypatch, replicas="3", cpu="500m")
+    st = pipeline.build_state(EvidenceSet(series={"cpu_cores": [0.70]}), pol, "ts-order-service")
+    assert st.replicas == 3 and st.cpu_ratio == pytest.approx(0.70 / (3 * 0.5)) and st.assumed == []
+    assert st.source == "replicas 3 (deployment), cpu_cores 0.7 / (replicas 3 × limit 0.5 (deployment))"
+    st = pipeline.build_state(EvidenceSet(series={"cpu_cores": [0.70], "replicas": 4}), pol, "ts-order-service")
+    assert st.replicas == 4 and st.cpu_ratio == pytest.approx(0.70 / (4 * 0.5))
+    assert st.source == "cpu_cores 0.7 / (replicas 4 × limit 0.5 (deployment))"      # Metric 값이 먼저 — replicas 출처 표시 없음
+
+
+def test_no_cluster_falls_back_to_assumed_values(monkeypatch, capsys):
+    from tests.test_actuator import fake_kubectl
+    fake_agents(monkeypatch)
+    fake_kubectl(monkeypatch, 1, stderr="The connection to the server localhost:8080 was refused")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert a["state"] == "replicas 가정 2, cpu_cores 0.7 / (replicas 2 × limit 2.0 (가정))"
+    assert all(d["checks"][1]["reason"].endswith("(가정값)") for d in inc.gate_decisions)
+    assert a["target"]["current"] == 2 and a["target"]["assumed"] == ["memory_limit"]
+
+
+def test_a1_rollback_uses_deployment_replicas(monkeypatch):
+    from rca.planner import ActionCandidate, load_catalog
+    fake_deployment(monkeypatch, replicas="3", cpu="2")
+    pol = load_policy()
+    st = pipeline.build_state(EvidenceSet(series={"cpu_cores": [0.70]}), pol, "ts-order-service")
+    c = ActionCandidate("A1", 1.0, load_catalog()["actions"]["A1"])
+    inc = incident(metric_prediction())
+    target = pipeline._target(inc, c, st, pol)
+    assert target["current"] == 3
+    assert actuator.fill(c.execute, target) == "kubectl scale deployment/ts-order-service --replicas=5"
+    assert actuator.rollback_command(c, target) == "kubectl scale deployment/ts-order-service --replicas=3"

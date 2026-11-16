@@ -12,9 +12,9 @@ scoreboard_init:        # 점수표 초기값: main_actions 순서대로 top, to
 impact_check:           # 게이트 2 영향 검토 — Trace 도구가 없어 RCA 대체 규칙 (2차에 trace.check_action_impact로 교체)
   min_replicas: 2       # 남은 replica 가 이만큼 이상이고
   max_cpu_ratio: 0.6    # cpu_ratio 가 이 아래면 통과, 아니면 보류
-  cpu_limit_cores: 2.0  # 파드 하나의 CPU limit (1차 가정 — Metric 응답에 limit 없음)
+  cpu_limit_cores: 2.0  # 파드 하나의 CPU limit — Deployment limits.cpu 를 kubectl 로 못 읽을 때 쓰는 가정값 (reason 에 "(가정값)")
                         # cpu_ratio = metric.get_series cpu_cores 마지막 값 / (replicas × cpu_limit_cores). mock 은 0.70/(2×2) = 0.175
-  assume_replicas: 2    # Metric 응답에 replicas 가 없을 때 쓰는 값 (1차 가정). null 이면 insufficient_data 로 보류
+  assume_replicas: 2    # Metric 응답에도 없고 Deployment .spec.replicas 도 못 읽을 때 쓰는 값 (가정값). null 이면 insufficient_data 로 보류
 
 action_params:          # dry-run 템플릿의 <value> 등을 채우는 값 (<name>=서비스, <current>=replicas 는 코드가 채움)
   A3:                   # kubectl set resources ... --limits=memory=<value>. 새 값 = min(현재 × increase_factor, max_value) 를 Mi 정수로

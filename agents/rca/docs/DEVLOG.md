@@ -348,3 +348,36 @@ $ kubectl get deployment … limits.memory → 2Gi · rollout status → success
 - 대본 첫 바퀴(L1) "원인 없음 → escalated" 로그는 그대로 (결과엔 영향 없음).
 - `data/rca-kubeconfig.yaml`(SA 토큰 2시간)과 kind의 `default/rca-actuator` SA·Role·RoleBinding이 남아 있다.
 
+### 추가 (같은 날 오후) — 게이트 2 입력을 Deployment에서 · SA 계정으로 실제 실행
+
+**시킨 것** ① `actuator.current_replicas(name)`(`.spec.replicas`, 클러스터 없으면 None) → `build_state`에서 Metric 응답에 replicas 없으면 이걸, 그것도 None일 때만 `assume_replicas`(가정값 표시). A1 `<current>`도 이 값.
+② SA `rca-actuator` 토큰 새로 뽑아 `data/rca-kubeconfig.yaml` 갱신 → 그 KUBECONFIG + `RCA_EXECUTE=1 run_scenario --inproc --outcome -1` → 3072Mi → 롤백 2Gi → rolled_back 인지. Forbidden이면 Role에서 빠진 것만 알리기.
+
+**결과**
+- pytest **165개 통과** (152 → +13: actuator 8 · pipeline 5). 커밋 안 함.
+- ② SA kubeconfig(`system:serviceaccount:default:rca-actuator`) + `RCA_EXECUTE=1` + `RCA_NAMESPACE=default`, 시작 한도 2Gi:
+```
+[rca] INC-20261116-001 gate A3: auto @5 policy — auto_if 전부 만족: reversible=True, min_confidence=0.8
+          2 impact   pass   대체 규칙 만족: replicas 2 ≥ 2, cpu_ratio 0.17 < 0.6        ← "(가정값)" 없음: replicas·limits.cpu 를 Deployment 에서 읽음
+[rca] INC-20261116-001 execute A3: ok=True kubectl set resources deployment/ts-order-service --limits=memory=3072Mi -n default → resource requirements updated
+[rca] INC-20261116-001 outcome -1 → 롤백 실행: kubectl set resources deployment/ts-order-service --limits=memory=2Gi
+[rca] INC-20261116-001 rolled_back: … --limits=memory=2Gi -n default → resource requirements updated
+[rca] INC-20261116-001 점수표 memory_leak/L2/A3 reward=-1 → -0.067 · store_evaluation → KN-0032
+   status = rolled_back (기대 rolled_back) OK · execute = RCA_EXECUTE=1 — 적용됨 ok=True   (exit 0)
+$ kubectl get deployment … limits.memory → 2Gi (generation 8) · rollout status → successfully rolled out
+```
+**Forbidden 없음** — Role의 `deployments get/patch`로 현재 값 읽기(replicas·limits.cpu·limits.memory)·`set resources`·롤백이 전부 통했다. Role에 빠진 것 없음.
+- 끝: 한도 2Gi · replicas 2 · paused 없음. `KUBECONFIG`·`RCA_EXECUTE`·`RCA_NAMESPACE` 비움, mock 종료.
+
+**부족했던 점 → 고친 것**
+1. replicas만 Deployment에서 읽으면 `cpu_limit_cores`가 여전히 policy 가정값이라 게이트 2 reason의 "(가정값)"이 안 없어진다 → 시킨 것엔 없었지만 같은 `kubectl get deployment` 한 번으로 **`limits.cpu`도 읽는다** (`actuator.current_cpu_limit_cores`, "2"·"500m"·"1.5" → 코어 `parse_cpu_cores`). 못 읽으면 policy 값 + 가정값 표시. 그래서 kind에선 reason에 "(가정값)"이 없고, kubectl 없는 테스트 환경에선 전처럼 둘 다 가정값.
+2. `build_state`가 kubectl을 부르게 되어 블로킹 → `build_state(es, pol, service)`를 `asyncio.to_thread`로. `service=None`이면 kubectl을 안 부른다 (단위 테스트는 그대로).
+3. state 문자열에 출처를 남긴다: `replicas 2 (deployment), cpu_cores 0.7 / (replicas 2 × limit 2.0 (deployment))` / 가정이면 `replicas 가정 2, … limit 2.0 (가정)`. Metric 응답 replicas가 먼저면 replicas 출처 표시 없음.
+4. 우선순위: replicas = Metric → Deployment → 가정. CPU limit = Deployment → 가정 (Metric은 보내지 않음). 테스트 `test_build_state_prefers_metric_replicas_then_deployment`, `test_no_cluster_falls_back_to_assumed_values`, `test_a1_rollback_uses_deployment_replicas`(replicas 3 → execute `--replicas=5`, rollback `--replicas=3`).
+5. 파이프라인의 kubectl 순서가 바뀜: build_state(get replicas, get cpu) → A11 dry-run → A3 get memory → A3 dry-run → 실행. Windows에선 kubectl 한 번에 2~3초라 한 바퀴가 ~15초(17:03:53 gate → 17:04:05 executed).
+
+**남은 것**
+- `data/scoreboard.json`의 memory_leak/L2/A3가 세 번의 −1·+1 실행으로 −0.067까지 내려갔다 — 시연 전 `data/` 지울 것 (A3가 A11 아래로 내려가도 A11은 schema_changed 때문에 require_approval 이라 결과는 같지만 점수가 보기 싫다).
+- `kubectl get deployment`를 바퀴마다 세 번(replicas·cpu·memory) 부른다 — 한 번에 `-o json`으로 읽어 세 값을 나누면 Windows에서 5초쯤 줄어든다.
+- `data/rca-kubeconfig.yaml` 토큰은 2시간짜리. kind의 `default/rca-actuator`는 그대로 둠.
+

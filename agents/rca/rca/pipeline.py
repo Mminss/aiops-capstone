@@ -37,23 +37,33 @@ def _last(values) -> float | None:
     return None
 
 
-def build_state(es: EvidenceSet, pol: dict) -> State:
+def build_state(es: EvidenceSet, pol: dict, service: str | None = None) -> State:
     """게이트가 볼 값. cpu_ratio = metric.get_series 응답(es.series) cpu_cores 마지막 값 / (replicas × cpu_limit_cores).
-    replicas 는 응답에 있으면 그것, 없으면 policy.yaml impact_check.assume_replicas (null 이면 보류)."""
+    replicas: Metric 응답 → (service 가 있으면) Deployment .spec.replicas (kubectl) → policy.yaml impact_check.assume_replicas (가정값 표시, null 이면 보류).
+    cpu_limit_cores: Deployment limits.cpu (kubectl) → policy.yaml impact_check.cpu_limit_cores (가정값 표시).
+    kubectl 은 블로킹이라 파이프라인은 to_thread 로 부른다."""
     ic = pol["impact_check"]
     cpu = _last(es.series.get("cpu_cores"))
-    limit = ic.get("cpu_limit_cores")
     replicas = es.series.get("replicas")
     src, assumed = [], []
+    if replicas is None and service:
+        replicas = actuator.current_replicas(service)
+        if replicas is not None:
+            src.append(f"replicas {replicas} (deployment)")
     if replicas is None and ic.get("assume_replicas") is not None:
         replicas = ic["assume_replicas"]
         src.append(f"replicas 가정 {replicas}")
         assumed.append("replicas")
+    limit = actuator.current_cpu_limit_cores(service) if service else None
+    limit_from = "deployment"
+    if limit is None:
+        limit, limit_from = ic.get("cpu_limit_cores"), "가정"
     ratio = None
     if cpu is not None and limit and replicas:
         ratio = cpu / (replicas * limit)
-        src.append(f"cpu_cores {cpu} / (replicas {replicas} × limit {limit})")
-        assumed.append("cpu_limit_cores")           # limit 은 Metric 응답에 없어 policy.yaml 가정값
+        src.append(f"cpu_cores {cpu} / (replicas {replicas} × limit {limit} ({limit_from}))")
+        if limit_from == "가정":
+            assumed.append("cpu_limit_cores")       # Metric 응답에 없고 Deployment 도 못 읽어 policy.yaml 가정값
     return State(replicas=replicas, cpu_ratio=ratio, kill_switch_on=os.environ.get("RCA_KILL_SWITCH") == "1",
                  source=", ".join(src) or None, assumed=assumed)
 
@@ -158,7 +168,7 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
         return _escalate(inc, f"단계 {inc.level}에서 낼 수 있는 조치 후보 없음")
     inc.status = "planned"
 
-    state = build_state(es, pol)
+    state = await asyncio.to_thread(build_state, es, pol, inc.service)     # kubectl(replicas·CPU limit) 은 스레드에서
     chosen = None
     for cand in plan.candidates:
         # kubectl(현재 한도 읽기·dry-run)은 subprocess 라 스레드에서 — 그동안 서버는 다른 카드를 받는다

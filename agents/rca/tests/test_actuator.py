@@ -250,3 +250,37 @@ def test_current_memory_limit_no_cluster_or_empty_is_none(monkeypatch):
     assert actuator.current_memory_limit("ts-order-service") is None
     fake_kubectl(monkeypatch, 0, stdout="")                                   # limit 이 안 걸린 Deployment
     assert actuator.current_memory_limit("ts-order-service") is None
+
+
+# ---- Deployment 현재 값: replicas · CPU limit ----
+def test_current_replicas_reads_jsonpath(monkeypatch):
+    ran = fake_kubectl(monkeypatch, 0, stdout="2")
+    assert actuator.current_replicas("ts-order-service") == 2
+    assert ran[0][:5] == ["kubectl", "get", "deployment/ts-order-service", "-o", "jsonpath={.spec.replicas}"]
+    assert ran[0][-2:] == ["-n", "default"]
+
+
+def test_current_replicas_none_without_cluster_or_garbage(monkeypatch, capsys):
+    assert actuator.current_replicas("ts-order-service") is None                   # kubectl 없음 (conftest)
+    fake_kubectl(monkeypatch, 1, stderr="The connection to the server localhost:8080 was refused")
+    assert actuator.current_replicas("ts-order-service") is None
+    fake_kubectl(monkeypatch, 0, stdout="abc")
+    assert actuator.current_replicas("ts-order-service") is None
+    assert "replicas 값을 읽을 수 없음" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("text,cores", [("2", 2.0), ("500m", 0.5), ("1.5", 1.5), ("100m", 0.1), ("0", 0.0)])
+def test_parse_cpu_cores(text, cores):
+    assert actuator.parse_cpu_cores(text) == pytest.approx(cores)
+
+
+def test_current_cpu_limit_cores(monkeypatch, capsys):
+    ran = fake_kubectl(monkeypatch, 0, stdout="500m")
+    assert actuator.current_cpu_limit_cores("ts-order-service") == pytest.approx(0.5)
+    assert ran[0][4] == "jsonpath={.spec.template.spec.containers[0].resources.limits.cpu}"
+    fake_kubectl(monkeypatch, 0, stdout="")                                       # limit 이 안 걸린 Deployment
+    assert actuator.current_cpu_limit_cores("ts-order-service") is None
+    fake_kubectl(monkeypatch, 0, stdout="2Gi")
+    assert actuator.current_cpu_limit_cores("ts-order-service") is None
+    with pytest.raises(ValueError):
+        actuator.parse_cpu_cores("2Gi")
