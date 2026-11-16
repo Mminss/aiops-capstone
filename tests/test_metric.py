@@ -70,7 +70,7 @@ async def test_get_series_shape_and_limits(agent):
     assert ctx["step_s"] == 5 and ctx["start"] == to_iso(T0)
     assert len(ctx["mem_mib"]) == 12 and len(ctx["cpu_cores"]) == 12 and ctx["missing"] == []
     with pytest.raises(ValueError):
-        await agent.get_series(SVC, ["mem_mib"], to_iso(T0), to_iso(T0 + timedelta(hours=2)))
+        await agent.get_series(SVC, ["mem_mib"], to_iso(T0), to_iso(T0))  # 빈 구간
     with pytest.raises(ValueError):
         await agent.get_series(SVC, ["severity"], to_iso(T0), to_iso(T0 + timedelta(minutes=1)))
 
@@ -159,3 +159,15 @@ async def test_baseline_mcp(agent):
     async with Client(build_server(agent)) as c:
         r = await c.call_tool("get_baseline", {"service": SVC, "at": to_iso(T0), "incident_id": "INC-20261116-001"})
         assert not r.isError and '"baseline_window"' in r.content[0].text
+
+
+async def test_traffic_and_restart_evidence(agent, source):
+    source.inject(SVC, "traffic_spike", T0 - timedelta(minutes=10))
+    source.inject(SVC, "memory_leak", T0 - timedelta(minutes=25))
+    codes = {e["ev_code"] for e in await agent.trend_evidence(SVC, T0)}
+    assert {"EV-03", "EV-05", "EV-06"} <= codes
+
+
+async def test_get_series_keeps_last_hour(agent):
+    res = await agent.get_series(SVC, ["cpu_cores"], to_iso(T0 - timedelta(hours=3)), to_iso(T0), 60)
+    assert res["context"]["start"] == to_iso(T0 - timedelta(hours=1)) and len(res["context"]["cpu_cores"]) == 60

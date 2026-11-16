@@ -38,7 +38,7 @@ def build_server(agent: MetricAgent) -> FastMCP:
     async def get_burn_rate(service: str, msg_id: str | None = None) -> dict:
         return await agent.get_burn_rate(service, msg_id)
 
-    @mcp.tool(name="get_series", description="[from, to) 시계열, 최대 1시간. metrics: rps · error_rate · p99_ms · cpu_cores · mem_mib")
+    @mcp.tool(name="get_series", description="[from, to) 시계열, 최대 1시간 (넘으면 최근 1시간). metrics: rps · error_rate · p99_ms · cpu_cores · mem_mib")
     @from_alias
     async def get_series(
         service: str,

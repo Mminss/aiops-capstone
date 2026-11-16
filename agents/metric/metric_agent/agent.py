@@ -122,6 +122,7 @@ class MetricAgent:
                 {"metric": f"burn_rate_{name}_{w}", "value": v, "baseline": bound},
                 ev_code="EV-02" if name == "availability" else "EV-01",  # 에러율 상승 / p99 지연 급증
             ))
+        ev += await self.trend_evidence(service, at)
         card = make_card(
             msg_id=self.ids.msg_id(service, at), type="detection", source="metric", service=service,
             observed_at=at, basis="trend", burn_rate=burn, evidence=ev,
@@ -132,12 +133,22 @@ class MetricAgent:
     # ------------------------------------------------------------ 예측
 
     async def trend_evidence(self, service: str, at: datetime) -> list[dict]:
-        """최근 20분 동안 눈에 띄게 오른 지표를 증거로 붙인다 (RCA가 증상 문장으로 씀)."""
+        """최근 20분 동안 눈에 띄게 오른 지표를 증거로 붙인다 (RCA 원인 규칙이 ev_code 로 셈)."""
         out = []
-        for metric, unit, code in (("mem_mib", "MiB", "EV-05"), ("cpu_cores", "코어", "EV-04"), ("p99_ms", "ms", "EV-01")):
+        restarts = await self.source.instant(service, "restarts", 1200, at)
+        if restarts:
+            out.append(evidence(
+                self.ids.evidence_id(), f"재시작 20분간 {restarts:.0f}회",
+                {"metric": "restarts", "value": restarts, "baseline": 0}, ev_code="EV-06",
+            ))
+        # ponytail: 20분 전 대비 고정 배수, 계절성 기준선(푸리에 피처) 들어오면 교체
+        for metric, unit, code, factor in (
+            ("mem_mib", "MiB", "EV-05", 1.2), ("cpu_cores", "코어", "EV-04", 1.2), ("p99_ms", "ms", "EV-01", 1.2),
+            ("rps", "rps", "EV-03", 1.5),  # 요청 수 급증 — memory_leak 반증이라 조금 높게
+        ):
             now_v = await self.source.instant(service, metric, 60, at)
             before = await self.source.instant(service, metric, 60, at - timedelta(minutes=20))
-            if now_v is None or not before or now_v < before * 1.2:
+            if now_v is None or not before or now_v < before * factor:
                 continue
             out.append(evidence(
                 self.ids.evidence_id(),
@@ -180,8 +191,9 @@ class MetricAgent:
         self, service: str, metrics: list[str], from_: str, to: str, step_s: int = 5, msg_id: str | None = None,
     ) -> dict:
         start, end = from_iso(from_), from_iso(to)
-        if not 0 < (end - start).total_seconds() <= MAX_SERIES_S:
-            raise ValueError("구간은 0초 초과 1시간 이하")
+        if end <= start:
+            raise ValueError("to 는 from 보다 뒤여야 함")
+        start = max(start, end - timedelta(seconds=MAX_SERIES_S))  # 최대 1시간: 넘으면 최근 1시간만 (context.start 로 알림)
         bad = [m for m in metrics if m not in SERIES_METRICS]
         if bad:
             raise ValueError(f"모르는 지표 {bad}. 가능: {list(SERIES_METRICS)}")
