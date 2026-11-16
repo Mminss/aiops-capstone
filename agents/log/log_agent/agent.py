@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable
 
-from aiops_common.envelope import IdGen, evidence, from_iso, make_card, now_utc, response
+from aiops_common.envelope import IdGen, evidence, from_iso, make_card, now_utc, response, to_iso
 from aiops_common.policy import Policy
 from aiops_common.rca_client import RcaClient
 
@@ -217,6 +217,50 @@ class LogAgent:
         return response(
             msg_id=self.ids.msg_id(service), reply_to=msg_id, source="log", service=service,
             incident_id=incident_id, evidence=items,
+        )
+
+    async def get_weak_precursors(
+        self, service: str, incident_id: str | None, from_: str, to: str, top_n: int = 10, msg_id: str | None = None,
+    ) -> dict:
+        """[from, to) 에서 평소보다 늘었지만 detection 카드 기준에는 못 미친 템플릿 (Knowledge 사건 정리용).
+
+        평소 = from 앞 baseline_window_min 분을 같은 길이로 환산하고, 평소의 weak_ratio 배 이상 는 것만 본다.
+        ERROR · FATAL 템플릿이 카드 기준(min_count 이상이고 평소의 ratio 배 이상)을 넘었으면 이미 카드로 갔으므로 뺀다.
+        """
+        start, end = from_iso(from_), from_iso(to)
+        span = end - start
+        if span.total_seconds() <= 0:
+            raise ValueError("to 는 from 보다 뒤여야 함")
+        rule = self.policy["log_detection"]
+        bw = timedelta(minutes=rule["baseline_window_min"])
+        recent, base = Counter(), Counter()
+        first_seen: dict[str, datetime] = {}
+        levels: dict[str, str | None] = {}
+        for at, line in await self.source.lines(service, start, end):
+            tid = self.book.add(line)
+            recent[tid] += 1
+            first_seen.setdefault(tid, at)
+            levels.setdefault(tid, level_of(line))
+        for _, line in await self.source.lines(service, start - bw, start):
+            base[self.book.add(line)] += 1
+        scale = span / bw
+        found = []
+        for tid, n in recent.items():
+            tc = TemplateCount(tid, self.book.text(tid) or "", n, round(base[tid] * scale, 2))
+            if n <= tc.baseline or n < rule["weak_ratio"] * tc.baseline:
+                continue  # 평소와 비슷함
+            if levels[tid] in ERROR_LEVELS and n >= rule["min_count"] and n >= rule["ratio"] * tc.baseline:
+                continue  # 카드 기준을 넘음 = 약한 전조가 아님
+            found.append(tc)
+        found.sort(key=lambda tc: -tc.ratio)
+        precursors = [
+            {"template_id": tc.template_id, "text": tc.text, "count": tc.count, "baseline": tc.baseline,
+             "first_seen_at": to_iso(first_seen[tc.template_id])}
+            for tc in found[:top_n]
+        ]
+        return response(
+            msg_id=self.ids.msg_id(service), reply_to=msg_id, source="log", service=service,
+            incident_id=incident_id, context={"precursors": precursors},
         )
 
     def get_templates(self, template_ids: list[str]) -> dict:
