@@ -86,6 +86,21 @@ def test_deploy_regression_time_condition():
     assert "분 이상 전" in reasons(cut)["deploy_regression"]
 
 
+def test_deployed_at_without_timezone_is_treated_as_utc():
+    """deployed_at이 '2026-11-09T05:15:00'처럼 Z 없이 와도 TypeError 없이 UTC로 보고 시각 조건을 판정한다."""
+    lead = RULES["causes"]["deploy_regression"]["max_deploy_lead_min"]
+    assert cause._parse("2026-11-09T05:15:00") == cause._parse("2026-11-09T05:15:00.000Z")
+    assert cause._parse("2026-11-09T05:15:00").tzinfo is timezone.utc
+    assert cause._parse("2026-11-09T14:15:00+09:00") == cause._parse("2026-11-09T05:15:00Z")   # 시간대 있으면 그대로
+    assert cause._parse("not-a-time") is None and cause._parse(None) is None
+    recent = {"EV-14": {"deployed_at": "2026-11-09T05:15:00"}}                     # naive, 5분 전
+    old = {"EV-14": {"deployed_at": f"2026-11-09T05:{20 - lead:02d}:00"}}          # naive, 정확히 lead분 전
+    kept = cause.infer(evset("EV-14", "EV-09", "EV-02", data=recent), incident())
+    cut = cause.infer(evset("EV-14", "EV-09", "EV-02", data=old), incident())
+    assert kept.cause == "deploy_regression"
+    assert cut.cause is None and "분 이상 전" in reasons(cut)["deploy_regression"]
+
+
 def test_resource_shortage_excluded_when_bottleneck_downstream():
     es = evset("EV-01", "EV-12", "EV-04", "EV-03",
                data={"EV-12": {"caller": SERVICE, "callee": "ts-payment-service"}})

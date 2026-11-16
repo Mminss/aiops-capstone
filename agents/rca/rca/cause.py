@@ -9,7 +9,7 @@
 ④ 남은 후보는 supporting 매칭 수로 신뢰도를 매긴다.
 """
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import yaml
@@ -56,10 +56,14 @@ def _extra_reject(name: str, rule: dict, es: EvidenceSet, incident: Incident) ->
 
 
 def _parse(ts) -> datetime | None:
+    """ISO 문자열 → aware datetime. 시간대가 없으면(naive) UTC로 간주한다 — incident.opened_at(aware)과 빼기 위해."""
+    if not isinstance(ts, str):
+        return None
     try:
-        return datetime.fromisoformat(ts) if isinstance(ts, str) else None
+        t = datetime.fromisoformat(ts)
     except ValueError:
         return None
+    return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
 
 
 def infer(es: EvidenceSet, incident: Incident, rules: dict | None = None) -> CauseResult:
