@@ -209,3 +209,60 @@ RCA 콘솔: 첫 바퀴(Log 카드만, L1) `cause=None 원인 불명 → escalate
 - 검증 카드(`report_verification`)를 받은 뒤 `resolved`/`rolled_back` 전이 + `knowledge.store_evaluation` + `planner.update` 호출 — 다음 주.
 - `require_approval`·`hold`일 때 사람에게 알리는 경로(지금은 escalated로만 남김), `approval_wait_s`·`cooldown_s`는 파일에만 있고 아직 안 씀.
 - detection만 오는 경로의 신뢰도 0.7 — 규칙을 낮출지(min_to_act), 탐지 카드에 보강 증거를 더 받을지 결정 필요.
+
+## 2026-11-17 (화) — 팀장 리뷰 반영 (PR #8)
+
+### 시킨 것
+0. `rca/cause-rules` 병합(main + #4 naive 시각 수정) · 공용 mock `log/get_k8s_reasons.json`(BackOff, evidence[]에 `log-ev-k8s-1` 포함)에 맞춰 `test_k8s_reasons_from_mock_fixture` 교체.
+1. dry-run(kubectl subprocess 15초)이 이벤트 루프를 막지 않게 — `gate.check`를 `asyncio.to_thread`로.
+2. A3 메모리 한도 값: 고정 1Gi → 현재 한도(kubectl) × 1.5, 최대 4Gi. 못 읽으면 1Gi 가정. 새 값 ≤ 현재면 게이트 3 block.
+3. **종료 경로**: 검증 카드 outcome → resolved / escalated + closed_at → 뒤에서 점수표 갱신 + `knowledge.store_evaluation`(symptom 추가). 검증 타임아웃.
+4. `metric.start_verification` 인자 채우기: target · parameters · affected_services · level.
+5. cpu_ratio = cpu_cores 마지막 값 / (replicas × cpu_limit_cores).
+6. SPEC·README·DEVLOG, `run_scenario.py` 끝을 resolved + store_evaluation까지.
+
+### 결과
+- pytest **135개 통과** (11/15 97 → 104(병합·패치) → +31: pipeline 8 · actuator 12 · server 8 · evidence 수정 1 ...). 커밋 안 함 (병합 커밋 `a9c48d8`은 `git merge`가 만든 것).
+- mock 4개 + `python tests/run_scenario.py --inproc` (이 PC: kubectl 있음, 클러스터 없음):
+
+```
+── T+1m Log 예측 카드      → accepted level=1 INC-20261116-001 attached=false
+── T+2m Metric 예측 카드   → accepted level=2 INC-20261116-001 attached=true
+[rca] ts-order-service 메모리 한도 확인 불가 (클러스터 없음: Unable to connect to the server: …)
+── 파이프라인 끝           status verifying · cause memory_leak (0.9)
+     A11  require_approval @5  (schema_changed 알 수 없음)
+          2 impact  pass  대체 규칙 만족: replicas 2 ≥ 2, cpu_ratio 0.17 < 0.6 (가정값)      ← 0.70/(2×2.0)=0.175
+     A3   auto             @5  3 dry_run pass 경고로 통과 (클러스터 없음: … (가정값: memory_limit))
+   actions: A3 raise_memory_limit parameters={'memory': '1Gi'} verification={'accepted': True, 'max_wait_s': 120}
+       kubectl set resources deployment/ts-order-service --limits=memory=1Gi --dry-run=server
+── T+5m Metric 검증 카드 (outcome +1) → accepted
+[rca] INC-20261116-001 resolved (outcome +1)
+[rca] INC-20261116-001 점수표 memory_leak/L2/A3 reward=+1 → 0.72
+[rca] INC-20261116-001 store_evaluation → {'accepted': True, 'knowledge_id': 'KN-0032'}
+── 닫힌 뒤 — get_incident  status resolved · outcome 1 · closed_at 2026-11-16T14:39:48.883Z · evaluation {accepted, KN-0032}
+== 요약  cause OK · actions ['A3'] OK · status resolved OK · store_evaluation OK   (exit 0)
+```
+mock metric 콘솔의 start_verification 인자: `target "deployment/ts-order-service"`, `parameters {"memory": "1Gi"}`, `affected_services ["ts-order-service"]`, `level 2`.
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| 1 | `pipeline.run`: 후보마다 `target = await asyncio.to_thread(_target, …)` → `d = await asyncio.to_thread(gate.check, …)`. A3의 현재 한도 읽기(kubectl)도 같은 이유로 스레드. 테스트 `test_gate_check_does_not_block_event_loop`: dry_run을 `time.sleep(0.5)`로 바꾸고 0.05초 틱 루프와 같이 돌려 틱 ≥ 5 |
+| 2 | `policy.yaml action_params.A3: {increase_factor: 1.5, default_value: 1Gi, max_value: 4Gi}`. `actuator.current_memory_limit(name)` = `kubectl get deployment/<name> -o jsonpath='{…limits.memory}'` (kubectl·클러스터 없음·빈 값 → None). `parse_mem_mi`(Ki/Mi/Gi/Ti·k/M/G/T·바이트 → Mi 내림) · `memory_target(current, params)` → `{value, current_memory, assumed}`. `dry_run`은 target에 `current_memory`가 있고 새 값 ≤ 현재면 ok False `"한도 상향 아님(현재 4Gi ≥ 새 값 4096Mi)"` → 게이트 3 block. 가정값이면 reason 끝에 `(가정값: memory_limit)` |
+| 3 | `server._report_verification`: `OUTCOMES = {1: resolved, 0: escalated "조치 효과 없음 — 사람 확인", -1: escalated "악화 — 수동 롤백 필요"}` → `Incident.close(status, note, now)`(closed_at + 타이머 취소). outcome이 세 값이 아니면 `invalid_envelope context.outcome`. 닫힌 뒤 `_finish` 태스크: `planner.update(cause, level, action_id, reward=outcome)` → `knowledge.store_evaluation(**evaluation_payload)`. 실패하면 `evaluation=None`("확인 불가"), 장애는 닫힌 채. `IncidentStore.open_for`는 이미 `is_open`(closed_at 없음)만 보므로 다음 카드는 새 INC. `policy.yaml verification_timeout_s: 180` — `pipeline`이 verifying 뒤 `inc.verification_timer`(asyncio.Task)를 만들고, 시간 안에 카드가 없으면 escalated "검증 응답 없음" + 닫음(store_evaluation 안 보냄). 늦게 온 카드는 `note: already_closed` |
+| 3' | `store_evaluation` payload: 필수 7 + confidence · recovery_s(`decided_at_s`, 없으면 t0→closed_at) · refuted_causes(이름만) · actions[{action_id, t0, outcome, reward=outcome, side_effect=검증 카드 값 그대로}] · evidence_refs(진단에 쓴 코드 있는 증거, usage selected, template_id) · version·ground_truth_cause null · **symptom** = `es.query`(search_cases에 보낸 문장, `inc.symptom`에 보관) |
+| 4 | `action_catalog.yaml`에 `parameters: {memory: "<value>"}`(A3) · `{replicas: "<current+2>"}`(A1) · `{pod: "<pod>"}`(A6) — execute 템플릿과 같은 자리를 같은 target으로 채움. `affected_services = [service] + EV-12 data.callee`(중복 제거). `inc.actions[0]`에 `target`·`parameters` 기록 |
+| 5 | `build_state`: replicas를 먼저 정하고 `cpu_ratio = cpu / (replicas × limit)`. replicas 모르면(assume_replicas null) cpu_ratio도 None → 게이트 2 insufficient_data. state 문자열 `cpu_cores 0.7 / (replicas 2 × limit 2.0)` |
+| 6 | `get_incident`에 `symptom` · `outcome` · `evaluation` 추가. `run_scenario.py`는 검증 카드 뒤 `settle_close`(evaluation이 찍힐 때까지, HTTP는 최대 15초)로 기다리고 `status == resolved` + `evaluation.accepted`를 본다 |
+
+그 밖에:
+- 검증 카드 처리는 동기(상태 전이·closed_at), 점수표·store_evaluation만 뒤에서. 이벤트 루프 밖(동기 테스트)에서는 뒤처리를 보내지 않는다 (`_start_pipeline`과 같은 규칙).
+- 점수표 갱신은 `data/scoreboard.json`에 남는다 (gitignore). 대본을 다시 돌리면 A3 점수가 0.72에서 시작 — 시연 전에 `data/` 지우면 초기값.
+- 이 PC처럼 kubectl은 있고 클러스터가 없으면 `current_memory_limit`과 dry-run이 각각 연결 실패까지 몇 초씩 걸린다(파이프라인 ~10초). 루프는 안 막히지만 로그에 "클러스터 없음"이 길게 남는다.
+
+### 남은 것
+- **reward는 1차엔 outcome 그대로**(+1/0/−1). recovery_s·side_effect·confidence를 섞는 보상 공식은 튜닝 주.
+- `store_evaluation`의 `version`(배포 버전)·`ground_truth_cause`(사람 라벨)는 null — Knowledge와 채우는 시점 합의 필요. `evidence_refs[].usage`는 지금 전부 `selected`(원인 규칙에 쓰인 것만 고르는 구분은 다음).
+- `escalated`(0/−1)로 닫힌 뒤 사람 확인·수동 롤백을 알리는 경로 없음. `rolled_back` 상태는 아직 안 씀.
+- 11/17~ 실제 클러스터: replicas·CPU limit도 Deployment에서 읽어 `assume_replicas`·`cpu_limit_cores` 가정 제거 (메모리 한도는 이번에 kubectl로 읽음).
+- 대본에서 Log 카드(L1) 첫 바퀴가 "원인 없음 → escalated"로 찍힌 뒤 Metric 카드 바퀴에서 덮인다 — 두 카드가 바로 이어 오면 첫 바퀴가 돌 때 이미 L2라서. 결과엔 영향 없지만 로그가 헷갈림.

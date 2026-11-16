@@ -10,12 +10,16 @@ from datetime import datetime, timezone
 from mcp.server.fastmcp import FastMCP
 
 from common.envelope import Envelope, new_res_id, parse_card, reject
-from rca import gate, pipeline
-from rca.incidents import KEEP_SECONDS, Incident, IncidentStore
+from rca import clients, gate, pipeline, planner
+from rca.incidents import KEEP_SECONDS, Incident, IncidentStore, iso
 from rca.level import LevelJudge
 
 EVIDENCE_TYPES = {"detection", "prediction", "evidence"}
 NO_RERUN = {"executing", "verifying"}   # 조치가 나간 뒤엔 카드가 더 와도 다시 돌리지 않는다 (검증 결과를 기다림)
+# 검증 카드 context.outcome → (상태, note). 세 경우 모두 closed_at 을 채운다 (SPEC 5절)
+OUTCOMES = {1: ("resolved", None),
+            0: ("escalated", "조치 효과 없음 — 사람 확인"),
+            -1: ("escalated", "악화 — 수동 롤백 필요")}
 
 mcp = FastMCP("rca", host="0.0.0.0", port=8105, stateless_http=True)
 store = IncidentStore()
@@ -148,7 +152,8 @@ async def _run_pipeline(inc: Incident):
 
 @mcp.tool()
 def report_verification(card: dict) -> dict:
-    """Metric이 조치 검증 결과를 보낸다 (type = verification). 지금은 장애에 기록만."""
+    """Metric이 조치 검증 결과를 보낸다 (type = verification). context.outcome 으로 장애를 닫는다:
+    +1 → resolved, 0 → escalated "조치 효과 없음", -1 → escalated "악화". 닫힌 뒤 점수표 갱신 + knowledge.store_evaluation."""
     return _log(card, _report_verification(card))
 
 
@@ -164,11 +169,82 @@ def _report_verification(card: dict) -> dict:
     if inc is None:
         return reject("unknown_incident", "incident_id",
                       f"no incident '{env.incident_id}'", env.msg_id)
+    outcome = env.context.get("outcome")
+    if outcome not in OUTCOMES or isinstance(outcome, bool):
+        return reject("invalid_envelope", "context.outcome",
+                      f"outcome must be one of {sorted(OUTCOMES)}, got {outcome!r}", env.msg_id)
 
+    outcome = int(outcome)
+    now = datetime.now(timezone.utc)
     inc.verifications.append(env)
-    res = {"accepted": True, "msg_id": new_res_id(), "reply_to": env.msg_id}
+    res = {"accepted": True, "msg_id": new_res_id(now), "reply_to": env.msg_id}
+    if not inc.is_open:                 # 타임아웃 등으로 이미 닫힌 뒤 늦게 온 카드 — 기록만
+        res["note"] = f"already_closed ({inc.status})"
+    else:
+        status, note = OUTCOMES[outcome]
+        inc.outcome = outcome
+        inc.close(status, note, now)
+        print(f"[rca] {inc.incident_id} {status} (outcome {outcome:+d})" + (f": {note}" if note else ""), flush=True)
+        _after_close(inc, env)
     store.seen_msg[env.msg_id] = res
     return res
+
+
+def _after_close(inc: Incident, ver: Envelope):
+    """닫힌 뒤 뒤에서: planner.update(reward=outcome) → knowledge.store_evaluation. 실패해도 장애는 닫힌 채로."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:                # 이벤트 루프 밖(동기 테스트)에서는 보내지 않는다
+        return
+    task = loop.create_task(_finish(inc, ver))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+def _learn(inc: Incident, action_id: str | None):
+    """점수표 갱신. 1차는 reward = outcome 그대로 (보상 공식은 튜닝 주)."""
+    if inc.cause is None or action_id is None:
+        print(f"[rca] {inc.incident_id} 점수표 갱신 안 함 (cause={inc.cause} action_id={action_id})", flush=True)
+        return
+    try:
+        after = planner.update(inc.cause, inc.level, action_id, reward=float(inc.outcome))
+        print(f"[rca] {inc.incident_id} 점수표 {inc.cause}/L{inc.level}/{action_id} reward={inc.outcome:+d} → {after}", flush=True)
+    except (ValueError, OSError) as e:
+        print(f"[rca] {inc.incident_id} 점수표 갱신 실패 ({type(e).__name__}: {e})", flush=True)
+
+
+def evaluation_payload(inc: Incident, ver: Envelope) -> dict:
+    """knowledge.store_evaluation 인자 (SPEC 3절: Knowledge 필수 7 + RCA 추가 + symptom)."""
+    ctx = ver.context
+    action = inc.actions[0] if inc.actions else {}
+    action_id = ctx.get("action_id") or action.get("action_id")
+    t0 = ctx.get("t0") or action.get("t0")
+    recovery_s = ctx.get("decided_at_s")
+    if recovery_s is None and t0 and inc.closed_at:
+        recovery_s = round((inc.closed_at - datetime.fromisoformat(t0.replace("Z", "+00:00"))).total_seconds(), 1)
+    return {
+        "incident_id": inc.incident_id, "service": inc.service,
+        "opened_at": iso(inc.opened_at), "resolved_at": iso(inc.closed_at) if inc.closed_at else None,
+        "cause": inc.cause, "action_id": action_id, "outcome": inc.outcome,
+        "confidence": inc.confidence, "recovery_s": recovery_s,
+        "refuted_causes": [r.get("cause") for r in inc.refuted_causes if isinstance(r, dict)],
+        "actions": [{"action_id": action_id, "t0": t0, "outcome": inc.outcome, "reward": inc.outcome,
+                     "side_effect": ctx.get("side_effect")}],           # side_effect 는 검증 카드 값 그대로 (목록이든 null 이든)
+        "evidence_refs": inc.evidence_refs,
+        "version": None, "ground_truth_cause": None,                   # 둘 다 1차엔 모름 (사람 라벨은 이후)
+        "symptom": inc.symptom,                                        # 진단 때 search_cases 에 보낸 query 문장과 같은 것
+    }
+
+
+async def _finish(inc: Incident, ver: Envelope):
+    payload = evaluation_payload(inc, ver)
+    _learn(inc, payload["action_id"])
+    res = await clients.acall("knowledge", "store_evaluation", **payload)
+    inc.evaluation = res if isinstance(res, dict) else None
+    if inc.evaluation is None:
+        print(f"[rca] {inc.incident_id} knowledge.store_evaluation 확인 불가 — 장애는 {inc.status} 로 닫힌 채로", flush=True)
+    else:
+        print(f"[rca] {inc.incident_id} store_evaluation → {res}", flush=True)
 
 
 # Metric·Log 명세 v1이 쓰는 이름. 동작은 같다.

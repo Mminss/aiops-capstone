@@ -5,11 +5,16 @@
 
 상태 전이: received → diagnosing → planned(후보 있음) → executing(dry-run) → verifying(start_verification 보냄)
            원인 불명 · 후보 없음 · auto 후보 없음 · Metric 확인 불가 → escalated (incident.note 에 이유)
+verifying 뒤에는 policy.yaml verification_timeout_s 안에 검증 카드(server.report_verification)가 와야 한다.
+안 오면 escalated "검증 응답 없음" 으로 닫는다 (incident.verification_timer).
+
+gate.check 는 안에서 kubectl dry-run(subprocess, 최대 15초)을 돌리므로 asyncio.to_thread 로 — 이벤트 루프(다른 카드 수신)를 막지 않는다.
 """
+import asyncio
 import os
 from datetime import datetime, timezone
 
-from rca import cause, clients, evidence, gate, planner
+from rca import actuator, cause, clients, evidence, gate, planner
 from rca.evidence import EvidenceSet
 from rca.gate import State
 from rca.incidents import Incident, iso
@@ -27,33 +32,88 @@ def _last(values) -> float | None:
 
 
 def build_state(es: EvidenceSet, pol: dict) -> State:
-    """게이트가 볼 값. metric.get_series 응답(es.series)의 cpu_cores 마지막 값 / cpu_limit_cores → cpu_ratio.
+    """게이트가 볼 값. cpu_ratio = metric.get_series 응답(es.series) cpu_cores 마지막 값 / (replicas × cpu_limit_cores).
     replicas 는 응답에 있으면 그것, 없으면 policy.yaml impact_check.assume_replicas (null 이면 보류)."""
     ic = pol["impact_check"]
     cpu = _last(es.series.get("cpu_cores"))
     limit = ic.get("cpu_limit_cores")
     replicas = es.series.get("replicas")
     src, assumed = [], []
-    if cpu is not None and limit:
-        src.append(f"cpu_cores {cpu} / limit {limit}")
-        assumed.append("cpu_limit_cores")           # limit 은 Metric 응답에 없어 policy.yaml 가정값
     if replicas is None and ic.get("assume_replicas") is not None:
         replicas = ic["assume_replicas"]
         src.append(f"replicas 가정 {replicas}")
         assumed.append("replicas")
-    return State(replicas=replicas, cpu_ratio=cpu / limit if cpu is not None and limit else None,
-                 kill_switch_on=os.environ.get("RCA_KILL_SWITCH") == "1", source=", ".join(src) or None,
-                 assumed=assumed)
+    ratio = None
+    if cpu is not None and limit and replicas:
+        ratio = cpu / (replicas * limit)
+        src.append(f"cpu_cores {cpu} / (replicas {replicas} × limit {limit})")
+        assumed.append("cpu_limit_cores")           # limit 은 Metric 응답에 없어 policy.yaml 가정값
+    return State(replicas=replicas, cpu_ratio=ratio, kill_switch_on=os.environ.get("RCA_KILL_SWITCH") == "1",
+                 source=", ".join(src) or None, assumed=assumed)
 
 
 def _target(inc: Incident, cand: ActionCandidate, state: State, pol: dict) -> dict:
-    return {"name": inc.service, "current": state.replicas, **((pol.get("action_params") or {}).get(cand.action_id) or {})}
+    """dry-run 템플릿을 채울 값. A3 는 현재 메모리 한도를 kubectl 로 읽어(없으면 None) 새 한도를 정한다 — 블로킹이라 to_thread 로 부른다."""
+    target = {"name": inc.service, "current": state.replicas}
+    params = (pol.get("action_params") or {}).get(cand.action_id) or {}
+    if cand.action_id == "A3":
+        target |= actuator.memory_target(actuator.current_memory_limit(inc.service), params)
+    else:
+        target |= params
+    return target
+
+
+def _parameters(cand: ActionCandidate, target: dict) -> dict:
+    """start_verification 의 parameters: 카탈로그 parameters 템플릿({memory: "<value>"})을 dry-run 과 같은 target 으로 채운다."""
+    out = {}
+    for key, tpl in cand.parameters.items():
+        try:
+            out[key] = actuator.fill(tpl, target)
+        except KeyError:
+            out[key] = None
+    return out
+
+
+def _affected_services(inc: Incident, es: EvidenceSet) -> list[str]:
+    """[service] + Trace EV-12 의 data.callee (순서 유지, 중복 제거)."""
+    out = [inc.service]
+    for item in es.by_code("EV-12"):
+        callee = item.data.get("callee")
+        if isinstance(callee, str) and callee not in out:
+            out.append(callee)
+    return out
+
+
+def _evidence_refs(es: EvidenceSet) -> list[dict]:
+    refs = []
+    for i in es.items:
+        ref = {"source": i.source, "evidence_id": i.id, "usage": "selected"}
+        if i.data.get("template_id"):
+            ref["template_id"] = i.data["template_id"]
+        refs.append(ref)
+    return refs
 
 
 def _escalate(inc: Incident, note: str) -> Incident:
     inc.status, inc.note = "escalated", note
     print(f"[rca] {inc.incident_id} escalated: {note}", flush=True)
     return inc
+
+
+async def _verification_timeout(inc: Incident, timeout_s: float):
+    await asyncio.sleep(timeout_s)
+    if inc.status == "verifying" and inc.is_open:
+        inc.verification_timer = None
+        inc.close("escalated", "검증 응답 없음")
+        print(f"[rca] {inc.incident_id} escalated: 검증 응답 없음 ({timeout_s}초)", flush=True)
+
+
+def _start_timer(inc: Incident, timeout_s: float):
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    inc.verification_timer = loop.create_task(_verification_timeout(inc, timeout_s))
 
 
 async def run(inc: Incident, now: datetime | None = None) -> Incident:
@@ -66,6 +126,7 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     result = cause.infer(es, inc)
     inc.cause, inc.confidence, inc.cause_reason = result.cause, result.confidence, result.reason
     inc.refuted_causes, inc.silent_agents = result.rejected, es.silent_agents
+    inc.symptom, inc.evidence_refs = es.query, _evidence_refs(es)
     print(f"[rca] {inc.incident_id} 진단: cause={result.cause} confidence={result.confidence} "
           f"reason={result.reason} silent={es.silent_agents} uncoded={len(es.uncoded)}", flush=True)
     if result.cause is None:
@@ -84,29 +145,36 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     state = build_state(es, pol)
     chosen = None
     for cand in plan.candidates:
-        d = gate.check(inc, result, cand, state, now=now, target=_target(inc, cand, state, pol), policy=pol)
+        # kubectl(현재 한도 읽기·dry-run)은 subprocess 라 스레드에서 — 그동안 서버는 다른 카드를 받는다
+        target = await asyncio.to_thread(_target, inc, cand, state, pol)
+        d = await asyncio.to_thread(gate.check, inc, result, cand, state, now=now, target=target, policy=pol)
         inc.gate_decisions.append(d.view())
         print(f"[rca] {inc.incident_id} gate {cand.action_id}: {d.result} @{d.gate} {d.gate_name} — {d.reason}", flush=True)
         if d.result == "auto":
-            chosen = (cand, d)
+            chosen = (cand, d, target)
             break
     if chosen is None:
         summary = "; ".join(f"{d['action_id']} {d['result']}@{d['gate_name']}" for d in inc.gate_decisions)
         return _escalate(inc, f"auto 후보 없음 ({summary})")
 
-    cand, d = chosen
+    cand, d, target = chosen
     inc.status = "executing"
     t0 = iso(now)
     gate.record_attempt(inc.service, cand.action_id, now)
+    parameters = _parameters(cand, target)
     action = {**cand.view(), "t0": t0, "gate": d.result, "dry_run": d.dry_run, "state": state.source,
-              "verification": None}
+              "target": target, "parameters": parameters, "verification": None}
     inc.actions = [action]
     res = await clients.acall("metric", "start_verification", incident_id=inc.incident_id, service=inc.service,
-                              action_id=cand.action_id, t0=t0)
+                              action_id=cand.action_id, target=f"deployment/{inc.service}", parameters=parameters,
+                              t0=t0, affected_services=_affected_services(inc, es), level=inc.level)
     action["verification"] = res
     if isinstance(res, dict) and res.get("accepted"):
         inc.status = "verifying"
-        print(f"[rca] {inc.incident_id} verifying: {cand.action_id} t0={t0} max_wait_s={res.get('max_wait_s')}", flush=True)
+        timeout_s = pol["verification_timeout_s"]
+        _start_timer(inc, timeout_s)
+        print(f"[rca] {inc.incident_id} verifying: {cand.action_id} t0={t0} max_wait_s={res.get('max_wait_s')} "
+              f"(검증 카드 {timeout_s}초 대기)", flush=True)
     else:
         _escalate(inc, f"metric.start_verification 확인 불가 ({cand.action_id} dry-run 뒤)")
     return inc

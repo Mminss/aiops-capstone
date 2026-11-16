@@ -39,6 +39,7 @@ class EvidenceSet:
     silent_agents: list[str] = field(default_factory=list)
     cases: list[dict] = field(default_factory=list)       # Knowledge validated 사례의 data (cause 포함)
     series: dict = field(default_factory=dict)            # metric.get_series 응답 context (cpu_cores·mem_mib 시계열) — 게이트 2가 쓴다
+    query: str = ""                                        # knowledge.search_cases 에 보낸 증상 문장 — store_evaluation.symptom 에 그대로
     _seen: set = field(default_factory=set, repr=False)
 
     def add(self, source: str, id: str | None, ev_code: str | None, detail: str | None, data: dict):
@@ -109,8 +110,8 @@ async def collect(incident: Incident, now=None) -> EvidenceSet:
     if series is not None:
         es.series = dict(series.context)
 
-    query = " · ".join(i.detail for i in es.items if i.detail)
-    res = await _ask(es, "knowledge", "search_cases", service=svc, incident_id=inc_id, query=query)
+    es.query = " · ".join(i.detail for i in es.items if i.detail)
+    res = await _ask(es, "knowledge", "search_cases", service=svc, incident_id=inc_id, query=es.query)
     for ev in res.evidence if res else []:
         data = evidence_data(ev)
         if data.get("validation_status") != "validated":

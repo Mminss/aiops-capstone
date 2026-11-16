@@ -52,7 +52,8 @@ def test_codes_from_three_cards(monkeypatch):
 
 def test_tool_order_and_knowledge_query(monkeypatch, capsys):
     calls = fake_agents(monkeypatch)
-    collect(incident(metric_prediction(), log_detection()))
+    es = collect(incident(metric_prediction(), log_detection()))
+    assert es.query == calls[-1][2]["query"] and "mem_mib 412MiB" in es.query      # store_evaluation.symptom 에 그대로
     assert [(a, t) for a, t, _ in calls] == [
         ("metric", "get_burn_rate"), ("log", "get_evidence"), ("log", "get_k8s_reasons"),
         ("trace", "get_evidence"), ("metric", "get_series"), ("knowledge", "search_cases")]
@@ -99,9 +100,15 @@ def test_k8s_reason_already_coded_in_evidence_counted_once(monkeypatch, capsys):
 
 
 def test_k8s_reasons_from_mock_fixture(monkeypatch, capsys):
+    """공용 mock(common/mocks/log/get_k8s_reasons.json): reason BackOff → EV-06.
+    mock이 evidence[]에 EV-06(log-ev-k8s-1)을 이미 붙여 보내므로 같은 (pod, reason)의 context.reasons 쪽(log-k8s-N)은
+    만들지 않는다 — 같은 BackOff가 두 번 집계되지 않는다."""
     fake_agents(monkeypatch, down=("metric", "trace", "knowledge"))
     es = collect(incident(metric_prediction()))
-    assert any(i.id.startswith("log-k8s-") and i.data["reason"] == "OOMKilled" for i in es.by_code("EV-06"))
+    k8s = [i for i in es.by_code("EV-06") if i.data.get("reason") == "BackOff"]
+    assert [i.id for i in k8s] == ["log-ev-k8s-1"]
+    assert k8s[0].data["pod"] == "ts-order-service-7c9f-x2k" and k8s[0].data["count"] == 3
+    assert not any(i.id.startswith("log-k8s-") for i in es.items + es.uncoded)
 
 
 def test_one_agent_down_others_collected(monkeypatch, capsys):

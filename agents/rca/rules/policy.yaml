@@ -3,6 +3,7 @@
 alpha: 0.3              # 점수 갱신 비율: score = (1-α)·score + α·reward
 cooldown_s: 300         # 같은 서비스에 다음 조치를 내기 전 기다리는 시간
 approval_wait_s: 600    # 사람 승인을 기다리는 최대 시간
+verification_timeout_s: 180   # metric.start_verification 뒤 검증 카드를 기다리는 최대 시간. 넘기면 escalated "검증 응답 없음" + 닫음
 
 scoreboard_init:        # 점수표 초기값: main_actions 순서대로 top, top-step, top-2·step …
   top: 1.0
@@ -11,8 +12,12 @@ scoreboard_init:        # 점수표 초기값: main_actions 순서대로 top, to
 impact_check:           # 게이트 2 영향 검토 — Trace 도구가 없어 RCA 대체 규칙 (2차에 trace.check_action_impact로 교체)
   min_replicas: 2       # 남은 replica 가 이만큼 이상이고
   max_cpu_ratio: 0.6    # cpu_ratio 가 이 아래면 통과, 아니면 보류
-  cpu_limit_cores: 2.0  # cpu_ratio = metric.get_series cpu_cores 마지막 값 / 이 값 (파드 CPU limit, 1차 가정 — Metric 응답에 limit 없음)
+  cpu_limit_cores: 2.0  # 파드 하나의 CPU limit (1차 가정 — Metric 응답에 limit 없음)
+                        # cpu_ratio = metric.get_series cpu_cores 마지막 값 / (replicas × cpu_limit_cores). mock 은 0.70/(2×2) = 0.175
   assume_replicas: 2    # Metric 응답에 replicas 가 없을 때 쓰는 값 (1차 가정). null 이면 insufficient_data 로 보류
 
-action_params:          # dry-run 템플릿의 <value> 등을 채우는 값 (1차 고정값. <name>=서비스, <current>=replicas 는 코드가 채움)
-  A3: {value: 1Gi}      # kubectl set resources ... --limits=memory=<value>
+action_params:          # dry-run 템플릿의 <value> 등을 채우는 값 (<name>=서비스, <current>=replicas 는 코드가 채움)
+  A3:                   # kubectl set resources ... --limits=memory=<value>. 새 값 = min(현재 × increase_factor, max_value) 를 Mi 정수로
+    increase_factor: 1.5
+    default_value: 1Gi  # 현재 한도를 못 읽을 때(kubectl·클러스터 없음) 쓰는 값 — dry-run reason 에 "(가정값: memory_limit)"
+    max_value: 4Gi      # 새 값이 현재 이하가 되면(이미 max 이상) dry-run ok False → 게이트 3 block

@@ -24,13 +24,14 @@ POLICY_PATH = ROOT / "rules" / "policy.yaml"
 DATA_DIR = ROOT / "data"
 LEVELS = range(5)                       # 0~4
 
-DEFAULT_POLICY = {"alpha": 0.3, "cooldown_s": 300, "approval_wait_s": 600,
+DEFAULT_POLICY = {"alpha": 0.3, "cooldown_s": 300, "approval_wait_s": 600, "verification_timeout_s": 180,
                   "scoreboard_init": {"top": 1.0, "step": 0.2}}
 POLICY_TEMPLATE = """\
 # RCA 학습·대기 파라미터 (planner.py · pipeline.py가 읽는다). 값은 실험으로 조정.
 alpha: {alpha}              # 점수 갱신 비율: score = (1-α)·score + α·reward
 cooldown_s: {cooldown_s}         # 같은 서비스에 다음 조치를 내기 전 기다리는 시간
 approval_wait_s: {approval_wait_s}    # 사람 승인을 기다리는 최대 시간
+verification_timeout_s: {verification_timeout_s}   # 검증 카드를 기다리는 최대 시간
 scoreboard_init:        # 점수표 초기값: main_actions 순서대로 top, top-step, top-2·step …
   top: {top}
   step: {step}
@@ -58,6 +59,11 @@ class ActionCandidate:
     @property
     def execute(self) -> str | None:
         return self.spec.get("execute")
+
+    @property
+    def parameters(self) -> dict:
+        """start_verification 에 보낼 {이름: "<자리>"} 템플릿 (카탈로그 parameters). 없으면 {}."""
+        return dict(self.spec.get("parameters") or {})
 
     def view(self) -> dict:
         return {"action_id": self.action_id, "name": self.name, "score": self.score}

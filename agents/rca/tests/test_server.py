@@ -68,6 +68,16 @@ def test_verification_recorded_on_incident():
     assert len(server.store.incidents[inc_id].verifications) == 1
 
 
+def test_verification_without_valid_outcome_is_rejected():
+    inc_id = server.report_evidence(metric_prediction())["incident_id"]
+    for ctx in ({"action_id": "A3"}, {"action_id": "A3", "outcome": 2}, {"action_id": "A3", "outcome": "ok"}):
+        res = server.report_verification(metric_prediction(msg_id=f"met-ver-{ctx.get('outcome')}", type="verification",
+                                                           incident_id=inc_id, context=ctx))
+        assert res["accepted"] is False and res["error"]["code"] == "invalid_envelope"
+        assert res["error"]["field"] == "context.outcome"
+    assert server.get_incident(incident_id=inc_id)["closed_at"] is None
+
+
 def test_aliases_behave_like_originals():
     names = {t.name for t in asyncio.run(server.mcp.list_tools())}
     assert {"submit_card", "submit_verification"} <= names
@@ -213,3 +223,165 @@ def test_no_rerun_while_verifying(monkeypatch, capsys):
     inc = server.get_incident(incident_id=res[0]["incident_id"])
     assert res[1]["level"] == 3 and inc["status"] == "verifying"
     assert calls.count(("metric", "start_verification")) == 1
+
+
+# ---- 종료 경로: 검증 카드 → resolved / escalated → planner.update + knowledge.store_evaluation ----
+def verification_card(inc_id, outcome, msg_id="met-ver-1", **ctx):
+    a = server.store.incidents[inc_id].actions[0]
+    context = {"action_id": a["action_id"], "t0": a["t0"], "outcome": outcome, "decided_at_s": 95, "confidence": 0.9,
+               "method": "checkpoints", "revised": False, "before": {"p99_ms": 820}, "after": {"p99_ms": 210},
+               "side_effect": False, **ctx}
+    return metric_prediction(msg_id=msg_id, type="verification", incident_id=inc_id, probability=None, horizon_min=None,
+                             burn_rate=None, evidence=[], context=context)
+
+
+def _flow(monkeypatch, cards, then):
+    """카드를 보내 파이프라인이 끝난 뒤 `await then(inc_id)` 를 돌리고 뒤처리(_tasks)까지 기다린다. 에이전트는 mock fixture."""
+    from common.mocks.mock_server import MockServer
+    from rca import clients
+    calls = []
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        calls.append((agent, tool, args))
+        await asyncio.sleep(0)
+        return await MockServer(agent, 0).call_tool(tool, args)
+
+    monkeypatch.setattr(clients, "acall", acall)
+
+    async def drain():
+        while server._tasks:
+            await asyncio.gather(*list(server._tasks))
+
+    async def main():
+        res = [server.report_evidence(c) for c in cards]
+        await drain()
+        out = await then(res[0]["incident_id"])
+        await drain()
+        return res, out
+
+    (res, out), _ = asyncio.run(main()), None
+    return res, out, calls
+
+
+def test_outcome_plus_one_resolves_and_stores_evaluation(monkeypatch, capsys):
+    from rca import planner
+
+    async def then(inc_id):
+        before = planner.default().cell("memory_leak", 2)["A3"]
+        res = server.report_verification(verification_card(inc_id, 1, side_effect=["pod 재시작 1회"]))
+        return before, res
+
+    res, (before, ver_res), calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc_id = res[0]["incident_id"]
+    inc = server.get_incident(incident_id=inc_id)
+    assert ver_res["accepted"] is True and "note" not in ver_res
+    assert inc["status"] == "resolved" and inc["closed_at"] is not None and inc["note"] is None and inc["outcome"] == 1
+    assert server.store.incidents[inc_id].verification_timer is None
+
+    # knowledge.store_evaluation: 필수 7 + symptom (SPEC 3절)
+    se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
+    assert len(se) == 1
+    args = se[0]
+    required = {"incident_id", "service", "opened_at", "resolved_at", "cause", "action_id", "outcome"}
+    assert required <= set(args) and all(args[k] is not None for k in required)
+    assert args["incident_id"] == inc_id and args["cause"] == "memory_leak" and args["action_id"] == "A3"
+    assert args["outcome"] == 1 and args["resolved_at"] == inc["closed_at"] and args["opened_at"] == inc["opened_at"]
+    query = [a for ag, t, a in calls if (ag, t) == ("knowledge", "search_cases")][-1]["query"]
+    assert args["symptom"] == query == inc["symptom"] and query
+    assert args["recovery_s"] == 95 and args["confidence"] == inc["confidence"]
+    assert "resource_shortage" in args["refuted_causes"] and all(isinstance(c, str) for c in args["refuted_causes"])
+    assert args["actions"] == [{"action_id": "A3", "t0": inc["actions"][0]["t0"], "outcome": 1, "reward": 1,
+                                "side_effect": ["pod 재시작 1회"]}]                 # 검증 카드 값 그대로
+    assert {"source", "evidence_id", "usage"} <= set(args["evidence_refs"][0]) and len(args["evidence_refs"]) >= 3
+    assert inc["evaluation"] == {"accepted": True, "knowledge_id": "KN-0032"}       # mock 응답
+
+    # 점수표: reward = outcome 그대로. score = (1-α)·0.6 + α·1
+    alpha = planner.load_policy()["alpha"]
+    assert before == 0.6
+    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * 1, 4)
+
+
+def test_next_card_after_close_opens_new_incident(monkeypatch, capsys):
+    async def then(inc_id):
+        server.report_verification(verification_card(inc_id, 1))
+        return server.report_evidence(metric_prediction(msg_id="met-second-wave"))
+
+    res, second, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    assert second["accepted"] is True and second["attached"] is False
+    assert second["incident_id"] != res[0]["incident_id"] and second["incident_id"].endswith("-002")
+    assert server.get_incident(incident_id=res[0]["incident_id"])["status"] == "resolved"
+    assert server.get_incident(service="ts-order-service")["incident_id"] == second["incident_id"]
+
+
+@pytest.mark.parametrize("outcome,note", [(0, "조치 효과 없음 — 사람 확인"), (-1, "악화 — 수동 롤백 필요")])
+def test_outcome_zero_or_minus_one_escalates_and_closes(monkeypatch, capsys, outcome, note):
+    from rca import planner
+
+    async def then(inc_id):
+        return server.report_verification(verification_card(inc_id, outcome, side_effect=None))
+
+    res, ver_res, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert ver_res["accepted"] is True
+    assert inc["status"] == "escalated" and inc["note"] == note and inc["closed_at"] is not None
+    assert inc["outcome"] == outcome
+    se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
+    assert len(se) == 1 and se[0]["outcome"] == outcome and se[0]["actions"][0]["side_effect"] is None
+    alpha = planner.load_policy()["alpha"]
+    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * outcome, 4)
+
+
+def test_store_evaluation_failure_keeps_incident_closed(monkeypatch, capsys):
+    from rca import clients
+
+    async def then(inc_id):
+        real = clients.acall
+
+        async def no_knowledge(agent, tool, timeout_s=5, **args):
+            return None if tool == "store_evaluation" else await real(agent, tool, timeout_s, **args)
+
+        monkeypatch.setattr(clients, "acall", no_knowledge)
+        return server.report_verification(verification_card(inc_id, 1))
+
+    res, ver_res, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert ver_res["accepted"] is True and inc["status"] == "resolved" and inc["closed_at"] is not None
+    assert inc["evaluation"] is None                                               # 확인 불가 — 장애는 닫힌 채로
+    assert "store_evaluation 확인 불가" in capsys.readouterr().out
+
+
+def test_verification_timeout_escalates_and_closes(monkeypatch, capsys):
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "verification_timeout_s": 0.1})
+
+    async def then(inc_id):
+        inc = server.store.incidents[inc_id]
+        assert inc.status == "verifying" and inc.verification_timer is not None
+        await asyncio.sleep(0.3)
+        late = server.report_verification(verification_card(inc_id, 1))           # 늦게 온 검증 카드 → 기록만
+        nxt = server.report_evidence(metric_prediction(msg_id="met-second-wave"))
+        return late, nxt
+
+    res, (late, nxt), calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert inc["status"] == "escalated" and inc["note"] == "검증 응답 없음" and inc["closed_at"] is not None
+    assert inc["outcome"] is None
+    assert late["accepted"] is True and late["note"].startswith("already_closed")
+    assert not any((ag, t) == ("knowledge", "store_evaluation") for ag, t, _ in calls)
+    assert nxt["attached"] is False and nxt["incident_id"] != res[0]["incident_id"]
+
+
+def test_verification_card_cancels_timeout(monkeypatch, capsys):
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "verification_timeout_s": 0.2})
+
+    async def then(inc_id):
+        res = server.report_verification(verification_card(inc_id, 1))
+        await asyncio.sleep(0.4)                                                   # 타이머가 살아 있었다면 여기서 escalated 로 덮었을 것
+        return res
+
+    res, _, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert inc["status"] == "resolved" and inc["note"] is None

@@ -107,3 +107,65 @@ def test_execute_runs_only_with_env(monkeypatch):
     r = actuator.execute(cand("A11"), {"name": "ts-order-service"})
     assert r["ok"] is True and r["executed"] is True
     assert ran[0] == ["kubectl", "rollout", "undo", "deployment/ts-order-service"]     # --dry-run 없이
+
+
+# ---- 메모리 한도 (A3) ----
+A3_PARAMS = {"increase_factor": 1.5, "default_value": "1Gi", "max_value": "4Gi"}
+
+
+@pytest.mark.parametrize("text,mi", [("2Gi", 2048), ("512Mi", 512), ("1536Mi", 1536), ("1G", 953), ("4Gi", 4096),
+                                     ("1073741824", 1024), ("0.5Gi", 512), ("2048Ki", 2)])
+def test_parse_mem_mi(text, mi):
+    assert actuator.parse_mem_mi(text) == mi
+
+
+def test_parse_mem_mi_rejects_garbage():
+    for bad in ("", "abc", "2Gib", "1.5 cores"):
+        with pytest.raises(ValueError):
+            actuator.parse_mem_mi(bad)
+
+
+def test_memory_target_raises_by_factor_in_mi():
+    assert actuator.memory_target("2Gi", A3_PARAMS) == {"value": "3072Mi", "current_memory": "2Gi", "assumed": []}
+    assert actuator.memory_target("512Mi", A3_PARAMS)["value"] == "768Mi"
+
+
+def test_memory_target_unknown_current_uses_default():
+    assert actuator.memory_target(None, A3_PARAMS) == {"value": "1Gi", "current_memory": None, "assumed": ["memory_limit"]}
+
+
+def test_memory_target_is_capped_at_max():
+    assert actuator.memory_target("3Gi", A3_PARAMS)["value"] == "4096Mi"      # 3×1.5 = 4.5Gi → max 4Gi
+    assert actuator.memory_target("4Gi", A3_PARAMS)["value"] == "4096Mi"      # 이미 max → 새 값 = 현재 → dry-run 에서 block
+    assert actuator.memory_target("8Gi", A3_PARAMS)["value"] == "4096Mi"
+
+
+def test_dry_run_blocks_when_new_limit_not_higher():
+    t = {"name": "ts-order-service", **actuator.memory_target("4Gi", A3_PARAMS)}
+    r = actuator.dry_run(cand("A3"), t)
+    assert r["ok"] is False and r["reason"] == "한도 상향 아님(현재 4Gi ≥ 새 값 4096Mi)"
+    r = actuator.dry_run(cand("A3"), {"name": "ts-order-service", **actuator.memory_target("2Gi", A3_PARAMS)})
+    assert r["ok"] is None and r["command"].endswith("--limits=memory=3072Mi --dry-run=server")
+
+
+def test_dry_run_marks_assumed_memory_limit_in_reason():
+    r = actuator.dry_run(cand("A3"), {"name": "ts-order-service", **actuator.memory_target(None, A3_PARAMS)})
+    assert r["ok"] is None and r["reason"] == "kubectl 없음 (가정값: memory_limit)"
+
+
+def test_current_memory_limit_without_kubectl_is_none():
+    assert actuator.current_memory_limit("ts-order-service") is None
+
+
+def test_current_memory_limit_reads_jsonpath(monkeypatch):
+    ran = fake_kubectl(monkeypatch, 0, stdout="2Gi")
+    assert actuator.current_memory_limit("ts-order-service") == "2Gi"
+    assert ran[0][:4] == ["kubectl", "get", "deployment/ts-order-service", "-o"]
+    assert ran[0][4] == "jsonpath={.spec.template.spec.containers[0].resources.limits.memory}"
+
+
+def test_current_memory_limit_no_cluster_or_empty_is_none(monkeypatch):
+    fake_kubectl(monkeypatch, 1, stderr="The connection to the server localhost:8080 was refused")
+    assert actuator.current_memory_limit("ts-order-service") is None
+    fake_kubectl(monkeypatch, 0, stdout="")                                   # limit 이 안 걸린 Deployment
+    assert actuator.current_memory_limit("ts-order-service") is None
