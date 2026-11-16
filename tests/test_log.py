@@ -98,7 +98,7 @@ async def test_get_evidence_and_templates(agent, source):
 async def test_mcp_tools(agent, source):
     fill(source, T0 - timedelta(minutes=5), 5, OOM, 2)
     async with Client(build_server(agent)) as c:
-        assert {t.name for t in (await c.list_tools()).tools} == {"get_evidence", "get_weak_precursors", "get_templates"}
+        assert {t.name for t in (await c.list_tools()).tools} == {"get_evidence", "get_weak_precursors", "get_templates", "get_k8s_reasons"}
         r = await c.call_tool("get_evidence", {
             "service": SVC, "incident_id": "INC-20261109-001", "from": to_iso(T0 - timedelta(minutes=10)), "to": to_iso(T0),
         })
@@ -134,3 +134,26 @@ async def test_weak_precursors_mcp_from_alias(agent, source):
             "service": SVC, "incident_id": "INC-20261116-001", "from": to_iso(T0 - timedelta(minutes=15)), "to": to_iso(T0),
         })
         assert not r.isError and "first_seen_at" in r.content[0].text
+
+
+async def test_get_k8s_reasons(source, rca, clock):
+    ev = FakeLogSource()
+    pod = f"{SVC}-7c9f-x2k"
+    lines = [
+        '{"type":"Warning","reason":"BackOff","involvedObject":{"kind":"Pod","name":"%s"}}' % pod,
+        '{"type":"Warning","reason":"BackOff","involvedObject":{"kind":"Pod","name":"%s"}}' % pod,
+        f'name={pod} kind=Pod reason=Evicted type=Warning msg="The node was low on resource: memory."',
+        f'name={pod} kind=Pod reason=Pulled type=Normal msg="ok"',  # Normal 은 뺀다
+        'name=ts-user-service-1 kind=Pod reason=OOMKilling type=Warning',  # 다른 서비스
+        "not an event",
+    ]
+    for i, line in enumerate(lines):
+        ev.add(SVC, T0 - timedelta(minutes=5 - i), line)
+    agent = LogAgent(source, rca, ids=IdGen("log"), book=TemplateBook(), clock=clock, k8s_events=ev)
+    res = await agent.get_k8s_reasons(SVC, to_iso(T0 - timedelta(minutes=10)), to_iso(T0), "rca-req-4")
+    assert res["reply_to"] == "rca-req-4"
+    assert [(e["ev_code"], e["data"]["reason"]) for e in res["evidence"]] == [("EV-06", "BackOff"), ("EV-08", "Evicted")]
+    assert res["context"]["reasons"] == [
+        {"pod": pod, "reason": "BackOff", "at": to_iso(T0 - timedelta(minutes=5)), "count": 2},
+        {"pod": pod, "reason": "Evicted", "at": to_iso(T0 - timedelta(minutes=3)), "count": 1},
+    ]
