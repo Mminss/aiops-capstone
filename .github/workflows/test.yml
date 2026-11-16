@@ -1,0 +1,27 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      # 에이전트마다 step 하나. 새 에이전트가 tests/ 를 만들면 아래에 step을 하나 더 붙인다.
+      - name: RCA tests
+        run: python -m pytest agents/rca -q
+
+      - name: Log·Metric tests (루트 tests/)
+        run: pytest -q

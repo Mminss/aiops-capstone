@@ -27,7 +27,13 @@ log_detection:         # ERROR · FATAL 템플릿 10분 횟수가 평소의 3배
   ratio: 3
   baseline_window_min: 60
   min_count: 5         # 임시. 평소 0회인 템플릿이 1~2회 나올 때 카드가 나가지 않게
+  weak_ratio: 1.5      # get_weak_precursors: 평소의 이 배수 이상 늘었는데 카드 기준엔 못 미친 것
 
 verification:
   checkpoints_s: [30, 60, 120]   # t0 기준, 연속 2회 정상이면 성공
   max_wait_s: 120
+
+baseline:              # metric.get_baseline (Knowledge 사건 정리용)
+  lead_min: 30         # 전조를 찾는 구간: at 앞 30분
+  window_min: 360      # 기준 기간: 전조 구간 앞 6시간
+  step_s: 60

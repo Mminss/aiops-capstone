@@ -70,7 +70,7 @@ async def test_get_series_shape_and_limits(agent):
     assert ctx["step_s"] == 5 and ctx["start"] == to_iso(T0)
     assert len(ctx["mem_mib"]) == 12 and len(ctx["cpu_cores"]) == 12 and ctx["missing"] == []
     with pytest.raises(ValueError):
-        await agent.get_series(SVC, ["mem_mib"], to_iso(T0), to_iso(T0 + timedelta(hours=2)))
+        await agent.get_series(SVC, ["mem_mib"], to_iso(T0), to_iso(T0))  # 빈 구간
     with pytest.raises(ValueError):
         await agent.get_series(SVC, ["severity"], to_iso(T0), to_iso(T0 + timedelta(minutes=1)))
 
@@ -121,7 +121,7 @@ async def test_policy_reload(tmp_path, source, rca):
 async def test_mcp_tools_registered_without_dots(agent):
     async with Client(build_server(agent)) as c:
         names = {t.name for t in (await c.list_tools()).tools}
-        assert names == {"get_burn_rate", "get_series", "get_job_type", "start_verification"}
+        assert names == {"get_burn_rate", "get_series", "get_baseline", "get_job_type", "start_verification"}
         r = await c.call_tool("get_series", {
             "service": SVC, "metrics": ["mem_mib"], "from": to_iso(T0), "to": to_iso(T0 + timedelta(seconds=30)),
             "msg_id": "rca-req-9",
@@ -132,3 +132,42 @@ async def test_mcp_tools_registered_without_dots(agent):
             "parameters": {"memory_limit": "2Gi -> 3Gi"}, "affected_services": [SVC], "level": 2,
         })
         assert '"max_wait_s": 120' in r.content[0].text
+
+
+async def test_baseline_normal_service_has_no_precursor(agent):
+    res = await agent.get_baseline(SVC, to_iso(T0), "INC-20261116-001", "kn-req-2")
+    ctx = res["context"]
+    assert res["reply_to"] == "kn-req-2" and res["incident_id"] == "INC-20261116-001" and res["type"] == "none"
+    assert ctx["baseline_window"] == {"from": to_iso(T0 - timedelta(minutes=390)), "to": to_iso(T0 - timedelta(minutes=30))}
+    mem = next(m for m in ctx["metrics"] if m["metric"] == "mem_mib")
+    assert mem == {"metric": "mem_mib", "p50": 640.0, "p95": 640.0}
+    assert {m["metric"] for m in ctx["metrics"]} == {"rps", "error_rate", "p99_ms", "cpu_cores", "mem_mib"}
+    assert ctx["precursors"] == []
+
+
+async def test_baseline_finds_memory_leak_precursor(agent, source):
+    source.inject(SVC, "memory_leak", T0 - timedelta(minutes=20))
+    res = await agent.get_baseline(SVC, to_iso(T0))
+    pre = res["context"]["precursors"]
+    assert [p["metric"] for p in pre] == ["mem_mib"]
+    # 주입 1분 뒤 첫 칸에서 640 + 40 > p95(640)
+    assert pre[0]["threshold"] == 640.0 and pre[0]["value"] == 680.0
+    assert pre[0]["observed_at"] == to_iso(T0 - timedelta(minutes=19))
+
+
+async def test_baseline_mcp(agent):
+    async with Client(build_server(agent)) as c:
+        r = await c.call_tool("get_baseline", {"service": SVC, "at": to_iso(T0), "incident_id": "INC-20261116-001"})
+        assert not r.isError and '"baseline_window"' in r.content[0].text
+
+
+async def test_traffic_and_restart_evidence(agent, source):
+    source.inject(SVC, "traffic_spike", T0 - timedelta(minutes=10))
+    source.inject(SVC, "memory_leak", T0 - timedelta(minutes=25))
+    codes = {e["ev_code"] for e in await agent.trend_evidence(SVC, T0)}
+    assert {"EV-03", "EV-05", "EV-06"} <= codes
+
+
+async def test_get_series_keeps_last_hour(agent):
+    res = await agent.get_series(SVC, ["cpu_cores"], to_iso(T0 - timedelta(hours=3)), to_iso(T0), 60)
+    assert res["context"]["start"] == to_iso(T0 - timedelta(hours=1)) and len(res["context"]["cpu_cores"]) == 60

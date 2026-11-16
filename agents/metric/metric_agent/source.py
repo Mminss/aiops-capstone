@@ -35,7 +35,7 @@ class MetricSource(Protocol):
 
 @dataclass
 class Scenario:
-    kind: Literal["memory_leak", "error_spike", "latency_spike"]
+    kind: Literal["memory_leak", "error_spike", "latency_spike", "traffic_spike"]
     start: datetime
     strength: float = 1.0
 
@@ -45,7 +45,7 @@ class FakeMetricSource:
     """평소 값은 고정, 장애 시나리오를 주입하면 그 시각부터 값이 바뀐다."""
 
     base: dict[str, float] = field(default_factory=lambda: {
-        "rps": 120.0, "error_rate": 0.0002, "p99_ms": 180.0, "cpu_cores": 0.4, "mem_mib": 640.0,
+        "rps": 120.0, "error_rate": 0.0002, "p99_ms": 180.0, "cpu_cores": 0.4, "mem_mib": 640.0, "restarts": 0.0,
     })
     scenarios: dict[str, list[Scenario]] = field(default_factory=dict)
     pods_per_service: int = 2
@@ -66,6 +66,10 @@ class FakeMetricSource:
                 v += 40 * sc.strength * minutes  # 분당 40MiB
             elif sc.kind == "memory_leak" and metric == "error_rate" and minutes > 20:
                 v = 0.05 * sc.strength  # 한도 근처에서 OOM → 에러
+            elif sc.kind == "memory_leak" and metric == "restarts" and minutes > 20:
+                v = 1.0  # OOMKilled 로 한 번 재시작
+            elif sc.kind == "traffic_spike" and metric == "rps":
+                v *= 1 + sc.strength
             elif sc.kind == "error_spike" and metric == "error_rate":
                 v = 0.02 * sc.strength
             elif sc.kind == "latency_spike" and metric == "p99_ms":
