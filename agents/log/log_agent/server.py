@@ -48,6 +48,18 @@ def build_server(agent: LogAgent) -> FastMCP:
     ) -> dict:
         return await agent.get_evidence(service, incident_id, from_, to, top_n, msg_id)
 
+    @mcp.tool(name="get_weak_precursors", description="[from, to) 에서 늘었지만 카드 기준에 못 미친 템플릿 (first_seen_at 포함)")
+    @from_alias
+    async def get_weak_precursors(
+        service: str,
+        from_: Annotated[str, Field(alias="from")],
+        to: str,
+        incident_id: str | None = None,
+        top_n: int = 10,
+        msg_id: str | None = None,
+    ) -> dict:
+        return await agent.get_weak_precursors(service, incident_id, from_, to, top_n, msg_id)
+
     @mcp.tool(name="get_templates", description="템플릿 번호 → 원문. 모르는 번호는 null")
     async def get_templates(template_ids: list[str]) -> dict:
         return agent.get_templates(template_ids)

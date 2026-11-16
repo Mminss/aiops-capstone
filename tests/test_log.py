@@ -104,11 +104,42 @@ async def test_get_evidence_and_templates(agent, source):
 async def test_mcp_tools(agent, source):
     fill(source, T0 - timedelta(minutes=5), 5, OOM, 2)
     async with Client(build_server(agent)) as c:
-        assert {t.name for t in (await c.list_tools()).tools} == {"get_evidence", "get_templates", "get_k8s_reasons"}
+        assert {t.name for t in (await c.list_tools()).tools} == {"get_evidence", "get_weak_precursors", "get_templates", "get_k8s_reasons"}
         r = await c.call_tool("get_evidence", {
             "service": SVC, "incident_id": "INC-20261109-001", "from": to_iso(T0 - timedelta(minutes=10)), "to": to_iso(T0),
         })
         assert not r.isError and "OutOfMemoryError" in r.content[0].text
+
+
+WARN_SLOW = "WARN slow query on orders took {n} ms"
+
+
+async def test_weak_precursors_below_card_threshold(agent, source):
+    fill(source, T0 - timedelta(minutes=15), 15, WARN_SLOW, 1)  # 평소에 없던 WARN, 분당 1번 (카드 대상 아님)
+    fill(source, T0 - timedelta(minutes=3), 3, OOM, 3)  # 카드 기준을 넘는 FATAL → 이미 카드로 감
+    res = await agent.get_weak_precursors(
+        SVC, "INC-20261116-001", to_iso(T0 - timedelta(minutes=15)), to_iso(T0), msg_id="kn-req-1")
+    assert res["reply_to"] == "kn-req-1" and res["type"] == "none" and res["incident_id"] == "INC-20261116-001"
+    pre = res["context"]["precursors"]
+    assert len(pre) == 1  # INFO 는 평소와 비슷, FATAL 은 카드 기준을 넘어 빠짐
+    assert "slow query" in pre[0]["text"] and pre[0]["count"] == 15 and pre[0]["baseline"] == 0
+    assert pre[0]["first_seen_at"] == to_iso(T0 - timedelta(minutes=15))
+
+
+async def test_weak_precursors_keeps_small_error_increase(agent, source):
+    fill(source, T0 - timedelta(minutes=10), 10, DB_ERR, 2)  # 평소 10분 10회 → 20회: 1.5배 이상, 3배 미달
+    res = await agent.get_weak_precursors(SVC, None, to_iso(T0 - timedelta(minutes=10)), to_iso(T0))
+    pre = res["context"]["precursors"]
+    assert len(pre) == 1 and "connect to db" in pre[0]["text"] and pre[0]["count"] == 20
+
+
+async def test_weak_precursors_mcp_from_alias(agent, source):
+    fill(source, T0 - timedelta(minutes=15), 15, WARN_SLOW, 1)
+    async with Client(build_server(agent)) as c:
+        r = await c.call_tool("get_weak_precursors", {
+            "service": SVC, "incident_id": "INC-20261116-001", "from": to_iso(T0 - timedelta(minutes=15)), "to": to_iso(T0),
+        })
+        assert not r.isError and "first_seen_at" in r.content[0].text
 
 
 async def test_get_k8s_reasons(source, rca, clock):
