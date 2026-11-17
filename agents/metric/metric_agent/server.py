@@ -38,7 +38,7 @@ def build_server(agent: MetricAgent) -> FastMCP:
     async def get_burn_rate(service: str, msg_id: str | None = None) -> dict:
         return await agent.get_burn_rate(service, msg_id)
 
-    @mcp.tool(name="get_series", description="[from, to) 시계열, 최대 1시간. metrics: rps · error_rate · p99_ms · cpu_cores · mem_mib")
+    @mcp.tool(name="get_series", description="[from, to) 시계열, 최대 1시간 (넘으면 최근 1시간). metrics: rps · error_rate · p99_ms · cpu_cores · mem_mib")
     @from_alias
     async def get_series(
         service: str,
@@ -49,6 +49,10 @@ def build_server(agent: MetricAgent) -> FastMCP:
         msg_id: str | None = None,
     ) -> dict:
         return await agent.get_series(service, metrics, from_, to, step_s, msg_id)
+
+    @mcp.tool(name="get_baseline", description="지표별 평소 p50 · p95 와 at 직전 전조 (Knowledge 사건 정리용)")
+    async def get_baseline(service: str, at: str, incident_id: str | None = None, msg_id: str | None = None) -> dict:
+        return await agent.get_baseline(service, at, incident_id, msg_id)
 
     @mcp.tool(name="get_job_type", description="파드별 service | training | inference (파드 라벨 job_type)")
     async def get_job_type(service: str | None = None, pod: str | None = None, msg_id: str | None = None) -> dict:

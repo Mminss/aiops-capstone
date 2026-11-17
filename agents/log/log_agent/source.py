@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import bisect
+import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Protocol
@@ -48,3 +50,23 @@ class LokiLogSource:
                 out.append((datetime.fromtimestamp(int(ts) / 1e9, timezone.utc), line))
         out.sort()
         return out
+
+
+def parse_k8s_event(line: str) -> tuple[str, str] | None:
+    """event exporter 한 줄 → (파드, reason). Pod 의 Warning 이벤트만.
+
+    JSON (kubernetes-event-exporter: involvedObject.name · reason · type) 과
+    logfmt (Grafana eventhandler: name= kind= reason= type=) 둘 다 읽는다.
+    """
+    try:
+        e = json.loads(line)
+        obj = e.get("involvedObject") or {}
+        kind, name = obj.get("kind"), obj.get("name")
+    except (ValueError, AttributeError):
+        e = {k: v.strip('"') for k, v in re.findall(r'(\w+)=("[^"]*"|\S+)', line)}
+        kind, name = e.get("kind"), e.get("name")
+    if not name or not e.get("reason") or kind not in (None, "Pod"):
+        return None
+    if e.get("type", "Warning") != "Warning":
+        return None
+    return name, e["reason"]
