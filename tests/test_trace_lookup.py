@@ -216,3 +216,46 @@ def test_selected_run_and_cached_results_are_stable_after_other_demo(snapshot):
     again = query.check_trace_ids([trace_id], demo.ORDER)
     assert again["context"] == first["context"]
     assert again["context"]["run_id"] == manifest["run_id"]
+
+
+@pytest.mark.parametrize("span_status", ["OK", "ERROR"])
+async def test_log_client_reads_trace_mcp_and_preserves_saved_state(live_server, span_status):
+    from log_agent.peers import McpTraceChecker, summarize_traces
+    from trace_agent.store import SQLiteEvidenceStore
+
+    url, manifest = live_server
+    rows = span_rows(manifest)
+    target = rows[0]["trace_id"]
+    for row in rows:
+        if row["trace_id"] == target and row["service_name"] == demo.ORDER:
+            row["status"] = span_status
+    Path(manifest["source_path"]).write_text(json.dumps(rows), encoding="utf-8")
+    ids_path = Path(manifest["ids_path"])
+    before_ids = ids_path.read_bytes()
+    store = SQLiteEvidenceStore(manifest["database_path"])
+    before_cards = [store.get_card(mid) for mid in manifest["msg_ids"]]
+
+    checker = McpTraceChecker(url)
+    results = await checker.check(demo.ORDER, [target, "missing"], "INC-20261112-001")
+    assert results is not None and len(results) == 2
+    assert results[0]["trace_id"] == target and results[0]["found"] is True
+    assert results[0]["span_status"] == span_status
+    assert results[1] == {"trace_id": "missing", "found": False}
+    summary = summarize_traces(results)
+    assert summary["checked"] == 2 and summary["found"] == 1
+    assert summary["span_error"] == int(span_status == "ERROR")
+    assert summary["log_only_trace_ids"] == ([target] if span_status == "OK" else [])
+    assert summary["representative_trace_id"] == target
+    assert summary["anomalous_edge_evidence_ids"] == sorted(
+        card["evidence"][0]["id"] for card in before_cards
+    )
+
+    limited = await checker.check(demo.ORDER, [target] + [f"missing-{i}" for i in range(20)])
+    assert limited is not None and len(limited) == 20
+    assert limited[-1] == {"trace_id": "missing-18", "found": False}
+    assert ids_path.read_bytes() == before_ids
+    assert before_cards == [store.get_card(mid) for mid in manifest["msg_ids"]]
+    records = store.get_summary_records(
+        demo.ORDER, manifest["query_from"], manifest["query_to"], "INC-20261112-001",
+    )
+    assert records and all(record["bound_incident_id"] is None for record in records)

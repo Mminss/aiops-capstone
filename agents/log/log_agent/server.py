@@ -3,7 +3,10 @@
 환경 변수
   LOG_SOURCE            fake(기본) | loki
   LOKI_URL / LOKI_SELECTOR  LOG_SOURCE=loki 일 때. 선택자 기본 {app="$service"}
+  LOKI_K8S_SELECTOR     K8s 이벤트(event exporter) 선택자. 기본 {job="k8s-events"} |= "$service"
   RCA_MCP_URL           카드를 보낼 RCA 서버 (기본 http://127.0.0.1:8105/mcp)
+  METRIC_MCP_URL        에러가 지표에도 보이는지 물을 Metric 서버 (기본 http://127.0.0.1:8101/mcp, 빈 값이면 안 물음)
+  TRACE_MCP_URL         로그 trace_id 를 확인할 Trace 서버 (기본 http://127.0.0.1:8103/mcp, 빈 값이면 안 물음)
   LOG_SERVICES          감시할 서비스, 쉼표로 구분 (기본 ts-order-service)
   LOG_FIXED_PREDICTION  mock 예측 'ts-order-service:15:0.82' (비우면 예측 카드 없음)
   LOG_HOST / LOG_PORT   기본 0.0.0.0 / 8102
@@ -25,6 +28,7 @@ from aiops_common.rca_client import McpRcaTransport, RcaClient
 from mcp.server.fastmcp import FastMCP
 
 from .agent import FixedLogPredictor, LogAgent
+from .peers import McpMetricProbe, McpTraceChecker
 from .source import FakeLogSource, LokiLogSource
 from .templates import TemplateBook
 
@@ -47,25 +51,51 @@ def build_server(agent: LogAgent) -> FastMCP:
     ) -> dict:
         return await agent.get_evidence(service, incident_id, from_, to, top_n, msg_id)
 
+    @mcp.tool(name="get_weak_precursors", description="[from, to) 에서 늘었지만 카드 기준에 못 미친 템플릿 (first_seen_at 포함)")
+    @from_alias
+    async def get_weak_precursors(
+        service: str,
+        from_: Annotated[str, Field(alias="from")],
+        to: str,
+        incident_id: str | None = None,
+        top_n: int = 10,
+        msg_id: str | None = None,
+    ) -> dict:
+        return await agent.get_weak_precursors(service, incident_id, from_, to, top_n, msg_id)
+
     @mcp.tool(name="get_templates", description="템플릿 번호 → 원문. 모르는 번호는 null")
     async def get_templates(template_ids: list[str]) -> dict:
         return agent.get_templates(template_ids)
+
+    @mcp.tool(name="get_k8s_reasons", description="[from, to) 의 서비스 파드 K8s Warning 이벤트 reason (OOMKilling · BackOff · Evicted …)")
+    @from_alias
+    async def get_k8s_reasons(
+        service: str, from_: Annotated[str, Field(alias="from")], to: str, msg_id: str | None = None,
+    ) -> dict:
+        return await agent.get_k8s_reasons(service, from_, to, msg_id)
 
     return mcp
 
 
 def build_agent() -> LogAgent:
     if os.environ.get("LOG_SOURCE", "fake") == "loki":
-        source = LokiLogSource(os.environ["LOKI_URL"], os.environ.get("LOKI_SELECTOR", '{app="$service"}'))
+        url = os.environ["LOKI_URL"]
+        source = LokiLogSource(url, os.environ.get("LOKI_SELECTOR", '{app="$service"}'))
+        k8s_events = LokiLogSource(url, os.environ.get("LOKI_K8S_SELECTOR", '{job="k8s-events"} |= "$service"'))
     else:
-        source = FakeLogSource()
+        source, k8s_events = FakeLogSource(), FakeLogSource()
     data = Path(os.environ.get("DATA_DIR", "data"))
     rca = RcaClient(McpRcaTransport(os.environ.get("RCA_MCP_URL", "http://127.0.0.1:8105/mcp")))
+    metric_url = os.environ.get("METRIC_MCP_URL", "http://127.0.0.1:8101/mcp")
+    trace_url = os.environ.get("TRACE_MCP_URL", "http://127.0.0.1:8103/mcp")
     return LogAgent(
         source, rca,
         ids=IdGen("log", data / "log_ids.json"),
         book=TemplateBook(data / "drain3_state.bin"),
         predictor=FixedLogPredictor(os.environ.get("LOG_FIXED_PREDICTION", "")),
+        k8s_events=k8s_events,
+        metric=McpMetricProbe(metric_url) if metric_url else None,
+        trace=McpTraceChecker(trace_url) if trace_url else None,
     )
 
 

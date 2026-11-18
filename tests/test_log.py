@@ -55,7 +55,7 @@ async def test_no_card_when_error_rate_is_usual(agent, rca_transport):
 async def test_detection_on_3x_spike_sent_once(agent, source, clock, rca_transport):
     fill(source, T0 - timedelta(minutes=10), 10, DB_ERR, 4)  # 분당 1 → 5 (평소 10분 10회, 지금 50회)
     card = await agent.detect(SVC)
-    assert card["type"] == "detection" and card["source"] == "log" and card["burn_rate"] is None
+    assert card["type"] == "detection" and card["basis"] == "trend" and card["burn_rate"] is None
     data = card["evidence"][0]["data"]
     assert data["count"] >= 3 * data["baseline"] and data["template_id"].startswith("T")
     clock.now += timedelta(minutes=1)
@@ -75,12 +75,18 @@ async def test_info_spike_is_not_a_detection(agent, source):
     assert await agent.detect(SVC) is None
 
 
-async def test_prediction_fixed_probability(agent, source, rca_transport):
+async def test_prediction_fixed_probability(agent, source, clock, rca_transport):
     fill(source, T0 - timedelta(minutes=5), 5, DB_ERR, 3)
     await agent.ingest(SVC)
     card = await agent.predict(SVC)
     assert (card["horizon_min"], card["probability"]) == (15, 0.82)
     assert card["evidence"] and card["evidence"][0]["data"]["template_id"]
+    clock.now += timedelta(minutes=5)
+    assert await agent.predict(SVC) is None  # 10분 안 같은 확률이면 안 보냄
+    agent.predictor.table[SVC] = (15, 0.95)
+    assert (await agent.predict(SVC))["probability"] == 0.95  # 0.1 넘게 오르면 보냄
+    clock.now += timedelta(minutes=11)
+    assert await agent.predict(SVC)  # 10분 지나면 다시
 
 
 async def test_get_evidence_and_templates(agent, source):
@@ -98,8 +104,150 @@ async def test_get_evidence_and_templates(agent, source):
 async def test_mcp_tools(agent, source):
     fill(source, T0 - timedelta(minutes=5), 5, OOM, 2)
     async with Client(build_server(agent)) as c:
-        assert {t.name for t in (await c.list_tools()).tools} == {"get_evidence", "get_templates"}
+        assert {t.name for t in (await c.list_tools()).tools} == {"get_evidence", "get_weak_precursors", "get_templates", "get_k8s_reasons"}
         r = await c.call_tool("get_evidence", {
             "service": SVC, "incident_id": "INC-20261109-001", "from": to_iso(T0 - timedelta(minutes=10)), "to": to_iso(T0),
         })
         assert not r.isError and "OutOfMemoryError" in r.content[0].text
+
+
+WARN_SLOW = "WARN slow query on orders took {n} ms"
+
+
+async def test_weak_precursors_below_card_threshold(agent, source):
+    fill(source, T0 - timedelta(minutes=15), 15, WARN_SLOW, 1)  # 평소에 없던 WARN, 분당 1번 (카드 대상 아님)
+    fill(source, T0 - timedelta(minutes=3), 3, OOM, 3)  # 카드 기준을 넘는 FATAL → 이미 카드로 감
+    res = await agent.get_weak_precursors(
+        SVC, "INC-20261116-001", to_iso(T0 - timedelta(minutes=15)), to_iso(T0), msg_id="kn-req-1")
+    assert res["reply_to"] == "kn-req-1" and res["type"] == "none" and res["incident_id"] == "INC-20261116-001"
+    pre = res["context"]["precursors"]
+    assert len(pre) == 1  # INFO 는 평소와 비슷, FATAL 은 카드 기준을 넘어 빠짐
+    assert "slow query" in pre[0]["text"] and pre[0]["count"] == 15 and pre[0]["baseline"] == 0
+    assert pre[0]["first_seen_at"] == to_iso(T0 - timedelta(minutes=15))
+
+
+async def test_weak_precursors_keeps_small_error_increase(agent, source):
+    fill(source, T0 - timedelta(minutes=10), 10, DB_ERR, 2)  # 평소 10분 10회 → 20회: 1.5배 이상, 3배 미달
+    res = await agent.get_weak_precursors(SVC, None, to_iso(T0 - timedelta(minutes=10)), to_iso(T0))
+    pre = res["context"]["precursors"]
+    assert len(pre) == 1 and "connect to db" in pre[0]["text"] and pre[0]["count"] == 20
+
+
+async def test_weak_precursors_mcp_from_alias(agent, source):
+    fill(source, T0 - timedelta(minutes=15), 15, WARN_SLOW, 1)
+    async with Client(build_server(agent)) as c:
+        r = await c.call_tool("get_weak_precursors", {
+            "service": SVC, "incident_id": "INC-20261116-001", "from": to_iso(T0 - timedelta(minutes=15)), "to": to_iso(T0),
+        })
+        assert not r.isError and "first_seen_at" in r.content[0].text
+
+
+async def test_get_k8s_reasons(source, rca, clock):
+    ev = FakeLogSource()
+    pod = f"{SVC}-7c9f-x2k"
+    lines = [
+        '{"type":"Warning","reason":"BackOff","involvedObject":{"kind":"Pod","name":"%s"}}' % pod,
+        '{"type":"Warning","reason":"BackOff","involvedObject":{"kind":"Pod","name":"%s"}}' % pod,
+        f'name={pod} kind=Pod reason=Evicted type=Warning msg="The node was low on resource: memory."',
+        f'name={pod} kind=Pod reason=Pulled type=Normal msg="ok"',  # Normal 은 뺀다
+        'name=ts-user-service-1 kind=Pod reason=OOMKilling type=Warning',  # 다른 서비스
+        "not an event",
+    ]
+    for i, line in enumerate(lines):
+        ev.add(SVC, T0 - timedelta(minutes=5 - i), line)
+    agent = LogAgent(source, rca, ids=IdGen("log"), book=TemplateBook(), clock=clock, k8s_events=ev)
+    res = await agent.get_k8s_reasons(SVC, to_iso(T0 - timedelta(minutes=10)), to_iso(T0), "rca-req-4")
+    assert res["reply_to"] == "rca-req-4"
+    assert [(e["ev_code"], e["data"]["reason"]) for e in res["evidence"]] == [("EV-06", "BackOff"), ("EV-08", "Evicted")]
+    assert res["context"]["reasons"] == [
+        {"pod": pod, "reason": "BackOff", "at": to_iso(T0 - timedelta(minutes=5)), "count": 2},
+        {"pod": pod, "reason": "Evicted", "at": to_iso(T0 - timedelta(minutes=3)), "count": 1},
+    ]
+
+
+# ---------------------------------------------------------------- 지표에 보이는 에러 · trace_id 확인
+
+import json
+from pathlib import Path
+
+from log_agent.peers import summarize_traces, trace_id_of
+
+TRACED_ERR = "ERROR payment call failed trace_id={tid} after {n} ms"
+
+
+class FakeMetric:
+    def __init__(self, rate):
+        self.rate, self.calls = rate, []
+
+    async def error_rate(self, service, start, end):
+        self.calls.append((service, start, end))
+        return self.rate
+
+
+class FakeTrace:
+    def __init__(self, results):
+        self.results, self.calls = results, []
+
+    async def check(self, service, trace_ids, incident_id=None):
+        self.calls.append((service, list(trace_ids), incident_id))
+        if self.results is None:
+            return None
+        return [{"trace_id": t, **self.results.get(t, {"found": False})} for t in trace_ids]
+
+
+def spike(source):
+    fill(source, T0 - timedelta(minutes=10), 10, DB_ERR, 4)  # 평소 분당 1 → 5 (카드 기준 넘음)
+
+
+@pytest.mark.parametrize("rate, sent", [(0.0002, True), (None, True), (0.02, False)])
+async def test_log_card_only_when_errors_not_in_metrics(agent, source, rca_transport, rate, sent):
+    spike(source)
+    agent.metric = FakeMetric(rate)
+    card = await agent.detect(SVC)
+    assert (card is not None) == sent
+    assert len(rca_transport.cards()) == (1 if sent else 0)
+    service, start, end = agent.metric.calls[0]
+    assert service == SVC and end - start == timedelta(minutes=10)
+
+
+async def test_no_metric_probe_keeps_old_behavior(agent, source):
+    spike(source)
+    assert await agent.detect(SVC)
+
+
+def test_trace_id_of():
+    assert trace_id_of("ERROR x trace_id=abc123def456 y") == "abc123def456"
+    assert trace_id_of('{"level":"ERROR","traceId": "5a214c71310e49ac9e2e360beb2547ac"}') == "5a214c71310e49ac9e2e360beb2547ac"
+    assert trace_id_of("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert trace_id_of("ERROR no trace here 12345") is None
+
+
+def test_summarize_trace_example_response():
+    raw = json.loads(Path(__file__).with_name("fixtures").joinpath("trace_check_trace_ids.response.json").read_text())
+    s = summarize_traces(raw["context"]["results"])
+    assert s["found"] >= 1 and "5a214c71310e49ac9e2e360beb2547ac" in s["log_only_trace_ids"]
+    assert {"tr-ev-3", "tr-ev-4"} <= set(s["anomalous_edge_evidence_ids"])
+
+
+async def test_detection_card_carries_trace_check(agent, source):
+    for m in range(10):
+        for i in range(5):
+            source.add(SVC, T0 - timedelta(minutes=10 - m, seconds=-i), TRACED_ERR.format(tid=f"trace-{m}-{i}", n=m * 10 + i))
+    agent.trace = FakeTrace({
+        "trace-9-4": {"found": True, "span_status": "OK", "anomalous_edges": [{"evidence_id": "tr-ev-7"}]},
+        "trace-9-3": {"found": True, "span_status": "ERROR", "anomalous_edges": []},
+    })
+    card = await agent.detect(SVC)
+    ev = next(e for e in card["evidence"] if "payment call failed" in e["detail"])
+    tc = ev["data"]["trace_check"]
+    assert tc == {"checked": 20, "found": 2, "span_error": 1, "log_only_trace_ids": ["trace-9-4"],
+                  "anomalous_edge_evidence_ids": ["tr-ev-7"], "representative_trace_id": "trace-9-4"}
+    service, ids, incident = agent.trace.calls[0]
+    assert service == SVC and len(ids) == 20 and ids[0] == "trace-9-4"  # 최근 것부터 최대 20개
+
+
+async def test_trace_down_or_no_ids_leaves_card_unchanged(agent, source):
+    spike(source)  # trace_id 없는 로그
+    agent.trace = FakeTrace(None)
+    card = await agent.detect(SVC)
+    assert "trace_check" not in card["evidence"][0]["data"] and agent.trace.calls == []

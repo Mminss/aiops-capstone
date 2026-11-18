@@ -25,6 +25,17 @@ MAX_SERIES_S = 3600
 NORMAL = "normal"
 
 
+def _percentile(values: list[float], q: float) -> float | None:
+    """선형 보간 백분위수. 값이 없으면 None."""
+    if not values:
+        return None
+    s = sorted(values)
+    k = (len(s) - 1) * q / 100
+    lo = int(k)
+    hi = min(lo + 1, len(s) - 1)
+    return round(s[lo] + (s[hi] - s[lo]) * (k - lo), 4)
+
+
 @dataclass
 class Prediction:
     horizon_min: int
@@ -111,6 +122,7 @@ class MetricAgent:
                 {"metric": f"burn_rate_{name}_{w}", "value": v, "baseline": bound},
                 ev_code="EV-02" if name == "availability" else "EV-01",  # 에러율 상승 / p99 지연 급증
             ))
+        ev += await self.trend_evidence(service, at)
         card = make_card(
             msg_id=self.ids.msg_id(service, at), type="detection", source="metric", service=service,
             observed_at=at, basis="trend", burn_rate=burn, evidence=ev,
@@ -121,12 +133,22 @@ class MetricAgent:
     # ------------------------------------------------------------ 예측
 
     async def trend_evidence(self, service: str, at: datetime) -> list[dict]:
-        """최근 20분 동안 눈에 띄게 오른 지표를 증거로 붙인다 (RCA가 증상 문장으로 씀)."""
+        """최근 20분 동안 눈에 띄게 오른 지표를 증거로 붙인다 (RCA 원인 규칙이 ev_code 로 셈)."""
         out = []
-        for metric, unit, code in (("mem_mib", "MiB", "EV-05"), ("cpu_cores", "코어", "EV-04"), ("p99_ms", "ms", "EV-01")):
+        restarts = await self.source.instant(service, "restarts", 1200, at)
+        if restarts:
+            out.append(evidence(
+                self.ids.evidence_id(), f"재시작 20분간 {restarts:.0f}회",
+                {"metric": "restarts", "value": restarts, "baseline": 0}, ev_code="EV-06",
+            ))
+        # ponytail: 20분 전 대비 고정 배수, 계절성 기준선(푸리에 피처) 들어오면 교체
+        for metric, unit, code, factor in (
+            ("mem_mib", "MiB", "EV-05", 1.2), ("cpu_cores", "코어", "EV-04", 1.2), ("p99_ms", "ms", "EV-01", 1.2),
+            ("rps", "rps", "EV-03", 1.5),  # 요청 수 급증 — memory_leak 반증이라 조금 높게
+        ):
             now_v = await self.source.instant(service, metric, 60, at)
             before = await self.source.instant(service, metric, 60, at - timedelta(minutes=20))
-            if now_v is None or not before or now_v < before * 1.2:
+            if now_v is None or not before or now_v < before * factor:
                 continue
             out.append(evidence(
                 self.ids.evidence_id(),
@@ -169,8 +191,9 @@ class MetricAgent:
         self, service: str, metrics: list[str], from_: str, to: str, step_s: int = 5, msg_id: str | None = None,
     ) -> dict:
         start, end = from_iso(from_), from_iso(to)
-        if not 0 < (end - start).total_seconds() <= MAX_SERIES_S:
-            raise ValueError("구간은 0초 초과 1시간 이하")
+        if end <= start:
+            raise ValueError("to 는 from 보다 뒤여야 함")
+        start = max(start, end - timedelta(seconds=MAX_SERIES_S))  # 최대 1시간: 넘으면 최근 1시간만 (context.start 로 알림)
         bad = [m for m in metrics if m not in SERIES_METRICS]
         if bad:
             raise ValueError(f"모르는 지표 {bad}. 가능: {list(SERIES_METRICS)}")
@@ -184,6 +207,37 @@ class MetricAgent:
         context["missing"] = sorted(missing)  # 어느 지표든 값이 빈 칸 번호
         return response(
             msg_id=self.ids.msg_id(service), reply_to=msg_id, source="metric", service=service, context=context,
+        )
+
+    async def get_baseline(self, service: str, at: str, incident_id: str | None = None, msg_id: str | None = None) -> dict:
+        """지표별 평소 p50 · p95 와, at 직전에 p95 를 처음 넘은 지표(전조). Knowledge 사건 정리용.
+
+        기준 기간 = [at − lead − window, at − lead), 전조 구간 = [at − lead, at). 값은 모두 클수록 나쁜 쪽으로 본다.
+        """
+        cfg = self.policy["baseline"]
+        at_dt = from_iso(at)
+        lead, window, step = timedelta(minutes=cfg["lead_min"]), timedelta(minutes=cfg["window_min"]), cfg["step_s"]
+        base_start, base_end = at_dt - lead - window, at_dt - lead
+        metrics, precursors = [], []
+        for m in SERIES_METRICS:
+            base = [v for v in await self.source.series(service, m, base_start, base_end, step) if v is not None]
+            p50, p95 = _percentile(base, 50), _percentile(base, 95)
+            metrics.append({"metric": m, "p50": p50, "p95": p95})
+            if p95 is None:
+                continue
+            recent = await self.source.series(service, m, base_end, at_dt, step)
+            for i, v in enumerate(recent):
+                if v is not None and v > p95:
+                    precursors.append({"metric": m, "value": round(v, 4), "threshold": p95,
+                                       "observed_at": to_iso(base_end + timedelta(seconds=step * i))})
+                    break
+        precursors.sort(key=lambda p: p["observed_at"])
+        return response(
+            msg_id=self.ids.msg_id(service), reply_to=msg_id, source="metric", service=service, incident_id=incident_id,
+            context={
+                "baseline_window": {"from": to_iso(base_start), "to": to_iso(base_end)},
+                "metrics": metrics, "precursors": precursors,
+            },
         )
 
     async def get_job_type(self, service: str | None = None, pod: str | None = None, msg_id: str | None = None) -> dict:

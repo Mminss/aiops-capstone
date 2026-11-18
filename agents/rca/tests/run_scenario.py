@@ -1,0 +1,141 @@
+"""SPEC 6절 통합 대본(RCA 줄)을 mock 4개 상대로 순서대로 보내고 끝에 get_incident 로 확인한다.
+
+    # 레포 루트에서 mock 4개 (metric 8101, log 8102, trace 8103, knowledge 8104) 를 띄운 뒤
+    python -m rca.server                      # agents/rca 에서, 다른 창
+    python tests/run_scenario.py              # RCA 서버에 HTTP 로 보낸다 (기본 http://localhost:8105/mcp)
+    python tests/run_scenario.py --inproc     # RCA 서버 없이 도구 함수를 이 프로세스에서 직접 부른다 (mock 4개는 필요)
+
+대본: T+1m Log 예측 카드 → L1 · T+2m Metric 예측 카드 → L2 → (뒤에서 파이프라인) → T+5m Metric 검증 카드(outcome +1)
+      → resolved · closed_at · (뒤에서) 점수표 갱신 + knowledge.store_evaluation.
+끝에 cause == memory_leak, actions[0] ∈ {A3, A11}, status == resolved, store_evaluation 응답(evaluation) 있음이면 종료 코드 0.
+"""
+import asyncio
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parents[1]
+for p in (HERE, HERE.parents[1]):
+    sys.path.insert(0, str(p))
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")     # Windows 콘솔(cp949) 대비
+
+from mcp import ClientSession                                   # noqa: E402
+from mcp.client.streamable_http import streamablehttp_client    # noqa: E402
+
+from tests.cards import log_prediction, metric_prediction      # noqa: E402
+
+FINAL = {"verifying", "escalated", "resolved", "rolled_back"}
+WAIT_S = 60
+CLOSE_WAIT_S = 15       # 검증 카드 뒤 store_evaluation 까지 (5초 타임아웃 × 재시도 1회 + 여유)
+
+
+class Http:
+    def __init__(self, url):
+        self.url = url
+
+    async def call(self, tool, **args):
+        async with streamablehttp_client(self.url, terminate_on_close=False) as (r, w, _):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                res = await s.call_tool(tool, args)
+        return res.structuredContent or json.loads(res.content[0].text)
+
+    async def settle(self, incident_id):
+        for _ in range(WAIT_S * 2):
+            inc = await self.call("get_incident", incident_id=incident_id)
+            if inc["status"] in FINAL:
+                return inc
+            await asyncio.sleep(0.5)
+        return inc
+
+    async def settle_close(self, incident_id):
+        """검증 카드 뒤 store_evaluation 응답(evaluation)이 기록될 때까지. Knowledge 가 없으면 CLOSE_WAIT_S 뒤 그대로."""
+        for _ in range(CLOSE_WAIT_S * 2):
+            inc = await self.call("get_incident", incident_id=incident_id)
+            if inc["evaluation"] is not None:
+                return inc
+            await asyncio.sleep(0.5)
+        return inc
+
+
+class InProc:
+    def __init__(self):
+        from rca import server
+        self.server = server
+        for name in ("mcp", "httpx", "httpcore"):          # 서버 import 가 켜는 클라이언트 INFO 로그는 끈다
+            logging.getLogger(name).setLevel(logging.WARNING)
+
+    async def call(self, tool, **args):
+        await asyncio.sleep(0)
+        return getattr(self.server, tool)(**args)
+
+    async def settle(self, incident_id):
+        while self.server._tasks:
+            await asyncio.gather(*list(self.server._tasks))
+        return self.server.get_incident(incident_id=incident_id)
+
+    settle_close = settle
+
+
+def step(title, res):
+    print(f"\n── {title}")
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+async def main(rca):
+    tag = int(time.time() * 1000)
+    r1 = await rca.call("report_evidence", card=log_prediction(msg_id=f"log-{tag}"))
+    step("T+1m Log 예측 카드", r1)
+    inc_id = r1.get("incident_id")
+    if not inc_id:
+        print("!! Log 카드로 장애가 열리지 않음"); return 1
+
+    r2 = await rca.call("report_evidence", card=metric_prediction(msg_id=f"met-{tag}"))
+    step("T+2m Metric 예측 카드", r2)
+
+    inc = await rca.settle(inc_id)
+    step("파이프라인 끝 — get_incident", {k: inc[k] for k in ("status", "level", "cause", "confidence", "cause_reason",
+                                                            "silent_agents", "note")})
+    print("\n   조치 후보(action_plan):")
+    for a in inc["action_plan"]:
+        print(f"     {a['action_id']:<4} " + (f"제외 — {a['reason']}" if a.get("excluded") else f"score {a['score']}"))
+    print("   게이트 판정(gate_decisions):")
+    for d in inc["gate_decisions"]:
+        print(f"     {d['action_id']:<4} {d['result']:<17} @{d['gate']} {d['gate_name']:<8} {d['reason']}")
+        for c in d["checks"]:
+            print(f"          {c['gate']} {c['name']:<8} {c['result']:<17} {c['reason']}")
+    print("   actions:")
+    for a in inc["actions"]:
+        print(f"     {a['action_id']} {a['name']} t0={a['t0']} dry_run.ok={a['dry_run']['ok']} "
+              f"parameters={a['parameters']} verification={a['verification']}\n       {a['dry_run']['command']}")
+
+    if inc["actions"]:
+        a = inc["actions"][0]
+        ver = metric_prediction(msg_id=f"met-ver-{tag}", type="verification", incident_id=inc_id,
+                                probability=None, horizon_min=None, burn_rate=None, evidence=[],
+                                context={"action_id": a["action_id"], "t0": a["t0"], "outcome": 1, "decided_at_s": 95,
+                                         "confidence": 0.9, "method": "checkpoints", "revised": False,
+                                         "before": {"p99_ms": 820}, "after": {"p99_ms": 210}, "side_effect": False})
+        step("T+5m Metric 검증 카드 (outcome +1)", await rca.call("report_verification", card=ver))
+        inc = await rca.settle_close(inc_id)
+        step("닫힌 뒤 — get_incident", {k: inc[k] for k in ("status", "note", "outcome", "closed_at", "evaluation")})
+
+    ok_cause = inc["cause"] == "memory_leak"
+    ok_action = bool(inc["actions"]) and inc["actions"][0]["action_id"] in ("A3", "A11")
+    ok_status = inc["status"] == "resolved" and inc["closed_at"] is not None
+    ok_eval = isinstance(inc["evaluation"], dict) and inc["evaluation"].get("accepted") is True
+    print(f"\n== 요약 {inc_id} · {inc['service']} · level {inc['level']}")
+    print(f"   cause   = {inc['cause']} ({inc['confidence']})  {'OK' if ok_cause else 'FAIL'}")
+    print(f"   actions = {[a['action_id'] for a in inc['actions']]}  {'OK' if ok_action else 'FAIL'}")
+    print(f"   status  = {inc['status']}  {'OK' if ok_status else 'FAIL'}" + (f"  note: {inc['note']}" if inc["note"] else ""))
+    print(f"   gate    = " + ", ".join(f"{d['action_id']}→{d['result']}" for d in inc["gate_decisions"]))
+    print(f"   store_evaluation = {inc['evaluation']}  {'OK' if ok_eval else 'FAIL (확인 불가)'}")
+    return 0 if ok_cause and ok_action and ok_status and ok_eval else 1
+
+
+if __name__ == "__main__":
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    rca = InProc() if "--inproc" in sys.argv else Http(args[0] if args else "http://localhost:8105/mcp")
+    sys.exit(asyncio.run(main(rca)))

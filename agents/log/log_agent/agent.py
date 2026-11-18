@@ -5,16 +5,17 @@
 from __future__ import annotations
 
 import logging
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable
 
-from aiops_common.envelope import IdGen, evidence, from_iso, make_card, now_utc, response
+from aiops_common.envelope import IdGen, evidence, from_iso, make_card, now_utc, response, to_iso
 from aiops_common.policy import Policy
 from aiops_common.rca_client import RcaClient
 
-from .source import LogSource
+from .peers import MAX_TRACE_IDS, MetricProbe, TraceChecker, summarize_traces, trace_id_of
+from .source import LogSource, parse_k8s_event
 from .templates import ERROR_LEVELS, TemplateBook, level_of
 
 log = logging.getLogger(__name__)
@@ -42,12 +43,20 @@ EV_KEYWORDS = (
 )
 
 
+# K8s 이벤트 reason → 증거 코드 (evidence_codes.yaml: EV-06 OOMKilled·재시작, EV-08 노드 압박·Evicted). 그 밖의 reason 은 context 에만
+K8S_EV_CODES = {"OOMKilled": "EV-06", "OOMKilling": "EV-06", "BackOff": "EV-06", "CrashLoopBackOff": "EV-06",
+                "Evicted": "EV-08", "Preempting": "EV-08", "NodeNotReady": "EV-08"}
+
+
 def ev_code_for(tc: TemplateCount) -> str | None:
     text = tc.text.lower()
     for code, words in EV_KEYWORDS:
         if any(w in text for w in words):
             return code
     return "EV-09" if tc.baseline == 0 else None  # 평소에 없던 템플릿 = 처음 보는 에러
+
+
+QUIET = timedelta(minutes=10)  # 같은 서비스 예측 카드 중복 억제
 
 
 class FixedLogPredictor:
@@ -73,8 +82,14 @@ class LogAgent:
         book: TemplateBook | None = None,
         predictor: FixedLogPredictor | None = None,
         clock: Callable[[], datetime] = now_utc,
+        k8s_events: LogSource | None = None,
+        metric: MetricProbe | None = None,
+        trace: TraceChecker | None = None,
     ):
         self.source = source
+        self.metric = metric  # 에러가 지표에도 보이는지 (보이면 Metric 카드에 맡김). 없으면 확인 안 함
+        self.trace = trace  # 로그에 찍힌 trace_id 를 trace.check_trace_ids 로 확인. 없으면 확인 안 함
+        self.k8s_events = k8s_events  # event exporter 가 Loki 에 넣은 K8s 이벤트. 없으면 get_k8s_reasons 는 빈 목록
         self.rca = rca
         self.policy = policy or Policy()
         self.ids = ids or IdGen("log")
@@ -86,6 +101,9 @@ class LogAgent:
         self._levels: dict[str, str] = {}  # 템플릿 → 처음 본 로그 레벨
         self._cursor: dict[str, datetime] = {}
         self._active: dict[str, set[str]] = defaultdict(set)  # 이미 카드를 보낸, 아직 높은 템플릿
+        self._last_pred: dict[str, tuple[datetime, float]] = {}  # 서비스 → 마지막 예측 카드 (시각, 확률)
+        # 서비스 → 템플릿 → 최근 (시각, trace_id). 카드 만들 때 trace.check_trace_ids 로 넘긴다
+        self._trace_ids: dict[str, dict[str, deque]] = defaultdict(lambda: defaultdict(lambda: deque(maxlen=50)))
 
     # ------------------------------------------------------------ 수집
 
@@ -99,6 +117,8 @@ class LogAgent:
         if lv and tid not in self._levels:
             self._levels[tid] = lv
         self._counts[service][self._minute(at)][tid] += 1
+        if trace_id := trace_id_of(line):
+            self._trace_ids[service][tid].append((at, trace_id))
         return tid
 
     async def ingest(self, service: str) -> int:
@@ -161,21 +181,56 @@ class LogAgent:
         self._active[service] = still_high
         if not hot:
             return None
+        window = timedelta(minutes=rule["window_min"])
+        if await self._visible_in_metrics(service, at - window, at):
+            return None
         hot.sort(key=lambda tc: -tc.ratio)
+        evidence_items = []
+        for tc in hot:
+            ev = self._evidence(tc, rule["window_min"])
+            if (traces := await self._check_traces(service, tc.template_id, at - window)) is not None:
+                ev["data"]["trace_check"] = traces
+            evidence_items.append(ev)
         card = make_card(
             msg_id=self.ids.msg_id(service, at), type="detection", source="log", service=service,
-            observed_at=at, basis="pattern", evidence=[self._evidence(tc, rule["window_min"]) for tc in hot],
+            observed_at=at, basis="trend", evidence=evidence_items,
         )
         await self.rca.report_evidence(card)
         return card
 
+    async def _visible_in_metrics(self, service: str, start: datetime, end: datetime) -> bool:
+        """명세: Log detection 은 지표에 안 보이는 에러만. 같은 구간 에러율이 정상 기준을 넘으면 Metric 카드에 맡긴다.
+        Metric 이 없거나 응답이 없으면 False (카드를 보낸다)."""
+        if self.metric is None:
+            return False
+        rate = await self.metric.error_rate(service, start, end)
+        if rate is None or rate <= self.policy["normal"]["max_error_rate"]:
+            return False
+        log.info("%s 로그 에러 급증이 지표에도 보임 (에러율 %.4f) → Log detection 카드 생략", service, rate)
+        return True
+
+    async def _check_traces(self, service: str, template_id: str, since: datetime) -> dict | None:
+        """그 템플릿 로그에 찍힌 최근 trace_id 를 Trace 에 확인. trace_id 가 없거나 Trace 가 응답하지 않으면 None."""
+        if self.trace is None:
+            return None
+        ids = list(dict.fromkeys(t for at, t in reversed(self._trace_ids[service][template_id]) if at >= since))
+        if not ids:
+            return None
+        results = await self.trace.check(service, ids[:MAX_TRACE_IDS], self.rca.incidents.get(service))
+        return None if results is None else summarize_traces(results)
+
     async def predict(self, service: str) -> dict | None:
-        """1분마다. 확률이 θ(초안 0.5) 이상이면 prediction 카드. 늘고 있는 템플릿을 증거로 붙인다."""
+        """1분마다. 확률이 θ(초안 0.5) 이상이면 prediction 카드. 늘고 있는 템플릿을 증거로 붙인다.
+        중복 억제 (E, 10/6): 10분 안에는 다시 안 보냄, 단 확률이 0.1 넘게 오르면 보냄."""
         at = self.clock()
         pred = await self.predictor.predict(service, at)
         if not pred or pred[1] < self.policy["send_floor"]["log_prediction"]:
             return None
         horizon, prob = pred
+        last = self._last_pred.get(service)
+        if last and at - last[0] < QUIET and prob <= last[1] + 0.1:
+            return None
+        self._last_pred[service] = (at, prob)
         rising = sorted((tc for tc in self.window_counts(service, at) if tc.count > tc.baseline), key=lambda tc: -tc.ratio)
         card = make_card(
             msg_id=self.ids.msg_id(service, at), type="prediction", source="log", service=service,
@@ -219,6 +274,74 @@ class LogAgent:
             incident_id=incident_id, evidence=items,
         )
 
+    async def get_weak_precursors(
+        self, service: str, incident_id: str | None, from_: str, to: str, top_n: int = 10, msg_id: str | None = None,
+    ) -> dict:
+        """[from, to) 에서 평소보다 늘었지만 detection 카드 기준에는 못 미친 템플릿 (Knowledge 사건 정리용).
+
+        평소 = from 앞 baseline_window_min 분을 같은 길이로 환산하고, 평소의 weak_ratio 배 이상 는 것만 본다.
+        ERROR · FATAL 템플릿이 카드 기준(min_count 이상이고 평소의 ratio 배 이상)을 넘었으면 이미 카드로 갔으므로 뺀다.
+        """
+        start, end = from_iso(from_), from_iso(to)
+        span = end - start
+        if span.total_seconds() <= 0:
+            raise ValueError("to 는 from 보다 뒤여야 함")
+        rule = self.policy["log_detection"]
+        bw = timedelta(minutes=rule["baseline_window_min"])
+        recent, base = Counter(), Counter()
+        first_seen: dict[str, datetime] = {}
+        levels: dict[str, str | None] = {}
+        for at, line in await self.source.lines(service, start, end):
+            tid = self.book.add(line)
+            recent[tid] += 1
+            first_seen.setdefault(tid, at)
+            levels.setdefault(tid, level_of(line))
+        for _, line in await self.source.lines(service, start - bw, start):
+            base[self.book.add(line)] += 1
+        scale = span / bw
+        found = []
+        for tid, n in recent.items():
+            tc = TemplateCount(tid, self.book.text(tid) or "", n, round(base[tid] * scale, 2))
+            if n <= tc.baseline or n < rule["weak_ratio"] * tc.baseline:
+                continue  # 평소와 비슷함
+            if levels[tid] in ERROR_LEVELS and n >= rule["min_count"] and n >= rule["ratio"] * tc.baseline:
+                continue  # 카드 기준을 넘음 = 약한 전조가 아님
+            found.append(tc)
+        found.sort(key=lambda tc: -tc.ratio)
+        precursors = [
+            {"template_id": tc.template_id, "text": tc.text, "count": tc.count, "baseline": tc.baseline,
+             "first_seen_at": to_iso(first_seen[tc.template_id])}
+            for tc in found[:top_n]
+        ]
+        return response(
+            msg_id=self.ids.msg_id(service), reply_to=msg_id, source="log", service=service,
+            incident_id=incident_id, context={"precursors": precursors},
+        )
+
     def get_templates(self, template_ids: list[str]) -> dict:
         """{T0042: "원문"} 사전 그대로 (RCA mock · Knowledge 명세 모양). 모르는 번호는 null."""
         return {tid: self.book.text(tid) for tid in template_ids}
+
+    async def get_k8s_reasons(self, service: str, from_: str, to: str, msg_id: str | None = None) -> dict:
+        """[from, to) 의 이 서비스 파드 Warning 이벤트 (OOMKilling · BackOff · Evicted …). (파드, reason) 별 첫 시각과 횟수."""
+        start, end = from_iso(from_), from_iso(to)
+        seen: dict[tuple[str, str], dict] = {}
+        for at, line in await self.k8s_events.lines(service, start, end) if self.k8s_events else []:
+            ev = parse_k8s_event(line)
+            if not ev or not ev[0].startswith(f"{service}-"):
+                continue
+            if ev in seen:
+                seen[ev]["count"] += 1
+            else:
+                seen[ev] = {"pod": ev[0], "reason": ev[1], "at": to_iso(at), "count": 1}
+        reasons = list(seen.values())
+        items = [
+            evidence(self.ids.evidence_id(), f"{r['pod']} {r['reason']} {r['count']}회 (처음 {r['at']})",
+                     {"pod": r["pod"], "reason": r["reason"], "count": r["count"], "at": r["at"]},
+                     ev_code=K8S_EV_CODES[r["reason"]])
+            for r in reasons if r["reason"] in K8S_EV_CODES
+        ]
+        return response(
+            msg_id=self.ids.msg_id(service), reply_to=msg_id, source="log", service=service,
+            context={"reasons": reasons}, evidence=items,
+        )

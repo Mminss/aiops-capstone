@@ -1,0 +1,107 @@
+"""원인 규칙 필터. rules/cause_rules.yaml만 읽는다 — 기준값을 코드에 두지 않는다.
+
+    result = cause.infer(evidence_set, incident)
+    result.cause         # "memory_leak" 또는 None
+    result.reason        # cause가 None일 때 "원인 불명" | "신뢰도 부족"
+    result.rejected      # [{"cause", "reason"}] — 평가 레코드의 refuted_causes
+
+원인마다 ① refuting 코드가 있으면 제외 ② required가 하나라도 없으면 제외 ③ 원인별 추가 조건
+④ 남은 후보는 supporting 매칭 수로 신뢰도를 매긴다.
+"""
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import yaml
+
+from rca.evidence import EvidenceSet
+from rca.incidents import Incident
+
+RULES_PATH = Path(__file__).resolve().parents[1] / "rules" / "cause_rules.yaml"
+
+
+@dataclass
+class Candidate:
+    cause: str
+    confidence: float
+    supporting: list[str]          # 맞은 보강 증거 (EV-15는 사례 cause가 이 후보와 같을 때만)
+
+
+@dataclass
+class CauseResult:
+    cause: str | None
+    confidence: float | None
+    reason: str | None = None
+    candidates: list[Candidate] = field(default_factory=list)    # 신뢰도 높은 순
+    rejected: list[dict] = field(default_factory=list)
+
+
+def load_rules(path: Path = RULES_PATH) -> dict:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _extra_reject(name: str, rule: dict, es: EvidenceSet, incident: Incident) -> str | None:
+    """yaml의 required/refuting으로 표현 못 하는 조건 (cause_rules.yaml refuting_notes·주석 참고)."""
+    if name == "deploy_regression":
+        lead = timedelta(minutes=rule["max_deploy_lead_min"])
+        times = [_parse(i.data.get("deployed_at")) for i in es.by_code("EV-14")]
+        times = [t for t in times if t is not None]
+        if times and all(incident.opened_at - t >= lead for t in times):
+            return f"배포가 장애 {rule['max_deploy_lead_min']}분 이상 전 (EV-14 deployed_at)"
+    if name == "resource_shortage":
+        callees = [i.data.get("callee") for i in es.by_code("EV-12")]
+        if callees and incident.service not in callees:
+            return f"병목이 하위 서비스 구간 (EV-12 callee={callees[0]})"
+    return None
+
+
+def _parse(ts) -> datetime | None:
+    """ISO 문자열 → aware datetime. 시간대가 없으면(naive) UTC로 간주한다 — incident.opened_at(aware)과 빼기 위해."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        t = datetime.fromisoformat(ts)
+    except ValueError:
+        return None
+    return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
+
+
+def infer(es: EvidenceSet, incident: Incident, rules: dict | None = None) -> CauseResult:
+    rules = rules or load_rules()
+    conf = rules["confidence"]
+    codes = es.codes()
+    case_causes = {c.get("cause") for c in es.cases}
+    candidates, rejected = [], []
+
+    for name, rule in rules["causes"].items():
+        if hit := [c for c in rule["refuting"] if c in codes]:
+            rejected.append({"cause": name, "reason": f"반증 {', '.join(hit)}"})
+            continue
+        if miss := [c for c in rule["required"] if c not in codes]:
+            rejected.append({"cause": name, "reason": f"필수 {', '.join(miss)} 없음"})
+            continue
+        if why := _extra_reject(name, rule, es, incident):
+            rejected.append({"cause": name, "reason": why})
+            continue
+        # EV-15(Knowledge 사례)는 supporting에 있어도 코드만으로 세지 않는다 — 사례 cause가 이 후보와 같을 때만 1개
+        support = [c for c in rule["supporting"] if c in codes and c != "EV-15"]
+        if name in case_causes:
+            support.append("EV-15")
+        score = min(conf["base"] + conf["per_supporting"] * len(support), conf["cap"])
+        score -= conf["per_silent_agent"] * len(es.silent_agents)
+        candidates.append(Candidate(name, round(score, 4), support))
+
+    candidates.sort(key=lambda c: -c.confidence)
+    result = CauseResult(None, None, candidates=candidates, rejected=rejected)
+    if not candidates:
+        result.reason = "원인 불명"
+        return result
+    top = candidates[0]
+    result.confidence = top.confidence
+    if len(candidates) > 1 and round(top.confidence - candidates[1].confidence, 4) < conf["tie_margin"]:
+        result.reason = "원인 불명"
+    elif top.confidence < conf["min_to_act"]:
+        result.reason = "신뢰도 부족"
+    else:
+        result.cause = top.cause
+    return result

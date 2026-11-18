@@ -22,3 +22,5 @@ p99_ms: >-
 cpu_cores: sum(rate(container_cpu_usage_seconds_total{pod=~"$service-.*",container!=""}[$window]))
 
 mem_mib: sum(container_memory_working_set_bytes{pod=~"$service-.*",container!=""}) / 1048576
+
+restarts: sum(increase(kube_pod_container_status_restarts_total{pod=~"$service-.*"}[$window]))  # kube-state-metrics
