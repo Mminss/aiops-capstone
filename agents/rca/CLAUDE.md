@@ -14,12 +14,23 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
   incidents.py   장애 묶기, incident_id 발급(INC-YYYYMMDD-NNN), 상태, msg_id 중복 제거
   level.py       품질 단계 판정기 (이미 있음, 수정하지 말 것 — 호출만)
   server.py      RCA MCP 서버 :8105  도구 3개: report_evidence, report_verification, get_incident
+                 장애가 새로 열리거나 단계가 오르면 pipeline.run 을 뒤에서 돌린다 (executing·verifying 중엔 안 돌림)
   clients.py     다른 에이전트 도구를 부르는 쪽. 주소는 환경변수(METRIC_MCP_URL …, .env.example), 기본 localhost
   adapters.py    다른 에이전트 응답 읽기 (extra="ignore"). evidence_data()로 data/case/Log 최상위 키 통일
+  evidence.py    증거 모으기: 카드 evidence + 도구 6개 (get_burn_rate → log.get_evidence → log.get_k8s_reasons → trace → get_series → search_cases)
+  cause.py       원인 규칙 필터 — rules/cause_rules.yaml 만 읽는다
+  planner.py     조치 후보 순서 — 점수표(원인 8 × 단계 5) data/scoreboard.json, 카탈로그 levels·implemented_first 로 제외
+  gate.py        안전 게이트 5단계 (단계 → 영향 대체 규칙 → dry-run → 반복 제한 → 정책). data/gate_decisions.jsonl
+  actuator.py    dry_run (kubectl --dry-run=server, 없으면 ok None) · execute (RCA_EXECUTE=1 아니면 거부)
+  pipeline.py    collect → infer → plan → gate → dry-run → metric.start_verification, incident 에 기록
+rules/
+  cause_rules.yaml  원인 8종 required/supporting/refuting   action_catalog.yaml  조치 속성   action_policy.yaml  자동/승인
+  policy.yaml       α·cooldown·approval_wait, 점수표 초기값, 게이트 2 대체 규칙 값(impact_check), dry-run <value>(action_params)
+data/            (gitignore) scoreboard.json, score_history.jsonl, gate_decisions.jsonl — 테스트는 tmp_path 만 쓴다
 ../../common/mocks/
   mock_server.py 공통 mock 서버. 레포 루트에서 `python common/mocks/mock_server.py metric 8101` 처럼 실행
   <agent>/<tool>.json   파일 하나 = 도구 하나, 내용이 그대로 응답
-tests/           pytest. 서버를 띄우지 않고 도구 함수를 직접 호출해 검증
+tests/           pytest. 서버를 띄우지 않고 도구 함수를 직접 호출해 검증. run_scenario.py 는 mock 4개 상대로 SPEC 6절 대본
 ```
 
 ## 규칙

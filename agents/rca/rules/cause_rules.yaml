@@ -34,14 +34,15 @@ causes:
   memory_leak:
     ko: 메모리 누수
     required: [EV-05]                 # 설계서 원문: [EV-05, EV-06]
-    supporting: [EV-06, EV-14, EV-15, EV-17]   # 설계서 원문: [EV-14, EV-15]
+    supporting: [EV-06, EV-14, EV-15, EV-16, EV-17]   # 설계서 원문: [EV-14, EV-15]. EV-16은 Log 전조 패턴(11/15 추가)
     refuting: [EV-03]                 # 트래픽 급증 동반이면 자원 부족 쪽
     main_actions: [A11, A7, A3]
 
   deploy_regression:
     ko: 배포 회귀
     required: [EV-14]                 # 배포 후 10분 이내 증상 시작 — 시각 조건은 cause.py에서 EV-14 data.deployed_at 과 장애 opened_at 비교
-    supporting: [EV-09, EV-02]
+    max_deploy_lead_min: 10           # deployed_at 이 opened_at 보다 이만큼 이상 앞이면 제외
+    supporting: [EV-09, EV-02, EV-16]   # EV-16은 Log 전조 패턴(11/15 추가)
     refuting: []
     refuting_notes: ["이전 버전 파드도 같은 증상 [M] — 1차엔 판정 안 함"]
     main_actions: [A11, A12, A13]

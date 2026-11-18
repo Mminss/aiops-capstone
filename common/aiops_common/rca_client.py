@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from typing import Any, Protocol
+
+from .mcp_client import call_once
 
 log = logging.getLogger(__name__)
 
@@ -30,20 +31,7 @@ class McpRcaTransport:
         self.url = url
 
     async def call(self, tool: str, card: dict[str, Any]) -> dict[str, Any]:
-        from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
-
-        # terminate_on_close=False: 닫을 때 세션 삭제 요청이 5초쯤 걸려 1초 상한에 걸린다. 세션은 RCA 쪽 유휴 만료로 정리됨
-        async with (
-            streamablehttp_client(self.url, terminate_on_close=False) as (read, write, _),
-            ClientSession(read, write) as session,
-        ):
-            await session.initialize()
-            result = await session.call_tool(tool, {"card": card})
-        if result.structuredContent is not None:
-            return result.structuredContent
-        text = "".join(getattr(c, "text", "") for c in result.content)
-        return json.loads(text)
+        return await call_once(self.url, tool, {"card": card})
 
 
 class IncidentTracker:

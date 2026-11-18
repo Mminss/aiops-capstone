@@ -1,0 +1,99 @@
+"""조치 후보 순서. 기준값은 rules/action_catalog.yaml·rules/policy.yaml에서 읽어 비교한다. 점수표는 tmp_path에."""
+import json
+
+import pytest
+import yaml
+
+from rca import planner
+from rca.planner import Planner
+
+CATALOG = planner.load_catalog()
+POLICY = planner.load_policy()
+
+
+@pytest.fixture
+def p(tmp_path):
+    return Planner(data_dir=tmp_path / "data", policy_path=tmp_path / "policy.yaml")
+
+
+def test_initial_scores_follow_main_actions_order(p):
+    init = POLICY["scoreboard_init"]
+    expect = {a: round(init["top"] - init["step"] * i, 4)
+              for i, a in enumerate(CATALOG["causes"]["memory_leak"]["main_actions"])}
+    assert p.cell("memory_leak", 2) == expect == {"A11": 1.0, "A7": 0.8, "A3": 0.6}
+    assert len(p.board) == len(CATALOG["causes"]) == 8
+    assert all(len(levels) == 5 for levels in p.board.values())
+    assert p.board_path.exists()                      # 없으면 초기화해서 저장
+
+
+def test_plan_memory_leak_level2(p):
+    plan = p.plan("memory_leak", 2)
+    assert plan.ids() == ["A11", "A3"]                # A7은 levels [3, 4]라 제외
+    assert plan.candidates[0].name == "rollback" and plan.candidates[0].reversible is True
+    assert plan.excluded == [{"action_id": "A7", "reason": f"levels {CATALOG['actions']['A7']['levels']}에 2 없음"}]
+
+
+def test_plan_memory_leak_level3_includes_a7(p):
+    assert p.plan("memory_leak", 3).ids() == ["A11", "A7", "A3"]
+
+
+def test_plan_excludes_actions_outside_implemented_first(p):
+    plan = p.plan("resource_shortage", 2)
+    assert plan.ids() == ["A1"]
+    assert {e["action_id"] for e in plan.excluded} == {"A2", "A4"}
+    assert all("implemented_first" in e["reason"] for e in plan.excluded)
+
+
+def test_plan_level0_has_no_candidates(p):
+    plan = p.plan("memory_leak", 0)
+    assert plan.ids() == [] and len(plan.excluded) == 3
+
+
+def test_update_reorders_and_persists(p, tmp_path):
+    alpha = p.policy["alpha"]
+    after = p.update("memory_leak", 2, "A11", reward=-1.0)
+    assert after == round((1 - alpha) * 1.0 + alpha * -1.0, 4) == 0.4
+    assert p.plan("memory_leak", 2).ids() == ["A3", "A11"]
+    assert p.plan("memory_leak", 3).ids() == ["A11", "A7", "A3"]      # 다른 칸은 그대로
+
+    again = Planner(data_dir=tmp_path / "data", policy_path=tmp_path / "policy.yaml")   # 파일에서 다시 읽기
+    assert again.cell("memory_leak", 2)["A11"] == 0.4
+    assert again.plan("memory_leak", 2).ids() == ["A3", "A11"]
+
+    lines = [json.loads(l) for l in p.history_path.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 1
+    assert lines[0] | {"at": None} == {"at": None, "cause": "memory_leak", "level": 2, "action_id": "A11",
+                                       "reward": -1.0, "alpha": alpha, "before": 1.0, "after": 0.4}
+
+
+def test_policy_file_created_with_defaults(tmp_path):
+    path = tmp_path / "policy.yaml"
+    assert not path.exists()
+    p = Planner(data_dir=tmp_path / "data", policy_path=path)
+    assert path.exists()
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["alpha"] == 0.3 and saved["cooldown_s"] == 300 and saved["approval_wait_s"] == 600
+    assert p.policy["alpha"] == 0.3
+
+
+def test_alpha_is_read_from_policy_file(tmp_path):
+    path = tmp_path / "policy.yaml"
+    path.write_text("alpha: 0.5\n", encoding="utf-8")
+    p = Planner(data_dir=tmp_path / "data", policy_path=path)
+    assert p.policy["cooldown_s"] == 300                  # 빠진 키는 기본값
+    assert p.update("memory_leak", 2, "A11", reward=0.0) == 0.5
+
+
+def test_unknown_cause_or_action_raises(p):
+    with pytest.raises(ValueError):
+        p.plan("sunspots", 2)
+    with pytest.raises(ValueError):
+        p.plan("memory_leak", 5)
+    with pytest.raises(ValueError):
+        p.update("memory_leak", 2, "A1", reward=1.0)      # A1은 memory_leak의 main_actions가 아님
+
+
+def test_repo_policy_file_matches_defaults():
+    """rules/policy.yaml이 레포에 있고 PROMPT 값과 같다."""
+    assert planner.POLICY_PATH.exists()
+    assert POLICY["alpha"] == 0.3 and POLICY["cooldown_s"] == 300 and POLICY["approval_wait_s"] == 600
