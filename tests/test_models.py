@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-import numpy as np
 import pytest
 
-torch = pytest.importorskip("torch")
+torch = pytest.importorskip("torch")       # CI 처럼 [ml] 없는 환경에선 numpy 도 없을 수 있어 먼저 건너뜀
+import numpy as np  # noqa: E402
 
 from aiops_common.envelope import IdGen  # noqa: E402
 from log_agent.agent import LogAgent  # noqa: E402
