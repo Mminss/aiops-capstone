@@ -37,7 +37,12 @@ async def test_log_agent_sends_prediction_from_cnn(tmp_path, rca, rca_transport,
     agent = LogAgent(source, rca, ids=IdGen("log"), predictor=CnnLogPredictor(path), clock=clock)
     await agent.ingest(SVC)
     tids, rate = agent.history(SVC, T0)
-    assert len(tids) == 120 and rate == 60.0                   # 평소 기록이 없으면 1로 나눔 → 최근 60초 60줄
+    assert len(tids) == 120 and rate == 1.0                    # 평소 기록이 없으면 평소와 같다고 봄
+    for i in range(60):                                        # 25~15분 전: 분당 6줄 = 평소
+        source.add(SVC, T0 - timedelta(minutes=25) + timedelta(seconds=10 * i), f"INFO Order {i} created for user {i}")
+    agent = LogAgent(source, rca, ids=IdGen("log"), predictor=CnnLogPredictor(path), clock=clock)
+    await agent.ingest(SVC)
+    assert agent.history(SVC, T0)[1] == 10.0                   # 최근 60초 60줄 / 평소 분당 6줄
     card = await agent.predict(SVC)
     assert card["horizon_min"] == 5 and card["context"]["model_ver"] == "cnn-re2-v1"
     assert 0 <= card["probability"] <= 1 and rca_transport.cards("report_evidence")
