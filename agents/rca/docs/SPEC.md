@@ -42,14 +42,32 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 
 ### report_verification(card: 봉투) — Metric이 부름, type = verification
 `context`에 `action_id, t0, outcome(+1/0/−1), decided_at_s, confidence, method, revised, before, after, side_effect`.
-지금은 장애에 기록만. 응답 `{accepted: true, reply_to}`. 모르는 incident_id → `unknown_incident`.
+응답 `{accepted: true, reply_to}`. 모르는 incident_id → `unknown_incident`. `outcome`이 +1/0/−1이 아니면 `invalid_envelope`(field `context.outcome`).
+
+처리 (11/17): `context.outcome`으로 장애를 **닫는다** — 세 경우 모두 `closed_at`을 채운다.
+
+| outcome | status | note |
+|---|---|---|
+| +1 | `resolved` | null |
+| 0 | `escalated` | `조치 효과 없음 — 사람 확인` |
+| −1 | `escalated` | `악화 — 수동 롤백 필요` |
+
+닫힌 뒤 뒤에서(응답은 기다리지 않음) ① 점수표 `planner.update(cause, level, action_id, reward=outcome)` (1차는 reward = outcome 그대로)
+② `knowledge.store_evaluation`(3절 payload). ②가 실패하면 "확인 불가"로 남기고 장애는 닫힌 채로 (`evaluation: null`).
+닫힌 장애에는 같은 서비스의 다음 카드가 붙지 않는다 → 새 INC. 이미 닫힌 장애에 검증 카드가 오면 기록만 하고 `note: "already_closed (…)"`.
+`metric.start_verification` 뒤 `rules/policy.yaml verification_timeout_s`(180초) 안에 검증 카드가 안 오면 `escalated` note `검증 응답 없음` + 닫음
+(store_evaluation은 보내지 않는다).
 
 ### get_incident(incident_id?: str, service?: str) — 인자만
 ```json
 { "found": true, "incident_id": "INC-20261109-001", "service": "ts-order-service", "status": "diagnosing",
-  "level": 2, "cause": null, "confidence": null, "actions": [], "opened_at": "...", "closed_at": null }
+  "level": 2, "cause": null, "confidence": null, "actions": [], "opened_at": "...", "closed_at": null,
+  "symptom": null, "outcome": null, "evaluation": null }
 ```
 status 값: `received diagnosing planned awaiting_approval executing verifying resolved rolled_back escalated`
+11/17 추가 필드: `symptom`(진단 때 search_cases에 보낸 query 문장) · `outcome`(검증 카드 값) · `evaluation`(store_evaluation 응답, 확인 불가면 null)
+· `actions[].target`(dry-run에 채운 값. A3면 `{value, current_memory, assumed}`) · `actions[].parameters`(start_verification에 보낸 것).
+service로 조회하면 열린 장애, 없으면 가장 최근 것.
 
 ### 거절 응답 (세 도구 공통)
 ```json
@@ -64,7 +82,7 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 |---|---|---|---|---|
 | metric :8101 | get_burn_rate | service | burn_rate | 확정 |
 | metric | get_series | service, metric, from, to | 시계열 | 확정 |
-| metric | start_verification | incident_id, service, action_id, target, parameters, t0, affected_services, level | `{accepted, max_wait_s: 120}` | 제안 |
+| metric | start_verification | incident_id, service, action_id, target(`deployment/<service>`), parameters(A3 `{memory: "3072Mi"}` — dry-run에 쓴 값), t0, affected_services(`[service]` + Trace EV-12 `data.callee`, 중복 제거), level | `{accepted, max_wait_s: 120}` | 제안 |
 | log :8102 | get_evidence | incident_id, service, from, to | evidence[] (template_id·원문·count·baseline) | 확정 |
 | log | get_templates | template_ids | 원문 사전 | 확정 |
 | log | get_k8s_reasons | service, from, to | OOMKilled 등 | 동의 |
@@ -74,15 +92,20 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 | knowledge :8104 | search_cases | service, incident_id, query, version?, config_version? | 봉투, evidence[] 최대 3건 (data에 사례) | 확정 |
 | knowledge | store_evaluation | 아래 | `{accepted, knowledge_id}` | 확정 |
 
-**store_evaluation 입력** (Knowledge 필수 7 + RCA 추가):
+**store_evaluation 입력** (Knowledge 필수 7 + RCA 추가 + `symptom`):
 ```json
 { "incident_id": "INC-20261109-001", "service": "ts-order-service",
   "opened_at": "...", "resolved_at": "...", "cause": "memory_leak", "action_id": "A3", "outcome": 1,
   "confidence": 0.87, "recovery_s": 95, "refuted_causes": ["resource_shortage"],
-  "actions": [ { "action_id": "A3", "t0": "...", "outcome": 1, "reward": 0.82, "side_effect": false } ],
+  "actions": [ { "action_id": "A3", "t0": "...", "outcome": 1, "reward": 1, "side_effect": false } ],
   "evidence_refs": [ { "source": "log", "evidence_id": "log-ev-77", "usage": "selected", "template_id": "T0042" } ],
-  "version": "v1.0.0", "ground_truth_cause": "memory_leak" }
+  "version": null, "ground_truth_cause": null,
+  "symptom": "OutOfMemory 경고 증가 (전조 패턴) · 10분 안 SLO 위반 예측 (확률 0.78) · mem_mib 412MiB → 810MiB, 20분간 우상향 · …" }
 ```
+- 필수 7 = `incident_id service opened_at resolved_at cause action_id outcome`. `resolved_at` = 장애 `closed_at`.
+- `symptom`: 진단 때 `knowledge.search_cases`에 보낸 `query` 문장과 **같은 것** (증거 detail을 ` · `로 이은 것). Knowledge가 사례 검색과 평가를 같은 문장으로 잇기 위해.
+- `actions[].side_effect`: 검증 카드 `context.side_effect` 값 그대로 (목록이든 null이든). `actions[].reward`: 1차는 outcome 그대로 (보상 공식은 튜닝 주).
+- `recovery_s`: 검증 카드 `decided_at_s`, 없으면 t0 → closed_at 초. `version`·`ground_truth_cause`: 1차엔 null.
 타임아웃: 기본 5초, 상한 10초, 1회 재시도. 초과·실패 → None, "확인 불가"로 기록하고 진행.
 
 ## 4. 단계 판정 입력 (level.py)
@@ -96,7 +119,7 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 - 검증 outcome: `+1` 성공 · `0` 실패 · `-1` 악화
 
 ## 6. 11/9 통합 대본 (RCA 줄만)
-T+1m Log 예측 카드 → L1, INC 발급 · T+2m Metric 예측 카드 → attached, L2 · T+2m RCA → metric.get_burn_rate, get_series, log.get_evidence · T+2m knowledge.search_cases(query=증상 문장) · T+3m trace.check_action_impact(A3) → 없으면 대체 규칙 · dry-run · metric.start_verification · T+5m report_verification 수신 · knowledge.store_evaluation → resolved
+T+1m Log 예측 카드 → L1, INC 발급 · T+2m Metric 예측 카드 → attached, L2 · T+2m RCA → metric.get_burn_rate, get_series, log.get_evidence · T+2m knowledge.search_cases(query=증상 문장) · T+3m trace.check_action_impact(A3) → 없으면 대체 규칙 · dry-run · metric.start_verification · T+5m report_verification 수신(outcome +1) → **resolved**, closed_at · 뒤에서 점수표 갱신 + knowledge.store_evaluation(symptom = 같은 증상 문장) → get_incident `evaluation`에 응답
 
 ## 7. mock 응답 샘플 (fixtures에 넣을 것)
 다른 팀 명세의 샘플 JSON을 그대로 쓴다. 상위 폴더의 `Metric_에이전트_연동명세_v1.pdf`, `Log_에이전트_연동명세_v1.pdf`, Knowledge 명세 5절, Trace 명세 6절(11/6, 상위 폴더에 PDF 있음).

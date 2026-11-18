@@ -24,15 +24,31 @@ class Incident:
     refuted_causes: list[dict] = field(default_factory=list)   # [{cause, reason}] — cause.infer의 rejected
     silent_agents: list[str] = field(default_factory=list)      # 진단 때 응답 없던 에이전트
     cause_reason: str | None = None                              # cause가 None일 때 "원인 불명" | "신뢰도 부족"
-    diagnosing: bool = False                                     # 진단 실행 중이면 또 돌리지 않는다
-    rediagnose: bool = False                                     # 실행 중에 단계가 오르면 끝난 뒤 한 번 더
+    action_plan: list = field(default_factory=list)              # planner 결과: 후보(점수) + 제외(이유)
+    gate_decisions: list = field(default_factory=list)           # 후보마다 gate.check 결과
+    note: str | None = None                                      # escalated 등일 때 이유 한 줄
+    symptom: str | None = None                                   # 진단 때 knowledge.search_cases 에 보낸 query 문장
+    evidence_refs: list[dict] = field(default_factory=list)      # 진단에 쓴 증거 [{source, evidence_id, usage, template_id?}]
+    outcome: int | None = None                                   # 검증 카드 context.outcome (+1 성공 · 0 실패 · -1 악화)
+    evaluation: dict | None = None                               # knowledge.store_evaluation 응답. None = 아직 안 보냄·확인 불가
+    pipeline_running: bool = False                               # 파이프라인 실행 중이면 또 돌리지 않는다
+    rerun: bool = False                                          # 실행 중에 단계가 오르면 끝난 뒤 한 번 더
     closed_at: datetime | None = None
     cards: list[Envelope] = field(default_factory=list)
     verifications: list[Envelope] = field(default_factory=list)
+    verification_timer: object = field(default=None, repr=False)  # 검증 카드 대기 asyncio.Task (pipeline 이 만들고 close 가 취소)
 
     @property
     def is_open(self) -> bool:
         return self.closed_at is None
+
+    def close(self, status: str, note: str | None, now: datetime | None = None):
+        """상태를 정하고 closed_at 을 채운다. 닫힌 장애에는 같은 서비스의 다음 카드가 붙지 않는다 (open_for 가 건너뜀)."""
+        self.status, self.note = status, note
+        self.closed_at = now or datetime.now(timezone.utc)
+        if self.verification_timer is not None:
+            self.verification_timer.cancel()
+            self.verification_timer = None
 
     def view(self) -> dict:
         return {
@@ -47,6 +63,12 @@ class Incident:
             "refuted_causes": self.refuted_causes,
             "silent_agents": self.silent_agents,
             "actions": self.actions,
+            "action_plan": self.action_plan,
+            "gate_decisions": self.gate_decisions,
+            "note": self.note,
+            "symptom": self.symptom,
+            "outcome": self.outcome,
+            "evaluation": self.evaluation,
             "opened_at": iso(self.opened_at),
             "closed_at": iso(self.closed_at) if self.closed_at else None,
         }

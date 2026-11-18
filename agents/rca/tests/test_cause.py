@@ -108,6 +108,15 @@ def test_resource_shortage_excluded_when_bottleneck_downstream():
     assert "하위 서비스" in reasons(r)["resource_shortage"]
 
 
+def test_ev16_supports_memory_leak_and_deploy_regression():
+    for name in ("memory_leak", "deploy_regression"):
+        assert "EV-16" in RULES["causes"][name]["supporting"]
+    without = cause.infer(evset("EV-05", "EV-17"), incident())
+    with_16 = cause.infer(evset("EV-05", "EV-17", "EV-16"), incident())
+    assert round(with_16.confidence - without.confidence, 4) == CONF["per_supporting"]
+    assert "EV-16" in with_16.candidates[0].supporting
+
+
 def test_case_with_other_cause_does_not_support():
     same = cause.infer(evset("EV-05", "EV-17", cases=["memory_leak"]), incident())
     other = cause.infer(evset("EV-05", "EV-17", cases=["connection_pool_exhaustion"]), incident())

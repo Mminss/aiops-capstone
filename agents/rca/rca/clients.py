@@ -34,7 +34,7 @@ def url_for(agent: str) -> str:
 
 
 async def _call_once(url: str, tool: str, args: dict) -> Any:
-    async with streamablehttp_client(url) as (read, write, _):
+    async with streamablehttp_client(url, terminate_on_close=False) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
             result = await session.call_tool(tool, args)
