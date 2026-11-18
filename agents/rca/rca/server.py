@@ -3,12 +3,14 @@
 
 실행: python -m rca.server
 """
+import asyncio
 from datetime import datetime, timezone
 
 from mcp.server.fastmcp import FastMCP
 
 from common.envelope import Envelope, new_res_id, parse_card, reject
-from rca.incidents import KEEP_SECONDS, IncidentStore
+from rca import cause, evidence
+from rca.incidents import KEEP_SECONDS, Incident, IncidentStore
 from rca.level import LevelJudge
 
 EVIDENCE_TYPES = {"detection", "prediction", "evidence"}
@@ -16,6 +18,7 @@ EVIDENCE_TYPES = {"detection", "prediction", "evidence"}
 mcp = FastMCP("rca", host="0.0.0.0", port=8105)
 store = IncidentStore()
 judges: dict[str, LevelJudge] = {}      # 서비스마다 하나 (히스테리시스 때문)
+_tasks: set[asyncio.Task] = set()       # 뒤에서 도는 진단 (GC 방지용 참조)
 
 
 def reset():
@@ -80,8 +83,12 @@ def _report_evidence(card: dict) -> dict:
         return dup
 
     now = datetime.now(timezone.utc)
-    level = _judge(env)
     res = {"accepted": True, "msg_id": new_res_id(now), "reply_to": env.msg_id}
+    prev = store.open_for(env.service)
+    prev_level = prev.level if prev else 0
+    # burn_rate·probability 둘 다 없는 카드(Trace detection 등)는 단계 판정 재료가 없다 →
+    # 판정기를 건드리지 않고 기존 단계 그대로 붙이기만 (열린 장애가 없으면 0 → 보관)
+    level = _judge(env) if env.burn_rate is not None or env.probability is not None else prev_level
     hit = store.attach_or_open(env, level, now)
     if hit is None:
         res |= {"incident_id": None, "service": env.service, "level": 0, "attached": False,
@@ -90,8 +97,46 @@ def _report_evidence(card: dict) -> dict:
         inc, attached = hit
         res |= {"incident_id": inc.incident_id, "service": env.service, "level": inc.level,
                 "attached": attached}
+        if not attached or inc.level > prev_level:      # 새로 열렸거나 단계가 올랐을 때만
+            _start_diagnosis(inc)
     store.seen_msg[env.msg_id] = res
     return res
+
+
+def _start_diagnosis(inc: Incident):
+    """evidence.collect → cause.infer 를 뒤에서 돌린다. 응답은 기다리지 않는다."""
+    if inc.diagnosing:
+        inc.rediagnose = True           # 겹쳐 돌리지 않고, 끝난 뒤 새 카드까지 넣어 한 번 더
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:                # 테스트처럼 이벤트 루프 밖에서 직접 부를 때
+        return
+    inc.diagnosing = True
+    inc.status = "diagnosing"
+    task = loop.create_task(_diagnose(inc))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+async def _diagnose(inc: Incident):
+    try:
+        while True:
+            inc.rediagnose = False
+            es = await evidence.collect(inc)
+            result = cause.infer(es, inc)
+            inc.cause, inc.confidence, inc.cause_reason = result.cause, result.confidence, result.reason
+            inc.refuted_causes = result.rejected
+            inc.silent_agents = es.silent_agents
+            inc.actions = []            # 조치 후보는 다음 단계(planner)에서
+            print(f"[rca] {inc.incident_id} 진단: cause={result.cause} confidence={result.confidence} "
+                  f"reason={result.reason} silent={es.silent_agents} uncoded={len(es.uncoded)}", flush=True)
+            if not inc.rediagnose:
+                break
+    except Exception as e:              # 진단이 죽어도 서버는 산다
+        print(f"[rca] {inc.incident_id} 진단 실패 ({type(e).__name__}: {e})", flush=True)
+    finally:
+        inc.diagnosing = False
 
 
 @mcp.tool()

@@ -9,7 +9,7 @@ from common.mocks.mock_server import FIXTURES, MockServer
 SPEC_TOOLS = {
     "metric": {"get_burn_rate", "get_series", "start_verification"},
     "log": {"get_evidence", "get_templates", "get_k8s_reasons"},
-    "trace": {"get_evidence", "check_action_impact", "report_feedback"},
+    "trace": {"get_evidence"},      # check_action_impact·report_feedback은 Trace 명세에 없음 (SPEC 3절)
     "knowledge": {"search_cases", "store_evaluation"},
 }
 
