@@ -14,6 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+ml = ["torch>=2.2", "numpy>=1.26"]  # LOG_MODEL · METRIC_MODEL 쓸 때만. 학습(ml/)엔 pandas·pyarrow·scikit-learn 도
 
 [build-system]
 requires = ["setuptools>=69"]

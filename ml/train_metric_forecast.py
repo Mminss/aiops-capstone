@@ -3,12 +3,13 @@
     python ml/train_metric_forecast.py <RE2-TT 폴더> [--epochs 10] [--out 모델 폴더]
 
 변수: 서비스별 요청 수(workload) · p90 지연(latency-90, p99 대신) · CPU · 메모리. 에러율은 4개 서비스에만 있어 뺀다.
-창마다 문맥 평균·표준편차로 정규화(RevIN 방식) → 서비스·변수가 달라도 한 모델로 학습 (PatchTST 는 채널 독립).
+정규화는 운영과 같은 metric_agent.forecast.normalize (단위 무관 로그 + 창 평균·표준편차) → 서비스·변수가 달라도 한 모델.
 비교: ① 마지막 값 유지 ② 푸리에 외삽(문맥의 상위 K 주파수를 미래로 연장) ③ PatchTST ④ 푸리에 + PatchTST(잔차만 학습)
 분할: 케이스를 주입 시각 순으로 60/20/20. 점수: 정규화 공간 MAE·MSE, 전체 / 미래 5분 안에 장애 주입이 든 창만.
 """
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -16,8 +17,10 @@ import pandas as pd
 import torch
 from torch import nn
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agents" / "metric"))
+from metric_agent.forecast import CTX, HOR, STEP_S, TOPK, Z_CLIP, PatchTST, fourier, normalize, to_z  # noqa: E402
+
 VARS = ["workload", "latency-90", "cpu", "mem"]
-STEP_S, CTX, HOR, TOPK = 10, 60, 30, 3
 
 
 def load(root: Path):
@@ -55,46 +58,10 @@ def windows(meta, series):
     return np.stack(X), np.stack(Y), info
 
 
-def normalize(X, Y):
-    """log1p 뒤 문맥 평균·표준편차로. 표준편차 하한 0.05(로그 공간 ≈ 5%): 평평하던 값이 튀면 수천 배로 커지는 것 방지.
-    MAE 1.0 ≈ 문맥 변동폭(최소 5%)만큼 틀림."""
-    X, Y = np.log1p(np.maximum(X, 0)), np.log1p(np.maximum(Y, 0))
-    mu, sd = X.mean(1, keepdims=True), np.maximum(X.std(1, keepdims=True), 0.05)
-    return (X - mu) / sd, (Y - mu) / sd
-
-
-def fourier(x: torch.Tensor, k: int = TOPK, total: int = CTX + HOR) -> torch.Tensor:
-    """문맥 x [B, CTX]의 상위 k 주파수(직류 제외)로 0..total-1 구간을 다시 그린다 (주기 연장 = 외삽)."""
-    n = x.shape[1]
-    f = torch.fft.rfft(x, dim=1)
-    amp = f.abs()
-    amp[:, 0] = 0
-    idx = amp.topk(k, dim=1).indices                              # [B, k]
-    t = torch.arange(total, device=x.device, dtype=x.dtype)
-    freq = idx.to(x.dtype) / n                                    # 칸당 주기 수
-    coef = torch.gather(f, 1, idx) * 2 / n
-    coef = torch.where(idx * 2 == n, coef / 2, coef)              # 나이퀴스트 성분은 두 배 하지 않음
-    phase = 2 * torch.pi * freq.unsqueeze(2) * t                  # [B, k, total]
-    wave = (coef.real.unsqueeze(2) * torch.cos(phase) - coef.imag.unsqueeze(2) * torch.sin(phase)).sum(1)
-    return wave + x.mean(1, keepdim=True)
-
-
-class PatchTST(nn.Module):
-    """채널 독립 PatchTST (최소판): 문맥을 길이 10·간격 5 패치로 잘라 Transformer 인코더 → 평탄화 → 30칸."""
-
-    def __init__(self, patch=10, stride=5, d=64, heads=4, layers=2):
-        super().__init__()
-        self.patch, self.stride = patch, stride
-        n = (CTX - patch) // stride + 1
-        self.embed = nn.Linear(patch, d)
-        self.pos = nn.Parameter(torch.zeros(1, n, d))
-        layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.1, batch_first=True, norm_first=True)
-        self.enc = nn.TransformerEncoder(layer, layers)
-        self.head = nn.Sequential(nn.Flatten(), nn.Dropout(0.1), nn.Linear(n * d, HOR))
-
-    def forward(self, x):
-        p = x.unfold(1, self.patch, self.stride)                  # [B, n, patch]
-        return self.head(self.enc(self.embed(p) + self.pos))
+def normalize_xy(X, Y):
+    """운영과 같은 정규화(metric_agent.forecast.normalize). 정답은 ±Z_CLIP 로 자른다."""
+    Z, stats = normalize(X)
+    return Z, np.clip(to_z(Y, stats), -Z_CLIP, Z_CLIP)
 
 
 def score(name, P, Y, info):
@@ -116,7 +83,7 @@ def main():
     torch.manual_seed(0)
     meta, series = load(a.root)
     X, Y, info = windows(meta, series)
-    X, Y = normalize(X, Y)
+    X, Y = normalize_xy(X, Y)
     order = meta.drop_duplicates("case").sort_values("inject_s").case.tolist()
     rank = info.case.map({c: i for i, c in enumerate(order)}).to_numpy()
     n = len(order)
@@ -161,10 +128,13 @@ def main():
             if v < best:
                 best, best_state = v, {k: t.clone() for k, t in model.state_dict().items()}
         model.load_state_dict(best_state)
+        res = Y[va] - predict(va)
+        sigma = {v: round(float(res[(info[va]["var"] == v).to_numpy()].std()), 4) for v in VARS}   # 확률 계산용 잔차 폭
+        print(f"{name} sigma {sigma}", flush=True)
         if a.out:
             a.out.mkdir(parents=True, exist_ok=True)
             torch.save({"state": best_state, "ctx": CTX, "hor": HOR, "step_s": STEP_S, "fourier": use_fourier,
-                        "topk": TOPK, "vars": VARS}, a.out / f"metric_{name}.pt")
+                        "topk": TOPK, "vars": VARS, "sigma": sigma}, a.out / f"metric_{name}.pt")
         return score(name, predict(te), Y[te], ite)
 
     results.append(run("patchtst", False))

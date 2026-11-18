@@ -11,6 +11,7 @@
 """
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,10 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, precision_recall_fscore_support
 from torch import nn
 
-SEQ, STEP_S, WIN_S, GAP_S, MIN_RATE = 256, 10, 600, 60, 1.0   # MIN_RATE: 초당 1줄 이상 남기는 서비스만
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agents" / "log"))
+from log_agent.model import SEQ, WIN_S, LogCNN  # noqa: E402   운영과 같은 모델 코드
+
+STEP_S, GAP_S, MIN_RATE = 10, 60, 1.0   # MIN_RATE: 초당 1줄 이상 남기는 서비스만
 
 
 def load(prep: Path):
@@ -44,19 +48,6 @@ def load(prep: Path):
                 rate = np.log1p((hi - np.searchsorted(ts, t - 60)) / base)
                 samples.append((ci, svc, t, int(t >= c.inject_s), np.pad(seq, (SEQ - len(seq), 0)), rate))
     return cases, vocab, samples
-
-
-class LogCNN(nn.Module):
-    def __init__(self, vocab_size: int, dim: int = 32, ch: int = 64):
-        super().__init__()
-        self.emb = nn.Embedding(vocab_size + 1, dim, padding_idx=0)           # Logkey2vec
-        self.convs = nn.ModuleList(nn.Conv1d(dim, ch, k) for k in (3, 4, 5))
-        self.out = nn.Sequential(nn.Dropout(0.3), nn.Linear(3 * ch + 1, 1))
-
-    def forward(self, x, rate):
-        h = self.emb(x).transpose(1, 2)
-        h = torch.cat([conv(h).relu().amax(dim=2) for conv in self.convs] + [rate.unsqueeze(1)], dim=1)
-        return self.out(h).squeeze(1)
 
 
 def case_alarms(p, meta, th, k):
@@ -167,7 +158,8 @@ def main():
     results.append(report("cnn_logkey2vec_rate", y[te], predict(te), th, k, mt, cases))
     if a.out:
         a.out.mkdir(parents=True, exist_ok=True)
-        torch.save({"state": best_state, "vocab": vocab, "threshold": th, "consecutive": k, "seq": SEQ}, a.out / "log_cnn.pt")
+        torch.save({"state": best_state, "vocab": vocab, "threshold": th, "consecutive": k, "seq": SEQ,
+                    "drain_state": (a.prep / "drain3_state.bin").read_bytes()}, a.out / "log_cnn.pt")
         (a.out / "log_results.json").write_text(json.dumps(results, ensure_ascii=False, indent=1), encoding="utf-8")
 
 

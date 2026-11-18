@@ -1,0 +1,93 @@
+"""학습 모델 연결 (LOG_MODEL · METRIC_MODEL). torch 가 없으면 건너뛴다 (pip install -e ".[dev,ml]")."""
+from __future__ import annotations
+
+from datetime import timedelta
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from aiops_common.envelope import IdGen  # noqa: E402
+from log_agent.agent import LogAgent  # noqa: E402
+from log_agent.model import SEQ, CnnLogPredictor, LogCNN, encode  # noqa: E402
+from metric_agent.agent import MetricAgent  # noqa: E402
+from metric_agent.forecast import CTX, HOR, PatchTST, PatchTSTPredictor, breach_probability, normalize  # noqa: E402
+from metric_agent.source import FakeMetricSource  # noqa: E402
+from log_agent.source import FakeLogSource  # noqa: E402
+from conftest import T0  # noqa: E402
+
+SVC = "ts-order-service"
+
+
+def test_encode_pads_front_and_maps_unknown_to_zero():
+    x = encode(["T0001", "T9999", "T0002"], {"T0001": 1, "T0002": 2})
+    assert x.shape == (SEQ,) and list(x[-3:]) == [1, 0, 2] and not x[:-3].any()
+
+
+async def test_log_agent_sends_prediction_from_cnn(tmp_path, rca, rca_transport, clock):
+    model = LogCNN(2)
+    torch.nn.init.constant_(model.out[1].bias, 10.0)           # 확률 ≈ 1 이 나오게 (send_floor 0.5 위)
+    path = tmp_path / "log_cnn.pt"
+    torch.save({"state": model.state_dict(), "vocab": {"T0001": 1, "T0002": 2}, "threshold": 0.9,
+                "drain_state": None}, path)
+    source = FakeLogSource()
+    for i in range(120):                                       # 지난 2분, 초당 1줄
+        source.add(SVC, T0 - timedelta(seconds=120 - i), f"INFO Order {i} created for user {i}")
+    agent = LogAgent(source, rca, ids=IdGen("log"), predictor=CnnLogPredictor(path), clock=clock)
+    await agent.ingest(SVC)
+    tids, rate = agent.history(SVC, T0)
+    assert len(tids) == 120 and rate == 60.0                   # 평소 기록이 없으면 1로 나눔 → 최근 60초 60줄
+    card = await agent.predict(SVC)
+    assert card["horizon_min"] == 5 and card["context"]["model_ver"] == "cnn-re2-v1"
+    assert 0 <= card["probability"] <= 1 and rca_transport.cards("report_evidence")
+
+
+async def test_log_cnn_below_threshold_sends_nothing(tmp_path, rca, clock):
+    path = tmp_path / "log_cnn.pt"
+    torch.save({"state": LogCNN(1).state_dict(), "vocab": {"T0001": 1}, "threshold": 1.01}, path)
+    source = FakeLogSource()
+    source.add(SVC, T0 - timedelta(seconds=5), "INFO hello 1")
+    agent = LogAgent(source, rca, ids=IdGen("log"), predictor=CnnLogPredictor(path), clock=clock)
+    await agent.ingest(SVC)
+    assert await agent.predict(SVC) is None
+
+
+def test_log_server_seeds_drain_state_from_model(tmp_path, monkeypatch):
+    from log_agent import server
+    path = tmp_path / "log_cnn.pt"
+    torch.save({"state": LogCNN(1).state_dict(), "vocab": {"T0001": 1}, "threshold": 0.5,
+                "drain_state": b"not-a-real-state"}, path)
+    monkeypatch.setenv("LOG_MODEL", str(path))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("METRIC_MCP_URL", "")
+    monkeypatch.setenv("TRACE_MCP_URL", "")
+    with pytest.raises(Exception):                             # 가짜 상태라 Drain3 가 읽다 실패 — 씨앗 파일을 썼다는 뜻
+        server.build_agent()
+    assert (tmp_path / "data" / "drain3_state.bin").read_bytes() == b"not-a-real-state"
+
+
+def test_normalize_is_unit_free():
+    rng = np.random.default_rng(0)
+    ms = rng.uniform(100, 300, (1, CTX))
+    assert np.allclose(normalize(ms)[0], normalize(ms / 1000)[0], atol=1e-4)    # ms 든 s 든 같은 입력
+
+
+def test_breach_probability():
+    assert breach_probability(np.array([0.0, 3.0]), 1.0, 1.0) > 0.95          # 예측 최고가 기준보다 2σ 위
+    assert breach_probability(np.array([0.0, -1.0]), 2.0, 1.0) < 0.05
+    assert breach_probability(np.array([1.0]), 1.0, 1.0) == pytest.approx(0.5)
+
+
+async def test_metric_agent_predicts_with_patchtst(tmp_path, rca, rca_transport, clock):
+    torch.manual_seed(0)
+    path = tmp_path / "metric.pt"
+    torch.save({"state": PatchTST().state_dict(), "sigma": {"latency-90": 1.0}}, path)
+    source = FakeMetricSource()
+    source.inject(SVC, "latency_spike", T0 - timedelta(minutes=30))           # p99 900ms, 기준 500ms 훨씬 위
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock)
+    agent.predictor = PatchTSTPredictor(path, source, agent.policy)
+    (pred,) = await agent.predictor.predict(SVC, T0)
+    assert pred.horizon_min == HOR * 10 // 60 and pred.model_ver == "patchtst-re2-v1" and 0 <= pred.probability <= 1
+    cards = await agent.predict(SVC)
+    assert all(c["context"]["model_ver"] == "patchtst-re2-v1" for c in cards)
