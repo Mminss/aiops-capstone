@@ -1,0 +1,73 @@
+{
+  "msg_id": "tr-res-f409dcfa4af14fda912e934481a7cf13",
+  "reply_to": "log-trace-example-001",
+  "type": "none",
+  "source": "trace",
+  "incident_id": null,
+  "service": "ts-order-service",
+  "observed_at": "2026-11-16T03:24:31.459Z",
+  "basis": null,
+  "burn_rate": null,
+  "context": {
+    "status": "trace_lookup",
+    "data_mode": "synthetic_replay",
+    "run_id": "ad587bb0ed1b4120a162ba45a9510dbe",
+    "scope": "selected_run_snapshot",
+    "span_status_scope": "requested_service",
+    "anomaly_scope": "stored_ev12_windows",
+    "results": [
+      {
+        "trace_id": "5a214c71310e49ac9e2e360beb2547ac",
+        "found": true,
+        "span_status": "OK",
+        "request_path": [
+          "ts-order-service",
+          "ts-payment-service",
+          "ts-payment-mysql"
+        ],
+        "request_paths": [
+          [
+            "ts-order-service",
+            "ts-payment-service",
+            "ts-payment-mysql"
+          ]
+        ],
+        "request_path_is_representative": false,
+        "missing_parent_span_ids": [],
+        "anomalous_edges": [
+          {
+            "caller": "ts-order-service",
+            "callee": "ts-payment-service",
+            "p95_ms": 639.0,
+            "baseline_p95_ms": 85.0,
+            "window": {
+              "from": "2026-11-13T03:31:00.000Z",
+              "to": "2026-11-13T03:32:00.000Z"
+            },
+            "evidence_id": "tr-ev-3",
+            "statistic_scope": "edge_window"
+          },
+          {
+            "caller": "ts-payment-service",
+            "callee": "ts-payment-mysql",
+            "p95_ms": 529.0,
+            "baseline_p95_ms": 95.0,
+            "window": {
+              "from": "2026-11-13T03:31:00.000Z",
+              "to": "2026-11-13T03:32:00.000Z"
+            },
+            "evidence_id": "tr-ev-4",
+            "statistic_scope": "edge_window"
+          }
+        ]
+      },
+      {
+        "trace_id": "00000000000000000000000000000000",
+        "found": false
+      }
+    ]
+  },
+  "evidence": [],
+  "hypothesis": null,
+  "recommendation": null
+}

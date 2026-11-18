@@ -163,3 +163,91 @@ async def test_get_k8s_reasons(source, rca, clock):
         {"pod": pod, "reason": "BackOff", "at": to_iso(T0 - timedelta(minutes=5)), "count": 2},
         {"pod": pod, "reason": "Evicted", "at": to_iso(T0 - timedelta(minutes=3)), "count": 1},
     ]
+
+
+# ---------------------------------------------------------------- 지표에 보이는 에러 · trace_id 확인
+
+import json
+from pathlib import Path
+
+from log_agent.peers import summarize_traces, trace_id_of
+
+TRACED_ERR = "ERROR payment call failed trace_id={tid} after {n} ms"
+
+
+class FakeMetric:
+    def __init__(self, rate):
+        self.rate, self.calls = rate, []
+
+    async def error_rate(self, service, start, end):
+        self.calls.append((service, start, end))
+        return self.rate
+
+
+class FakeTrace:
+    def __init__(self, results):
+        self.results, self.calls = results, []
+
+    async def check(self, service, trace_ids, incident_id=None):
+        self.calls.append((service, list(trace_ids), incident_id))
+        if self.results is None:
+            return None
+        return [{"trace_id": t, **self.results.get(t, {"found": False})} for t in trace_ids]
+
+
+def spike(source):
+    fill(source, T0 - timedelta(minutes=10), 10, DB_ERR, 4)  # 평소 분당 1 → 5 (카드 기준 넘음)
+
+
+@pytest.mark.parametrize("rate, sent", [(0.0002, True), (None, True), (0.02, False)])
+async def test_log_card_only_when_errors_not_in_metrics(agent, source, rca_transport, rate, sent):
+    spike(source)
+    agent.metric = FakeMetric(rate)
+    card = await agent.detect(SVC)
+    assert (card is not None) == sent
+    assert len(rca_transport.cards()) == (1 if sent else 0)
+    service, start, end = agent.metric.calls[0]
+    assert service == SVC and end - start == timedelta(minutes=10)
+
+
+async def test_no_metric_probe_keeps_old_behavior(agent, source):
+    spike(source)
+    assert await agent.detect(SVC)
+
+
+def test_trace_id_of():
+    assert trace_id_of("ERROR x trace_id=abc123def456 y") == "abc123def456"
+    assert trace_id_of('{"level":"ERROR","traceId": "5a214c71310e49ac9e2e360beb2547ac"}') == "5a214c71310e49ac9e2e360beb2547ac"
+    assert trace_id_of("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert trace_id_of("ERROR no trace here 12345") is None
+
+
+def test_summarize_trace_example_response():
+    raw = json.loads(Path(__file__).with_name("fixtures").joinpath("trace_check_trace_ids.response.json").read_text())
+    s = summarize_traces(raw["context"]["results"])
+    assert s["found"] >= 1 and "5a214c71310e49ac9e2e360beb2547ac" in s["log_only_trace_ids"]
+    assert {"tr-ev-3", "tr-ev-4"} <= set(s["anomalous_edge_evidence_ids"])
+
+
+async def test_detection_card_carries_trace_check(agent, source):
+    for m in range(10):
+        for i in range(5):
+            source.add(SVC, T0 - timedelta(minutes=10 - m, seconds=-i), TRACED_ERR.format(tid=f"trace-{m}-{i}", n=m * 10 + i))
+    agent.trace = FakeTrace({
+        "trace-9-4": {"found": True, "span_status": "OK", "anomalous_edges": [{"evidence_id": "tr-ev-7"}]},
+        "trace-9-3": {"found": True, "span_status": "ERROR", "anomalous_edges": []},
+    })
+    card = await agent.detect(SVC)
+    ev = next(e for e in card["evidence"] if "payment call failed" in e["detail"])
+    tc = ev["data"]["trace_check"]
+    assert tc == {"checked": 20, "found": 2, "span_error": 1, "log_only_trace_ids": ["trace-9-4"],
+                  "anomalous_edge_evidence_ids": ["tr-ev-7"], "representative_trace_id": "trace-9-4"}
+    service, ids, incident = agent.trace.calls[0]
+    assert service == SVC and len(ids) == 20 and ids[0] == "trace-9-4"  # 최근 것부터 최대 20개
+
+
+async def test_trace_down_or_no_ids_leaves_card_unchanged(agent, source):
+    spike(source)  # trace_id 없는 로그
+    agent.trace = FakeTrace(None)
+    card = await agent.detect(SVC)
+    assert "trace_check" not in card["evidence"][0]["data"] and agent.trace.calls == []
