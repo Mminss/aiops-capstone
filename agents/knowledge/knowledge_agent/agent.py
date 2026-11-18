@@ -29,6 +29,14 @@ CAUSE_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+class Rejected(ValueError):
+    """잘못된 입력. 서버가 잡아 RCA 명세 2절 거절 모양 {accepted: false, error: {code, field, message}}로 돌려준다."""
+
+    def __init__(self, code: str, field: str, message: str):
+        super().__init__(message)
+        self.code, self.field, self.message = code, field, message
+
+
 def tokens(text: str) -> set[str]:
     """2글자 이상 단어. 한국어는 '고갈' '지연'처럼 2글자 핵심어가 많아 3글자 기준이면 다 빠진다."""
     return {word for word in TOKEN.findall(text.lower()) if len(word) >= 2}
@@ -49,7 +57,7 @@ class KnowledgeAgent:
                      msg_id: str | None = None) -> dict[str, Any]:
         started = time.perf_counter()
         if incident_id is not None and not INCIDENT_ID.fullmatch(incident_id):
-            raise ValueError("incident_id must match INC-YYYYMMDD-NNN")
+            raise Rejected("invalid_value", "incident_id", "incident_id must match INC-YYYYMMDD-NNN")
         words = tokens(query)
         causes = query_causes(query)
         ranked: list[tuple[float, Incident, KnowledgeRecord]] = []
@@ -102,17 +110,25 @@ class KnowledgeAgent:
             evidence=items,
         )
 
+    def reject(self, error: Rejected, service: str | None, msg_id: str | None) -> dict[str, Any]:
+        return {
+            "accepted": False,
+            "msg_id": self.ids.msg_id(service or "unknown"),
+            "reply_to": msg_id,
+            "error": {"code": error.code, "field": error.field, "message": error.message},
+        }
+
     def store_evaluation(self, payload: dict[str, Any]) -> dict[str, Any]:
         required = ("incident_id", "service", "opened_at", "resolved_at", "cause", "action_id", "outcome")
         missing = next((field for field in required if payload.get(field) is None), None)
         if missing:
-            raise ValueError(f"{missing} is required")
+            raise Rejected("missing_field", missing, f"{missing} is required")
         if not INCIDENT_ID.fullmatch(payload["incident_id"]):
-            raise ValueError("incident_id must match INC-YYYYMMDD-NNN")
+            raise Rejected("invalid_value", "incident_id", "incident_id must match INC-YYYYMMDD-NNN")
         if payload["cause"] not in CAUSES:
-            raise ValueError("unsupported cause")
+            raise Rejected("invalid_value", "cause", f"unsupported cause: {payload['cause']}")
         if payload["outcome"] not in (-1, 0, 1):
-            raise ValueError("outcome must be -1, 0, or 1")
+            raise Rejected("invalid_value", "outcome", "outcome must be -1, 0, or 1")
         knowledge_id = self.store.save_evaluation(payload)
         return {
             "accepted": True,

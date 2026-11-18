@@ -5,10 +5,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Integer, create_engine, func, select
+from sqlalchemy import Integer, create_engine, delete, func, select
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
-from .models import Action, Base, Incident, KnowledgeRecord, Service
+from .models import Action, Base, EnvironmentObservation, Incident, KnowledgeRecord, Service
 
 DEFAULT_DB = Path(__file__).resolve().parents[1] / "data" / "knowledge_structured.db"
 
@@ -134,6 +134,38 @@ class KnowledgeStore:
         record.created_at = record.created_at or utcnow()
         session.flush()
         return record
+
+    def incident_window(self, incident_id: str) -> dict[str, Any] | None:
+        """정리 자료 수집에 필요한 값. 시각은 UTC aware datetime."""
+        with self.sessions() as session:
+            incident = session.get(Incident, incident_id)
+            if incident is None:
+                return None
+            record = session.scalar(select(KnowledgeRecord).where(KnowledgeRecord.incident_id == incident_id))
+            return {
+                "incident_id": incident.incident_id, "service": incident.service_id,
+                "opened_at": incident.opened_at.replace(tzinfo=timezone.utc),
+                "resolved_at": incident.resolved_at.replace(tzinfo=timezone.utc),
+                "template_ids": list((record.content or {}).get("template_ids", [])) if record else [],
+            }
+
+    def replace_observations(self, incident_id: str, rows: dict[str, dict[str, Any]]) -> None:
+        """이 장애의 정리 자료를 통째로 바꾼다 (store_evaluation 정정 때 다시 모으므로)."""
+        with self.sessions() as session:
+            session.execute(delete(EnvironmentObservation).where(EnvironmentObservation.incident_id == incident_id))
+            now = utcnow()
+            for observation_type, value in rows.items():
+                session.add(EnvironmentObservation(
+                    incident_id=incident_id, observation_type=observation_type, value=value, observed_at=now,
+                ))
+            session.commit()
+
+    def observations(self, incident_id: str) -> dict[str, dict[str, Any]]:
+        with self.sessions() as session:
+            rows = session.scalars(
+                select(EnvironmentObservation).where(EnvironmentObservation.incident_id == incident_id)
+            ).all()
+            return {row.observation_type: row.value for row in rows}
 
     @staticmethod
     def _template_ids(refs: list[dict[str, Any]]) -> list[str]:

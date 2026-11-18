@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 from aiops_common.envelope import IdGen, validate_card
 from knowledge_agent.agent import KnowledgeAgent
@@ -76,6 +78,38 @@ def test_store_evaluation_rejects_invalid_values(agent, change):
         agent.store_evaluation({**payload, **change})
 
 
+@pytest.mark.parametrize(("change", "code", "field"), [
+    ({"incident_id": "INC-1"}, "invalid_value", "incident_id"),
+    ({"cause": "oom"}, "invalid_value", "cause"),
+    ({"outcome": 2}, "invalid_value", "outcome"),
+])
+async def test_store_evaluation_rejects_with_accepted_false(agent, store, change, code, field):
+    """잘못된 입력은 isError가 아니라 거절 모양. RCA clients.py가 isError면 헛되이 재시도하고 이유를 잃는다."""
+    collector = Collector(store, FakePeers())
+    async with Client(build_server(agent, collector)) as client:
+        res = await client.call_tool("store_evaluation", {**BASE, **change, "msg_id": "rca-req-9"})
+        await collector.wait()
+    assert not res.isError
+    body = json.loads(res.content[0].text)
+    assert body["accepted"] is False and body["reply_to"] == "rca-req-9" and body["msg_id"]
+    assert body["error"]["code"] == code and body["error"]["field"] == field
+    with store.sessions() as session:
+        assert session.get(Incident, BASE["incident_id"]) is None  # 저장 안 됨
+    assert store.observations(BASE["incident_id"]) == {}  # 정리 자료 수집도 시작 안 함
+
+
+async def test_search_cases_rejects_bad_incident_id_with_accepted_false(agent):
+    async with Client(build_server(agent)) as client:
+        res = await client.call_tool("search_cases", {
+            "service": "ts-order-service", "query": "memory", "incident_id": "INC-1", "msg_id": "rca-req-3",
+        })
+    assert not res.isError
+    body = json.loads(res.content[0].text)
+    assert body["accepted"] is False and body["error"] == {
+        "code": "invalid_value", "field": "incident_id", "message": "incident_id must match INC-YYYYMMDD-NNN",
+    }
+
+
 async def test_mcp_contract(agent):
     async with Client(build_server(agent)) as client:
         assert {tool.name for tool in (await client.list_tools()).tools} == {"search_cases", "store_evaluation"}
@@ -131,3 +165,73 @@ async def test_stored_symptom_is_searchable(agent):
         assert not saved.isError
     result = agent.search_cases("ts-order-service", "ts-payment-service 구간 타임아웃")
     assert result["evidence"][0]["data"]["past_incident_id"] == BASE["incident_id"]
+
+
+# ---------------------------------------------------------------- 장애 종료 후 정리 자료 수집 (peers.py)
+from knowledge_agent.peers import Collector, McpPeers  # noqa: E402
+
+CLOSED = {**BASE, "incident_id": "INC-20261117-001", "cause": "memory_leak", "action_id": "A3",
+          "opened_at": "2026-11-17T05:00:00.000Z", "resolved_at": "2026-11-17T05:05:00.000Z",
+          "evidence_refs": [{"source": "log", "evidence_id": "log-ev-7", "usage": "selected", "template_id": "T0311"}]}
+
+
+class FakePeers:
+    """Log · Metric · Trace 대신. down 에 넣은 도구는 확인 불가(None)."""
+
+    def __init__(self, down: set[str] = frozenset()):
+        self.down, self.calls = down, []
+
+    async def __call__(self, agent, tool, args):
+        self.calls.append((agent, tool, args))
+        if f"{agent}.{tool}" in self.down:
+            return None
+        if tool == "get_templates":
+            return {tid: f"text of {tid}" for tid in args["template_ids"]}
+        return {"msg_id": "x", "reply_to": None, "type": "none", "source": agent, "context": {"tool": tool}}
+
+
+async def test_collect_saves_four_observations_with_spec_windows(agent, store):
+    agent.store_evaluation(CLOSED)
+    peers = FakePeers()
+    status = await Collector(store, peers).collect(CLOSED["incident_id"])
+    assert status == {"log_templates": "ok", "log_weak_precursors": "ok", "metric_baseline": "ok", "trace_summary": "ok"}
+    args = {f"{a}.{t}": x for a, t, x in peers.calls}
+    assert args["log.get_templates"] == {"template_ids": ["T0311"]}
+    assert args["log.get_weak_precursors"]["from"] == "2026-11-17T04:30:00.000Z"   # opened_at − policy baseline.lead_min(30)
+    assert args["log.get_weak_precursors"]["to"] == "2026-11-17T05:00:00.000Z"
+    assert args["metric.get_baseline"]["at"] == "2026-11-17T05:00:00.000Z"
+    assert (args["trace.get_incident_summary"]["from"], args["trace.get_incident_summary"]["to"]) == (
+        "2026-11-17T05:00:00.000Z", "2026-11-17T05:05:00.000Z")
+    saved = store.observations(CLOSED["incident_id"])
+    assert saved["log_templates"]["result"] == {"T0311": "text of T0311"}
+    assert saved["metric_baseline"]["result"] == {"tool": "get_baseline"}            # 봉투는 context 만
+
+
+async def test_collect_records_unavailable_and_skipped_then_continues(agent, store):
+    agent.store_evaluation({**CLOSED, "evidence_refs": []})                          # template_id 없음
+    status = await Collector(store, FakePeers(down={"trace.get_incident_summary"})).collect(CLOSED["incident_id"])
+    assert status == {"log_templates": "skipped", "log_weak_precursors": "ok",
+                      "metric_baseline": "ok", "trace_summary": "unavailable"}
+
+
+async def test_recollect_replaces_previous_observations(agent, store):
+    agent.store_evaluation(CLOSED)
+    await Collector(store, FakePeers(down={"metric.get_baseline"})).collect(CLOSED["incident_id"])
+    await Collector(store, FakePeers()).collect(CLOSED["incident_id"])                # 정정 후 다시 모음
+    saved = store.observations(CLOSED["incident_id"])
+    assert len(saved) == 4 and saved["metric_baseline"]["status"] == "ok"
+
+
+async def test_store_evaluation_answers_first_then_collects_in_background(agent, store):
+    collector = Collector(store, FakePeers())
+    async with Client(build_server(agent, collector)) as client:
+        saved = await client.call_tool("store_evaluation", CLOSED)
+        assert not saved.isError and '"accepted":true' in saved.content[0].text.replace(" ", "")
+        await collector.wait()
+    assert len(store.observations(CLOSED["incident_id"])) == 4
+
+
+async def test_mcp_peers_gives_none_when_agent_is_down():
+    peers = McpPeers({"log": "http://127.0.0.1:9/mcp"}, timeout_s=1)                 # 아무도 없는 포트
+    assert await peers("log", "get_templates", {"template_ids": ["T1"]}) is None
+    assert await peers("metric", "get_baseline", {}) is None                          # 주소 없음
