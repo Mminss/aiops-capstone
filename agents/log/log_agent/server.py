@@ -11,7 +11,7 @@
   LOG_FIXED_PREDICTION  mock 예측 'ts-order-service:15:0.82' (비우면 예측 카드 없음)
   LOG_MODEL             CNN 체크포인트 경로 (ml/train_log_cnn.py 출력 log_cnn.pt). 주면 고정 확률 대신 모델로 예측.
                         DATA_DIR 에 Drain3 상태가 없으면 학습 때 상태로 시작해 템플릿 번호를 맞춘다. torch 필요: pip install -e ".[ml]"
-  LOG_HOST / LOG_PORT   기본 0.0.0.0 / 8102
+  LOG_HOST / LOG_PORT   기본 127.0.0.1 / 8102 (공용 서버 규칙: 로컬만, 팀원은 SSH 터널. 노트북 직접 접속은 LOG_HOST=0.0.0.0)
   DATA_DIR              증거 ID 번호 · Drain3 템플릿을 남길 곳 (기본 data)
 """
 from __future__ import annotations
@@ -127,7 +127,7 @@ async def main() -> None:
     async with anyio.create_task_group() as tg:
         tg.start_soon(every, DETECT_INTERVAL_S, detect_all, "detection")
         tg.start_soon(every, PREDICT_INTERVAL_S, predict_all, "prediction")
-        mcp.settings.host = os.environ.get("LOG_HOST", "0.0.0.0")
+        mcp.settings.host = os.environ.get("LOG_HOST") or "127.0.0.1"
         mcp.settings.port = int(os.environ.get("LOG_PORT", 8102))
         await mcp.run_streamable_http_async()
 
