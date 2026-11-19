@@ -1,0 +1,120 @@
+{
+  "msg_id": "tr-res-70811863bfec4ebd90c01a260de0dce3",
+  "reply_to": "kn-trace-example-001",
+  "type": "none",
+  "source": "trace",
+  "incident_id": "INC-20261116-001",
+  "service": "ts-order-service",
+  "observed_at": "2026-11-16T03:24:31.470Z",
+  "basis": null,
+  "burn_rate": null,
+  "context": {
+    "status": "summary_available",
+    "data_mode": "synthetic_replay",
+    "run_id": "ad587bb0ed1b4120a162ba45a9510dbe",
+    "scope": "selected_run_service_window",
+    "available_span_window": {
+      "from": "2026-11-13T03:30:00.000Z",
+      "to": "2026-11-13T03:33:00.000Z"
+    },
+    "span_filter": "requested_service_start",
+    "path_scope": "full_observed_trace",
+    "data": {
+      "window": {
+        "from": "2026-11-13T03:30:00.000Z",
+        "to": "2026-11-13T03:33:00.000Z"
+      },
+      "dependency": [
+        {
+          "caller": "ts-order-service",
+          "callee": "ts-payment-service",
+          "call_count": 15,
+          "trace_count": 15,
+          "error_span_count": 0
+        },
+        {
+          "caller": "ts-payment-service",
+          "callee": "ts-payment-mysql",
+          "call_count": 15,
+          "trace_count": 15,
+          "error_span_count": 0
+        }
+      ],
+      "request_path": [
+        {
+          "services": [
+            "ts-order-service",
+            "ts-payment-service",
+            "ts-payment-mysql"
+          ],
+          "path_count": 15,
+          "trace_count": 15,
+          "representative_trace_ids": [
+            "045b8764b5dc4be48394f9375830cf47",
+            "2d3b02c635924ef5a331160a11d3f3ca",
+            "46e4dc6ccf0a4d63b4a843dda539ca1a"
+          ],
+          "missing_parent_span_ids": [],
+          "missing_parent_count": 0
+        }
+      ],
+      "evidence_summary": [],
+      "unbound_evidence_summary": [
+        {
+          "evidence_id": "tr-ev-3",
+          "ev_code": "EV-12",
+          "msg_id": "tr-20261113-033328-ts-order-3",
+          "bound_incident_id": null,
+          "caller": "ts-order-service",
+          "callee": "ts-payment-service",
+          "p95_ms": 639.0,
+          "baseline_p95_ms": 85.0,
+          "sample_count": 5,
+          "error_span_count": 0,
+          "window": {
+            "from": "2026-11-13T03:31:00.000Z",
+            "to": "2026-11-13T03:32:00.000Z"
+          },
+          "representative_trace_id": "5a214c71310e49ac9e2e360beb2547ac",
+          "metric_context_available": true
+        }
+      ],
+      "representative_trace_ids": [
+        "5a214c71310e49ac9e2e360beb2547ac",
+        "045b8764b5dc4be48394f9375830cf47",
+        "2d3b02c635924ef5a331160a11d3f3ca",
+        "46e4dc6ccf0a4d63b4a843dda539ca1a",
+        "47e021d260044895939d6971982416bf",
+        "51982ba0990c4beb81e653ff513fc708",
+        "60ad88a07d11429d80285bcf1279a2ab",
+        "7116b85fdfd24f3d95bf70fa0be0d883",
+        "847adfd7a7fe4df98fd8b5e2ed7c4939",
+        "93102b830883487b8691e5ab5d02c098",
+        "aec7c6c449d84aebabb8a61ffda00cc9",
+        "b1f299d7e80f4aeba407c53e684ed321",
+        "b7970f7d65db47b9bde50dab496aec30",
+        "c9e76ac9630e45f78f19ff32363beae4",
+        "ff2b87083e0f407fa183865474a09c2f"
+      ],
+      "association_status": "unconfirmed",
+      "span_status": "available",
+      "counts": {
+        "trace_count": 15,
+        "dependency_count": 2,
+        "path_count": 15,
+        "confirmed_evidence_count": 0,
+        "unbound_evidence_count": 1
+      },
+      "truncated": {
+        "dependency": false,
+        "request_path": false,
+        "evidence_summary": false,
+        "unbound_evidence_summary": false,
+        "representative_trace_ids": false
+      }
+    }
+  },
+  "evidence": [],
+  "hypothesis": null,
+  "recommendation": null
+}

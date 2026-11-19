@@ -5,7 +5,7 @@ import time
 import pytest
 
 from common.envelope import parse_card
-from rca import actuator, pipeline
+from rca import actuator, clients, pipeline
 from rca.evidence import EvidenceSet
 from rca.planner import load_policy
 
@@ -18,8 +18,24 @@ def run(inc):
     return asyncio.run(pipeline.run(inc, now=NOW))
 
 
-def test_full_run_reaches_verifying(monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "trace_available, expected_services",
+    [(True, ["ts-order-service", "ts-payment-service"]),
+     (False, ["ts-order-service"])],
+    ids=["with-trace-edge", "without-trace-evidence"],
+)
+def test_full_run_reaches_verifying(monkeypatch, capsys, trace_available, expected_services):
     calls = fake_agents(monkeypatch)
+    original_call = clients.acall
+
+    async def query(agent, tool, **args):
+        response = await original_call(agent, tool, **args)
+        if not trace_available and (agent, tool) == ("trace", "get_evidence"):
+            return {**response, "evidence": [],
+                    "context": {**response.get("context", {}), "status": "no_evidence"}}
+        return response
+
+    monkeypatch.setattr(clients, "acall", query)
     inc = run(incident(log_prediction(), metric_prediction()))
     assert inc.status == "verifying" and inc.cause == "memory_leak" and inc.confidence >= 0.8
     assert [a["action_id"] for a in inc.action_plan if "score" in a] == ["A11", "A3"]
@@ -32,7 +48,7 @@ def test_full_run_reaches_verifying(monkeypatch, capsys):
     sv = [args for ag, t, args in calls if (ag, t) == ("metric", "start_verification")]
     assert sv == [{"incident_id": inc.incident_id, "service": "ts-order-service", "action_id": "A3", "t0": a["t0"],
                    "target": "deployment/ts-order-service", "parameters": {"memory": "1Gi"},      # kubectl 없음 → default_value
-                   "affected_services": ["ts-order-service"], "level": 2}]
+                   "affected_services": expected_services, "level": 2}]
     assert a["parameters"] == {"memory": "1Gi"} and a["target"]["assumed"] == ["memory_limit"]
 
 
