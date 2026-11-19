@@ -18,6 +18,8 @@ class Incident:
     level: int
     opened_at: datetime
     status: str = "received"
+    max_level: int = 0                                           # 열린 뒤 가장 높았던 단계 (보상 proactive 판정, SPEC 9절)
+    opened_by: str | None = None                                 # 장애를 연 카드의 type (prediction · detection · evidence)
     cause: str | None = None
     confidence: float | None = None
     actions: list = field(default_factory=list)
@@ -38,6 +40,14 @@ class Incident:
     verifications: list[Envelope] = field(default_factory=list)
     verification_timer: object = field(default=None, repr=False)  # 검증 카드 대기 asyncio.Task (pipeline 이 만들고 close 가 취소)
     escalate_timer: object = field(default=None, repr=False)      # 파이프라인 escalated 뒤 닫기 asyncio.Task (policy escalated_close_s)
+
+    def __post_init__(self):
+        self.max_level = max(self.max_level, self.level)
+
+    def set_level(self, level: int):
+        """단계를 바꾸고 max_level 을 같이 올린다 (카드가 붙을 때마다)."""
+        self.level = level
+        self.max_level = max(self.max_level, level)
 
     @property
     def is_open(self) -> bool:
@@ -61,6 +71,8 @@ class Incident:
             "service": self.service,
             "status": self.status,
             "level": self.level,
+            "max_level": self.max_level,
+            "opened_by": self.opened_by,
             "cause": self.cause,
             "confidence": self.confidence,
             "cause_reason": self.cause_reason,
@@ -102,12 +114,12 @@ class IncidentStore:
         inc = self.open_for(card.service)
         if inc:
             inc.cards.append(card)
-            inc.level = level
+            inc.set_level(level)
             return inc, True
         if level < 1:
             self._keep(card, now)
             return None
-        inc = Incident(self.new_id(now), card.service, level, now)
+        inc = Incident(self.new_id(now), card.service, level, now, opened_by=card.type)
         inc.cards.extend(self._take_kept(card.service, now))
         inc.cards.append(card)
         self.incidents[inc.incident_id] = inc

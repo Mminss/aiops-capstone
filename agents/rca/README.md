@@ -57,6 +57,8 @@ T+5m 검증 카드(outcome +1)를 받으면 장애는 `resolved`로 닫히고(`c
 검증 카드가 `policy.yaml verification_timeout_s`(180초) 안에 안 오면 `escalated` "검증 응답 없음"으로 닫힌다.
 파이프라인이 `escalated`로 끝난 장애(원인 불명 L2+·auto 후보 없음·실행 실패 등)는 `policy.yaml escalated_close_s`(600초) 뒤 닫힌다(note 유지) — 그 뒤 같은 서비스 카드는 새 INC.
 판정 기록은 `data/gate_decisions.jsonl`, 점수표는 `data/scoreboard.json`·`score_history.jsonl` (모두 gitignore).
+점수표에 넣는 reward는 SPEC 9절 보상 공식(`rca/reward.py`, 가중치는 `rules/policy.yaml reward:`, 조치의 cost·disruption은 카탈로그) —
+로그에 `reward=+0.36 (slo … lat … res … dis … rec … pro …)`처럼 항별로 찍히고 `get_incident actions[0].reward`에도 남는다.
 `--outcome -1`(또는 `0`)로 검증 카드의 outcome을 바꿀 수 있다 — −1이면 실제 적용된 조치는 롤백 뒤 `rolled_back`, 아니면 `escalated`.
 
 ## 실제 실행 켜기 (kind 등 진짜 클러스터, SPEC 8절)

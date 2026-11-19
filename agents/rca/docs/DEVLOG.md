@@ -405,6 +405,44 @@ $ kubectl get deployment … → limit 2Gi · replicas 2 · generation 8 (안 �
 - `deployment_snapshot`은 첫 컨테이너만 본다 (sidecar가 앞에 오는 Deployment면 틀린 한도). 컨테이너 이름을 policy에 두거나 서비스명과 같은 컨테이너를 고르는 건 다음.
 - `data/scoreboard.json` memory_leak/L2/A3 = 0.2531 (반복 실행 흔적). 시연 전 `data/` 정리.
 
+### 추가 3 (같은 날 밤) — 보상 공식 (브랜치 rca/reward)
+
+**시킨 것** `planner.update(reward=outcome)`을 설계서 식으로: `R = w_slo·ΔSLO + w_lat·Δlat − w_res·C_res − w_dis·I_dis − w_rec·T_rec + w_pro·proactive`, [−1, 1].
+새 모듈 `rca/reward.py compute(incident, verification_context, candidate, policy) -> {reward, terms}`. 재료는 검증 카드 `before·after(p99_ms, error_rate)`·`decided_at_s`·`side_effect`,
+카탈로그 `cost`·`disruption`(1차 6종), `start_verification` 응답 `max_wait_s`, 장애의 `opened_by`·`max_level`. 가중치는 `policy.yaml reward:`, 코드에 숫자 없음.
+outcome 0이면 이득 항 0, −1이면 −1 고정. `store_evaluation actions[].reward`에도 같은 값. 로그에 항별로. 커밋 안 함.
+
+**결과**
+- pytest **178개 통과** (165 → +13: reward 12 · 기존 server 2개 수정 — reward == outcome 이던 단언을 손계산 값으로).
+- 손계산 (대본 값): Δlat (820−210)/820 = 0.744 · ΔSLO 0 (대본 카드에 error_rate 없음) · A3 cost 0.2, disruption 0.3, side_effect false → +0 · T_rec 95/120 = 0.792 · 예측으로 열려 L2 → proactive 1
+  → R = 0.3·0.744 − 0.1·0.2 − 0.2·0.3 − 0.1·0.792 + 0.3·1 = **0.364**. `test_scenario_outcome_plus_one_matches_hand_calculation`.
+  outcome 0 → −(0.02 + 0.06 + 0.079) = −0.159 (음수) · −1 → −1 · before 없음 → slo·lat 0 · side_effect 2개 → dis −0.7 (+0.4) · 항 자르기 [−1, 1].
+- mock 4개 + `python tests/run_scenario.py --inproc` (이 PC: kind 클러스터, RCA_EXECUTE 없음 → dry-run 까지, 한도 2Gi 그대로):
+```
+[rca] INC-20261116-001 verifying: A3 t0=2026-11-16T18:20:22.930Z max_wait_s=120 (검증 카드 180초 대기)
+[rca] INC-20261116-001 resolved (outcome +1)
+[rca] INC-20261116-001 점수표 memory_leak/L2/A3 outcome=+1 reward=+0.36 (slo +0.00 lat +0.74 res -0.20 dis -0.30 rec -0.79 pro +1) → 0.2864
+[rca] INC-20261116-001 store_evaluation → {'accepted': True, 'knowledge_id': 'KN-0032'}
+   reward={'reward': 0.364, 'terms': {'slo': 0.0, 'lat': 0.7439, 'res': -0.2, 'dis': -0.3, 'rec': -0.7917, 'pro': 1.0}}   (max_level 2 opened_by prediction)
+== 요약  cause OK · actions ['A3'] OK · status resolved OK · store_evaluation OK   (exit 0)
+```
+  `--outcome 0`: `점수표 memory_leak/L2/A3 outcome=+0 reward=-0.16 (slo +0.00 lat +0.00 res -0.20 dis -0.30 rec -0.79 pro +0) → 0.1527`, status escalated (exit 0).
+  mock knowledge 콘솔의 store_evaluation 인자에 `"actions": [{"action_id": "A3", …, "reward": 0.364, "side_effect": false}]`.
+
+**고친 방법**
+| # | 방법 |
+|---|---|
+| 카탈로그 | `actions.<id>`에 `cost`·`disruption`(A1 0.3/0.0 · A3 0.2/0.3 · A6 0.0/0.5 · A7 0.1/0.5 · A11 0.0/0.3 · A12 0.0/0.0). `ActionCandidate.cost`·`.disruption`(없으면 0). `planner.candidate(action_id)`로 점수표 밖에서도 조치 속성 하나 |
+| policy | `reward: {w_slo 0.3, w_lat 0.3, w_res 0.1, w_dis 0.2, w_rec 0.1, w_pro 0.3}` + 시킨 것엔 없던 상수도 같이: `epsilon 1e-6`·`side_effect_penalty 0.2`·`max_wait_s_default 120`·`proactive_level 3` ("코드에 숫자 없음"을 지키려고) |
+| incident | `max_level`(카드가 붙을 때마다 `set_level`로 올림, 내려가도 남음)·`opened_by`(연 카드의 type). `get_incident`에 둘 다 + `actions[0].reward` |
+| server | `_finish`: `_reward(inc, ver)` 한 번 → `actions[0].reward = {reward, terms}` → `planner.update(reward=…)` → `evaluation_payload(…, reward_value)`. 로그 `점수표 memory_leak/L2/A3 outcome=+1 reward=+0.36 (slo +0.00 lat +0.74 res -0.20 dis -0.30 rec -0.79 pro +1) → 0.528`. policy에 `reward:` 절이 없으면 ValueError를 잡아 reward=outcome으로 대신 + 로그 (RCA는 죽지 않는다) |
+| reward.py | `_num`으로 before/after 값을 숫자만 읽음(bool·문자열은 없음 취급). Δlat 분모도 `max(before, ε)` (before 0이면 0 나누기 대신 +1·−1 방향으로 잘림). `p99_ms` 없으면 `p99` 키도 봄 |
+
+**부족했던 점 / 남은 것**
+- 대본 검증 카드엔 `error_rate`가 없어 ΔSLO 항이 늘 0이다 — Metric 검증 카드 `before·after`에 error_rate가 실제로 오는지 확인 필요 (오면 식이 그대로 먹는다).
+- 기본 가중치로는 outcome +1의 상한이 0.9(이득 합), outcome 0의 하한이 −0.32라 최종 합 [−1, 1] 자르기는 −1 고정 말고는 닿지 않는다. 가중치를 키우면 닿는다 (테스트는 가중치 바꿔 확인).
+- proactive는 `opened_by == prediction`만 본다 — Log 예측(L1)으로 열려도 1. 탐지 카드로 열린 뒤 예측이 붙은 경우는 0.
+- `data/scoreboard.json` memory_leak/L2/A3 는 반복 실행 흔적(0.25 근처). 시연 전 `data/` 정리.
 
 ## 2026-11-19 (목) — 팀장 리뷰 반영 (#12)
 
@@ -448,6 +486,7 @@ $ kubectl get deployment … → limit 2Gi · replicas 2 · generation 8 (안 �
 그 밖에:
 - `run_scenario.py` 요약의 `execute =` 줄: `executed.ok None`이면 "적용 안 됨(이유)"로 — 전엔 `{ok: None}`도 "적용됨 ok=None"으로 찍혔다.
 - README(실제 실행 주의 2줄 · escalated 닫힘 1줄) · SPEC 2절(정정 카드 표, escalated 닫힘) · 8절(가정값 금지, 롤백 None).
+- `rca/reward`를 이 위로 rebase (충돌: `test_server.py`·DEVLOG, 양쪽 다 살림). 정정 카드(revised −1·0)로 `store_evaluation`을 다시 보낼 때도 `_finish` → `_reward`가 정정 카드 context 로 보상 공식을 다시 계산한다 — revised −1 은 공식대로 −1 고정, 0 은 비용 항만. `actions[0].reward`도 정정값으로 덮인다. 테스트 `test_revised_minus_one_…`·`test_revised_zero_…`에 `formula_reward` 기대값.
 - 바인드 주소: `FastMCP(host="0.0.0.0", port=8105)` 고정 → 환경변수 `RCA_HOST`(기본 127.0.0.1)·`RCA_PORT`(기본 8105), `server.bind()`. 공용 서버는 연구실 규칙대로 127.0.0.1(외부는 SSH 터널), 노트북에서 팀원이 직접 붙을 땐 `RCA_HOST=0.0.0.0`. `.env.example` 2줄, README 1줄, 테스트 3개 (환경변수 없음·빈 값 → 127.0.0.1:8105).
 
 ### 남은 것
