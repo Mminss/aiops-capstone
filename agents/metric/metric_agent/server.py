@@ -8,7 +8,7 @@
   METRIC_FIXED_PREDICTION  mock 예측 'ts-order-service:10:0.78' (비우면 예측 카드 없음)
   METRIC_MODEL             PatchTST 체크포인트 경로 (ml/train_metric_forecast.py 출력 metric_patchtst.pt).
                            주면 고정 확률 대신 모델로 예측. torch 필요: pip install -e ".[ml]"
-  METRIC_HOST / METRIC_PORT  기본 0.0.0.0 / 8101
+  METRIC_HOST / METRIC_PORT  기본 127.0.0.1 / 8101 (공용 서버 규칙: 로컬만, 팀원은 SSH 터널. 노트북 직접 접속은 METRIC_HOST=0.0.0.0)
   DATA_DIR                 증거 ID 번호를 남길 곳 (기본 data)
 """
 from __future__ import annotations
@@ -111,7 +111,7 @@ async def main() -> None:
     async with anyio.create_task_group() as tg:
         tg.start_soon(every, DETECT_INTERVAL_S, detect_all, "detection")
         tg.start_soon(every, PREDICT_INTERVAL_S, predict_all, "prediction")
-        mcp.settings.host = os.environ.get("METRIC_HOST", "0.0.0.0")
+        mcp.settings.host = os.environ.get("METRIC_HOST") or "127.0.0.1"
         mcp.settings.port = int(os.environ.get("METRIC_PORT", 8101))
         await mcp.run_streamable_http_async()
 
