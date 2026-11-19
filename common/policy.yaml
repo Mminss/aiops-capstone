@@ -30,8 +30,16 @@ log_detection:         # ERROR · FATAL 템플릿 10분 횟수가 평소의 3배
   weak_ratio: 1.5      # get_weak_precursors: 평소의 이 배수 이상 늘었는데 카드 기준엔 못 미친 것
 
 verification:
-  checkpoints_s: [30, 60, 120]   # t0 기준, 연속 2회 정상이면 성공
+  method: sprt                   # sprt (매초 확인, 확신이 서면 조기 판정) | fixed (아래 checkpoints)
+  checkpoints_s: [30, 60, 120]   # fixed: t0 기준, 연속 2회 정상이면 성공
   max_wait_s: 120
+  sprt:                          # 매초 "정상인가"를 베르누이로 보고 누적 로그우도비로 판정
+    p0: 0.5                      # 회복 안 됨일 때 정상으로 보일 확률
+    p1: 0.95                     # 회복됨일 때 정상으로 보일 확률
+    alpha: 0.02                  # 회복 안 됐는데 성공이라 할 확률 (조기 판정 오판율 2% 목표)
+    beta: 0.02
+    min_samples: 10              # 이만큼 확인하기 전엔 판정하지 않음
+    worse_streak: 10             # 조치 전보다 나쁜 게 연속 이만큼이면 바로 -1 (롤링 교체 순간 튐은 넘김)
 
 baseline:              # metric.get_baseline (Knowledge 사건 정리용)
   lead_min: 30         # 전조를 찾는 구간: at 앞 30분

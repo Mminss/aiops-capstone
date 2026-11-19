@@ -1,12 +1,13 @@
 """Metric 에이전트 본체: 소진율 → detection 카드, 예측 카드, 조회 도구, 조치 검증.
 
 1차 범위 (통합 연동 명세 v1 8절): 소진율 detection · get_burn_rate · get_series · get_job_type ·
-검증 fixed(30 · 60 · 120초). prediction 은 고정 확률 (mock).
+검증 sprt(매초, 조기 판정) · fixed(30 · 60 · 120초). prediction 은 고정 확률 (mock).
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -280,39 +281,63 @@ class MetricAgent:
         self, incident_id: str, service: str, action_id: str, target: str, parameters: dict,
         t0: str, affected_services: list[str], level: int,
     ) -> list[dict]:
-        """t0 기준 30 · 60 · 120초에 확인. 연속 2회 정상이면 +1, 끝까지 아니면 악화 −1 / 그대로 0.
-        성공 판정 뒤 마지막 확인에서 다시 나빠지면 revised: true 로 정정한다."""
+        """조치 검증. policy verification.method 로 고른다.
+        fixed: t0 기준 30 · 60 · 120초에 확인, 연속 2회 정상이면 +1.
+        sprt : 매초 확인. "정상인가"를 베르누이로 보고 누적 로그우도비가 경계를 넘으면 +1 (조기 판정).
+               조치 전보다 나쁜 게 worse_streak 초 이어지면 바로 -1.
+        공통: 판정이 안 나면 max_wait_s 에 악화 -1 / 그대로 0. +1 뒤에도 끝까지 보고, 마지막에 나쁘면 revised: true 로 정정."""
+        v = self.policy["verification"]
+        method = v.get("method", "fixed")
+        if method == "sprt":
+            s = v["sprt"]
+            checkpoints = list(range(1, v["max_wait_s"] + 1))
+            up = math.log(s["p1"] / s["p0"])
+            down = math.log((1 - s["p1"]) / (1 - s["p0"]))
+            accept = math.log((1 - s["beta"]) / s["alpha"])
+            early_conf = round(1 - s["alpha"], 3)
+        else:
+            checkpoints = v["checkpoints_s"]
         t0_dt = from_iso(t0)
         before = await self.snapshot(service, t0_dt - timedelta(seconds=1))
-        checkpoints = self.policy["verification"]["checkpoints_s"]
         normals: list[bool] = []
         sent: list[dict] = []
         decided = None
         after = before
+        llr, worse_run = 0.0, 0
+        send = lambda outcome, off, conf, revised: self._send_verification(  # noqa: E731
+            incident_id, service, action_id, t0, outcome, off, conf, before, after, affected_services, revised, method)
         for off in checkpoints:
             wait = (t0_dt + timedelta(seconds=off) - self.clock()).total_seconds()
             if wait > 0:
                 await self.sleep(wait)
             after = await self.snapshot(service, t0_dt + timedelta(seconds=off))
             normals.append(self.is_normal(after))
-            if decided is None and len(normals) >= 2 and normals[-1] and normals[-2]:
+            if decided is not None:
+                continue
+            if method == "sprt":
+                # ponytail: 30초 창 값을 매초 보니 표본이 독립이 아님 → 실제 오판율은 alpha 보다 높을 수 있음.
+                # 공용 서버에서 1초 창 지표가 되면 window_s 를 줄이거나, 오판율을 재서 p1·alpha 를 조정.
+                llr = max(0.0, llr + (up if normals[-1] else down))   # 0 아래로는 안 내림: 조치 직후 아직 안 나은 건 정상
+                worse_run = worse_run + 1 if self.is_worse(before, after) else 0
+                if worse_run >= s["worse_streak"]:
+                    sent.append(await send(-1, off, early_conf, False))
+                    return sent                                   # 악화 확정 — RCA 가 롤백
+                if len(normals) >= s["min_samples"] and llr >= accept:
+                    decided = 1
+                    sent.append(await send(1, off, early_conf, False))
+            elif len(normals) >= 2 and normals[-1] and normals[-2]:
                 decided = 1
-                sent.append(await self._send_verification(
-                    incident_id, service, action_id, t0, 1, off, 0.9, before, after, affected_services, False))
+                sent.append(await send(1, off, 0.9, False))
         last_off = checkpoints[-1]
         if decided is None:
-            outcome = -1 if self.is_worse(before, after) else 0
-            sent.append(await self._send_verification(
-                incident_id, service, action_id, t0, outcome, last_off, 0.7, before, after, affected_services, False))
+            sent.append(await send(-1 if self.is_worse(before, after) else 0, last_off, 0.7, False))
         elif not normals[-1]:
-            outcome = -1 if self.is_worse(before, after) else 0
-            sent.append(await self._send_verification(
-                incident_id, service, action_id, t0, outcome, last_off, 0.7, before, after, affected_services, True))
+            sent.append(await send(-1 if self.is_worse(before, after) else 0, last_off, 0.7, True))
         return sent
 
     async def _send_verification(
         self, incident_id, service, action_id, t0, outcome, decided_at_s, confidence, before, after,
-        affected_services, revised,
+        affected_services, revised, method="fixed",
     ) -> dict:
         at = from_iso(t0) + timedelta(seconds=decided_at_s)
         side = []
@@ -324,7 +349,7 @@ class MetricAgent:
             incident_id=incident_id, observed_at=at,
             context={
                 "action_id": action_id, "t0": t0, "outcome": outcome, "decided_at_s": decided_at_s,
-                "confidence": confidence, "method": "fixed", "revised": revised,
+                "confidence": confidence, "method": method, "revised": revised,
                 "before": before, "after": after, "side_effect": side,
             },
         )
