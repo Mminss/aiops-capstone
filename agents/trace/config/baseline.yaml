@@ -1,0 +1,28 @@
+# 개발·통합 테스트용 가상 기준선입니다. 실환경에서 측정한 값이 아닙니다.
+version: demo-static-v1
+
+policy:
+  min_sample_count: 5
+  p95_ratio_threshold: 2.0
+  persistence_windows: 2
+
+baselines:
+  - caller: ts-order-service
+    callee: ts-payment-service
+    latency_source: callee_span
+    baseline_ready: true
+    source: static_config
+    p95_ms: 85
+    p99_ms: 130
+    median_ms: 52
+    mad_ms: 11
+
+  - caller: ts-payment-service
+    callee: ts-payment-mysql
+    latency_source: callee_span
+    baseline_ready: true
+    source: static_config
+    p95_ms: 95
+    p99_ms: 150
+    median_ms: 60
+    mad_ms: 12

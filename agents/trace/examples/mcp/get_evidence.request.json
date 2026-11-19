@@ -1,0 +1,7 @@
+{
+  "service": "ts-order-service",
+  "from": "2026-11-13T03:30:00.000Z",
+  "to": "2026-11-13T03:33:00.000Z",
+  "top_n": 5,
+  "msg_id": "rca-trace-example-001"
+}

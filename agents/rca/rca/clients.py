@@ -25,7 +25,7 @@ DEFAULT_URLS = {
     "trace": "http://localhost:8103/mcp",
     "knowledge": "http://localhost:8104/mcp",
 }
-MAX_TIMEOUT_S = 10      # SPEC 3절: 기본 5초, 상한 10초, 1회 재시도
+MAX_TIMEOUT_S = 10      # SPEC 3절: 기본 5초, 재시도 포함 총합 10초, 1회 재시도
 RETRIES = 1
 
 
@@ -52,15 +52,24 @@ async def _call_once(url: str, tool: str, args: dict) -> Any:
 async def acall(agent: str, tool: str, timeout_s: float = 5, **args) -> Any | None:
     url = url_for(agent)
     timeout_s = min(timeout_s, MAX_TIMEOUT_S)
+    deadline = anyio.current_time() + MAX_TIMEOUT_S
     reason = ""
-    for _ in range(1 + RETRIES):
-        try:
-            with anyio.fail_after(timeout_s):
-                return await _call_once(url, tool, args)
-        except TimeoutError:
-            reason = f"{timeout_s}초 타임아웃"
-        except Exception as e:      # 연결 거부, 도구 오류 등 — 이유만 남기고 진행
-            reason = _first_cause(e)
+    try:
+        with anyio.fail_after(MAX_TIMEOUT_S):
+            for _ in range(1 + RETRIES):
+                remaining = deadline - anyio.current_time()
+                if remaining <= 0:
+                    reason = f"재시도 포함 호출 총합 {MAX_TIMEOUT_S}초 초과"
+                    break
+                try:
+                    with anyio.fail_after(min(timeout_s, remaining)):
+                        return await _call_once(url, tool, args)
+                except TimeoutError:
+                    reason = f"{min(timeout_s, remaining)}초 타임아웃"
+                except Exception as e:
+                    reason = _first_cause(e)
+    except TimeoutError:
+        reason = f"재시도 포함 호출 총합 {MAX_TIMEOUT_S}초 초과"
     print(f"[rca] {agent}.{tool} 확인 불가 ({reason})", flush=True)
     return None
 

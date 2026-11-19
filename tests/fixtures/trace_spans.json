@@ -1,0 +1,35 @@
+[
+  {
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "span_id": "0000000000000001",
+    "parent_span_id": null,
+    "service_name": "ts-order-service",
+    "operation": "POST /orders",
+    "start_time": "2026-11-12T09:00:00+09:00",
+    "duration_ms": 700,
+    "status": "OK",
+    "attributes": {"http.response.status_code": 200}
+  },
+  {
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "span_id": "0000000000000002",
+    "parent_span_id": "0000000000000001",
+    "service_name": "ts-payment-service",
+    "operation": "POST /payments",
+    "start_time": "2026-11-12T09:00:00.020+09:00",
+    "duration_ms": 620,
+    "status": "OK",
+    "attributes": {"http.response.status_code": 200}
+  },
+  {
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "span_id": "0000000000000003",
+    "parent_span_id": "0000000000000002",
+    "service_name": "ts-payment-mysql",
+    "operation": "SELECT payment",
+    "start_time": "2026-11-12T09:00:00.040+09:00",
+    "duration_ms": 510,
+    "status": "OK",
+    "attributes": {}
+  }
+]

@@ -21,7 +21,7 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-where = ["common", "agents/metric", "agents/log", "agents/knowledge"]
+where = ["common", "agents/metric", "agents/log", "agents/trace", "agents/knowledge"]
 
 [tool.setuptools.package-data]
 metric_agent = ["promql.yaml"]
