@@ -6,6 +6,8 @@
   RCA_MCP_URL              카드를 보낼 RCA 서버 (기본 http://127.0.0.1:8105/mcp)
   METRIC_SERVICES          감시할 서비스, 쉼표로 구분 (기본 ts-order-service)
   METRIC_FIXED_PREDICTION  mock 예측 'ts-order-service:10:0.78' (비우면 예측 카드 없음)
+  METRIC_MODEL             PatchTST 체크포인트 경로 (ml/train_metric_forecast.py 출력 metric_patchtst.pt).
+                           주면 고정 확률 대신 모델로 예측. torch 필요: pip install -e ".[ml]"
   METRIC_HOST / METRIC_PORT  기본 0.0.0.0 / 8101
   DATA_DIR                 증거 ID 번호를 남길 곳 (기본 data)
 """
@@ -20,6 +22,7 @@ import anyio
 from pydantic import Field
 
 from aiops_common.envelope import IdGen
+from aiops_common.policy import Policy
 from aiops_common.mcp_util import env_list, every, from_alias
 from aiops_common.rca_client import McpRcaTransport, RcaClient
 from mcp.server.fastmcp import FastMCP
@@ -82,7 +85,13 @@ def build_agent() -> MetricAgent:
         source = FakeMetricSource()
     rca = RcaClient(McpRcaTransport(os.environ.get("RCA_MCP_URL", "http://127.0.0.1:8105/mcp")))
     ids = IdGen("metric", Path(os.environ.get("DATA_DIR", "data")) / "metric_ids.json")
-    return MetricAgent(source, rca, ids=ids, predictor=FixedPredictor(os.environ.get("METRIC_FIXED_PREDICTION", "")))
+    policy = Policy()
+    if model := os.environ.get("METRIC_MODEL"):
+        from .forecast import PatchTSTPredictor          # torch 는 모델을 쓸 때만 import
+        predictor = PatchTSTPredictor(model, source, policy)
+    else:
+        predictor = FixedPredictor(os.environ.get("METRIC_FIXED_PREDICTION", ""))
+    return MetricAgent(source, rca, policy=policy, ids=ids, predictor=predictor)
 
 
 async def main() -> None:
