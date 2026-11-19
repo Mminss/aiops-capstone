@@ -132,6 +132,8 @@ async def main(rca, outcome=1):
         step("닫힌 뒤 — get_incident", {k: inc[k] for k in ("status", "note", "outcome", "closed_at", "evaluation")})
         if inc["actions"][0].get("rolled_back") is not None:
             print(f"   rolled_back={inc['actions'][0]['rolled_back']}")
+        if inc["actions"][0].get("reward") is not None:
+            print(f"   reward={inc['actions'][0]['reward']}   (SPEC 9절, max_level {inc['max_level']} opened_by {inc['opened_by']})")
 
     ok_cause = inc["cause"] == "memory_leak"
     ok_action = bool(inc["actions"]) and inc["actions"][0]["action_id"] in ("A3", "A11")

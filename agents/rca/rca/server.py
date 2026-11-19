@@ -13,9 +13,10 @@ from datetime import datetime, timezone
 from mcp.server.fastmcp import FastMCP
 
 from common.envelope import Envelope, new_res_id, parse_card, reject
-from rca import actuator, clients, gate, pipeline, planner
+from rca import actuator, clients, gate, pipeline, planner, reward
 from rca.incidents import KEEP_SECONDS, Incident, IncidentStore, iso
 from rca.level import LevelJudge
+from rca.planner import load_policy
 
 EVIDENCE_TYPES = {"detection", "prediction", "evidence"}
 NO_RERUN = {"executing", "verifying"}   # 조치가 나간 뒤엔 카드가 더 와도 다시 돌리지 않는다 (검증 결과를 기다림)
@@ -278,7 +279,7 @@ async def _rollback_then_close(inc: Incident, ver: Envelope):
 
 
 def _after_close(inc: Incident, ver: Envelope):
-    """닫힌 뒤 뒤에서: planner.update(reward=outcome) → knowledge.store_evaluation. 실패해도 장애는 닫힌 채로."""
+    """닫힌 뒤 뒤에서: 보상 계산(reward.compute) → planner.update → knowledge.store_evaluation. 실패해도 장애는 닫힌 채로."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:                # 이벤트 루프 밖(동기 테스트)에서는 보내지 않는다
@@ -288,20 +289,37 @@ def _after_close(inc: Incident, ver: Envelope):
     task.add_done_callback(_tasks.discard)
 
 
-def _learn(inc: Incident, action_id: str | None):
-    """점수표 갱신. 1차는 reward = outcome 그대로 (보상 공식은 튜닝 주)."""
+def _reward(inc: Incident, ver: Envelope) -> dict:
+    """보상 공식 (rca/reward.py, SPEC 9절) → {reward, terms}. actions[0].reward 에도 남긴다 (get_incident 에서 보임).
+    계산이 안 되면(policy.yaml 에 reward 절 없음 등) 1차 방식 reward = outcome 으로 대신하고 로그만 남긴다."""
+    action = inc.actions[0] if inc.actions else {}
+    action_id = ver.context.get("action_id") or action.get("action_id")
+    try:
+        r = reward.compute(inc, ver.context, planner.candidate(action_id) if action_id else None, load_policy())
+    except (KeyError, ValueError, TypeError) as e:
+        r = {"reward": float(inc.outcome), "terms": None}
+        print(f"[rca] {inc.incident_id} 보상 계산 실패 ({type(e).__name__}: {e}) — reward=outcome {inc.outcome:+d} 로 대신", flush=True)
+    if inc.actions:
+        inc.actions[0]["reward"] = r
+    return r
+
+
+def _learn(inc: Incident, action_id: str | None, r: dict):
+    """점수표 갱신: planner.update(reward=보상 공식 값). 로그에 항별 값을 같이 찍는다."""
     if inc.cause is None or action_id is None:
         print(f"[rca] {inc.incident_id} 점수표 갱신 안 함 (cause={inc.cause} action_id={action_id})", flush=True)
         return
     try:
-        after = planner.update(inc.cause, inc.level, action_id, reward=float(inc.outcome))
-        print(f"[rca] {inc.incident_id} 점수표 {inc.cause}/L{inc.level}/{action_id} reward={inc.outcome:+d} → {after}", flush=True)
+        after = planner.update(inc.cause, inc.level, action_id, reward=r["reward"])
+        print(f"[rca] {inc.incident_id} 점수표 {inc.cause}/L{inc.level}/{action_id} outcome={inc.outcome:+d} {reward.fmt(r)} → {after}",
+              flush=True)
     except (ValueError, OSError) as e:
         print(f"[rca] {inc.incident_id} 점수표 갱신 실패 ({type(e).__name__}: {e})", flush=True)
 
 
-def evaluation_payload(inc: Incident, ver: Envelope) -> dict:
-    """knowledge.store_evaluation 인자 (SPEC 3절: Knowledge 필수 7 + RCA 추가 + symptom)."""
+def evaluation_payload(inc: Incident, ver: Envelope, reward_value: float | None = None) -> dict:
+    """knowledge.store_evaluation 인자 (SPEC 3절: Knowledge 필수 7 + RCA 추가 + symptom).
+    reward_value = 보상 공식 값(actions[].reward). None 이면 outcome 그대로."""
     ctx = ver.context
     action = inc.actions[0] if inc.actions else {}
     action_id = ctx.get("action_id") or action.get("action_id")
@@ -315,7 +333,8 @@ def evaluation_payload(inc: Incident, ver: Envelope) -> dict:
         "cause": inc.cause, "action_id": action_id, "outcome": inc.outcome,
         "confidence": inc.confidence, "recovery_s": recovery_s,
         "refuted_causes": [r.get("cause") for r in inc.refuted_causes if isinstance(r, dict)],
-        "actions": [{"action_id": action_id, "t0": t0, "outcome": inc.outcome, "reward": inc.outcome,
+        "actions": [{"action_id": action_id, "t0": t0, "outcome": inc.outcome,
+                     "reward": inc.outcome if reward_value is None else reward_value,      # 보상 공식 값 (SPEC 9절)
                      "side_effect": ctx.get("side_effect")}],           # side_effect 는 검증 카드 값 그대로 (목록이든 null 이든)
         "evidence_refs": inc.evidence_refs,
         "version": None, "ground_truth_cause": None,                   # 둘 다 1차엔 모름 (사람 라벨은 이후)
@@ -324,8 +343,9 @@ def evaluation_payload(inc: Incident, ver: Envelope) -> dict:
 
 
 async def _finish(inc: Incident, ver: Envelope):
-    payload = evaluation_payload(inc, ver)
-    _learn(inc, payload["action_id"])
+    r = _reward(inc, ver)
+    payload = evaluation_payload(inc, ver, r["reward"])
+    _learn(inc, payload["action_id"], r)
     res = await clients.acall("knowledge", "store_evaluation", **payload)
     inc.evaluation = res if isinstance(res, dict) else None
     if inc.evaluation is None:

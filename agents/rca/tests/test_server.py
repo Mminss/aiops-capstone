@@ -290,15 +290,23 @@ def test_outcome_plus_one_resolves_and_stores_evaluation(monkeypatch, capsys):
     assert args["symptom"] == query == inc["symptom"] and query
     assert args["recovery_s"] == 95 and args["confidence"] == inc["confidence"] and args["status"] == "resolved"
     assert "resource_shortage" in args["refuted_causes"] and all(isinstance(c, str) for c in args["refuted_causes"])
-    assert args["actions"] == [{"action_id": "A3", "t0": inc["actions"][0]["t0"], "outcome": 1, "reward": 1,
+    # 보상 공식 (SPEC 9절): Δlat (820−210)/820 · ΔSLO 없음 0 · A3 cost 0.2 · disruption 0.3 + side_effect 1개 × 0.2 · 95/120 · 예측으로 열려 L2 → pro 1
+    w = planner.load_policy()["reward"]
+    expect = round(w["w_lat"] * (820 - 210) / 820 - w["w_res"] * 0.2 - w["w_dis"] * 0.5 - w["w_rec"] * 95 / 120 + w["w_pro"] * 1, 4)
+    assert expect == pytest.approx(0.324, abs=1e-3)
+    assert args["actions"] == [{"action_id": "A3", "t0": inc["actions"][0]["t0"], "outcome": 1, "reward": expect,
                                 "side_effect": ["pod 재시작 1회"]}]                 # 검증 카드 값 그대로
+    assert inc["actions"][0]["reward"]["reward"] == expect and inc["actions"][0]["reward"]["terms"]["dis"] == -0.5
     assert {"source", "evidence_id", "usage"} <= set(args["evidence_refs"][0]) and len(args["evidence_refs"]) >= 3
     assert inc["evaluation"] == {"accepted": True, "knowledge_id": "KN-0032"}       # mock 응답
+    assert inc["max_level"] == 2 and inc["opened_by"] == "prediction"
 
-    # 점수표: reward = outcome 그대로. score = (1-α)·0.6 + α·1
+    # 점수표: score = (1-α)·0.6 + α·reward. 로그에 항별 값
     alpha = planner.load_policy()["alpha"]
     assert before == 0.6
-    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * 1, 4)
+    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * expect, 4)
+    out = capsys.readouterr().out
+    assert "점수표 memory_leak/L2/A3 outcome=+1 reward=+0.32 (slo +0.00 lat +0.74 res -0.20 dis -0.50 rec -0.79 pro +1)" in out
 
 
 def test_next_card_after_close_opens_new_incident(monkeypatch, capsys):
@@ -328,8 +336,12 @@ def test_outcome_zero_or_minus_one_escalates_and_closes(monkeypatch, capsys, out
     se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
     assert len(se) == 1 and se[0]["outcome"] == outcome and se[0]["actions"][0]["side_effect"] is None
     assert se[0]["status"] == "escalated"
+    # 보상: 0 → 비용 항만 (음수) · −1 → −1 고정 (SPEC 9절)
+    w = planner.load_policy()["reward"]
+    expect = -1.0 if outcome == -1 else round(-w["w_res"] * 0.2 - w["w_dis"] * 0.3 - w["w_rec"] * 95 / 120, 4)
+    assert se[0]["actions"][0]["reward"] == expect and expect < 0
     alpha = planner.load_policy()["alpha"]
-    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * outcome, 4)
+    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * expect, 4)
 
 
 def test_store_evaluation_failure_keeps_incident_closed(monkeypatch, capsys):
@@ -478,6 +490,16 @@ def _revised_flow(monkeypatch, first, revised, env="1"):
     return res[0]["incident_id"], r1, r2, closed_at, se, ran
 
 
+def formula_reward(outcome, side_effects=0):
+    """verification_card 기본값(p99 820→210, decided_at_s 95, max_wait_s 120, A3 cost 0.2 disruption 0.3, 예측으로 열려 pro 1)의 보상 공식 값."""
+    from rca import planner
+    w = planner.load_policy()["reward"]
+    if outcome == -1:
+        return -1.0
+    cost = -w["w_res"] * 0.2 - w["w_dis"] * min(1.0, 0.3 + side_effects * w["side_effect_penalty"]) - w["w_rec"] * 95 / 120
+    return round(cost, 4) if outcome == 0 else round(cost + w["w_lat"] * (820 - 210) / 820 + w["w_pro"] * 1, 4)
+
+
 def test_revised_minus_one_after_resolved_rolls_back_and_corrects(monkeypatch, capsys):
     """resolved(+1) 로 닫힌 뒤 revised −1: 실행됐으니 롤백 → rolled_back, store_evaluation 같은 incident_id 로 재전송, 점수표 정정."""
     from rca import planner
@@ -492,8 +514,11 @@ def test_revised_minus_one_after_resolved_rolls_back_and_corrects(monkeypatch, c
     assert [s["incident_id"] for s in se] == [inc_id, inc_id]                             # 같은 incident_id 로 두 번 (upsert)
     assert [s["outcome"] for s in se] == [1, -1] and [s["status"] for s in se] == ["resolved", "rolled_back"]
     assert se[1]["resolved_at"] == inc["closed_at"]
+    # 정정 때도 보상 공식으로 다시 계산: 첫 카드 +1 은 식 값, revised −1 은 −1 고정 (SPEC 9절)
+    assert [s["actions"][0]["reward"] for s in se] == [formula_reward(1), -1.0]
+    assert inc["actions"][0]["reward"]["reward"] == -1.0                                 # actions[0].reward 도 정정값으로 덮임
     alpha = planner.load_policy()["alpha"]
-    after_plus = round((1 - alpha) * 0.6 + alpha * 1, 4)
+    after_plus = round((1 - alpha) * 0.6 + alpha * formula_reward(1), 4)
     assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * after_plus + alpha * -1, 4)   # 정정 reward −1 로 한 번 더
 
 
@@ -506,9 +531,13 @@ def test_revised_zero_after_resolved_escalates_with_correction_note(monkeypatch,
     assert inc["closed_at"] is not None and inc["closed_at"] != closed_at
     assert inc["actions"][0]["rolled_back"] is None and not any("--limits=memory=2Gi" in a for a in ran)   # 롤백 없음
     assert [s["outcome"] for s in se] == [1, 0] and se[1]["status"] == "escalated" and se[1]["incident_id"] == inc_id
+    # 정정 0 의 reward 는 공식대로 비용 항만 (음수) — outcome 0 을 그대로 넣지 않는다
+    expect0 = formula_reward(0)
+    assert se[1]["actions"][0]["reward"] == expect0 and expect0 < 0
+    assert inc["actions"][0]["reward"]["reward"] == expect0 and inc["actions"][0]["reward"]["terms"]["lat"] == 0
     alpha = planner.load_policy()["alpha"]
-    after_plus = round((1 - alpha) * 0.6 + alpha * 1, 4)
-    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * after_plus + alpha * 0, 4)
+    after_plus = round((1 - alpha) * 0.6 + alpha * formula_reward(1), 4)
+    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * after_plus + alpha * expect0, 4)
 
 
 def test_revised_plus_one_after_escalated_is_recorded_only(monkeypatch, capsys):
