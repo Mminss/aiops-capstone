@@ -1,0 +1,11 @@
+# grafana/tempo 1.24.4 (Tempo 2.9.0) - 단일 바이너리
+nodeSelector: {role: monitoring}
+resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 2Gi}}
+persistence: {enabled: true, size: 10Gi}
+tempo:
+  retention: 168h
+  receivers:
+    otlp:
+      protocols:
+        grpc: {endpoint: "0.0.0.0:4317"}
+        http: {endpoint: "0.0.0.0:4318"}
