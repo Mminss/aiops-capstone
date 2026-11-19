@@ -13,8 +13,9 @@ RCA가 보낸 요청이 응답을 받는지만 확인한다. 규격은 `docs/SPE
 rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 공용, from common.envelope import ...)
   incidents.py   장애 묶기, incident_id 발급(INC-YYYYMMDD-NNN), 상태, msg_id 중복 제거
   level.py       품질 단계 판정기 (이미 있음, 수정하지 말 것 — 호출만)
-  server.py      RCA MCP 서버 :8105  도구 3개: report_evidence, report_verification, get_incident
-                 장애가 새로 열리거나 단계가 오르면 pipeline.run 을 뒤에서 돌린다 (executing·verifying 중엔 안 돌림)
+  server.py      RCA MCP 서버 :8105  도구 4개: report_evidence, report_verification, get_incident, approve_action
+                 approve_action(incident_id, action_id, decision, approver, note) — awaiting_approval 장애에 사람이 approve|reject (인자만)
+                 장애가 새로 열리거나 단계가 오르면 pipeline.run 을 뒤에서 돌린다 (awaiting_approval·executing·verifying 중엔 안 돌림)
   clients.py     다른 에이전트 도구를 부르는 쪽. 주소는 환경변수(METRIC_MCP_URL …, .env.example), 기본 localhost
   adapters.py    다른 에이전트 응답 읽기 (extra="ignore"). evidence_data()로 data/case/Log 최상위 키 통일
   evidence.py    증거 모으기: 카드 evidence + 도구 6개 (get_burn_rate → log.get_evidence → log.get_k8s_reasons → trace → get_series → search_cases)

@@ -1,5 +1,6 @@
-"""RCA MCP 서버 /mcp (RCA_HOST:RCA_PORT, 기본 127.0.0.1:8105). 도구 3개: report_evidence, report_verification, get_incident.
+"""RCA MCP 서버 /mcp (RCA_HOST:RCA_PORT, 기본 127.0.0.1:8105). 도구 4개: report_evidence, report_verification, get_incident, approve_action.
 별칭 2개: submit_card(= report_evidence), submit_verification(= report_verification).
+approve_action(incident_id, action_id, decision, approver, note) — awaiting_approval 장애의 승인(approve)·거절(reject). 인자만, 봉투 아님.
 
 실행: python -m rca.server
 바인드 주소: 환경변수 RCA_HOST(기본 127.0.0.1 — 공용 서버는 연구실 규칙대로 로컬만, 외부는 SSH 터널) · RCA_PORT(기본 8105).
@@ -19,7 +20,8 @@ from rca.level import LevelJudge
 from rca.planner import load_policy
 
 EVIDENCE_TYPES = {"detection", "prediction", "evidence"}
-NO_RERUN = {"executing", "verifying"}   # 조치가 나간 뒤엔 카드가 더 와도 다시 돌리지 않는다 (검증 결과를 기다림)
+NO_RERUN = {"awaiting_approval", "executing", "verifying"}   # 승인 대기·조치가 나간 뒤엔 카드가 더 와도 다시 돌리지 않는다
+APPROVAL_DECISIONS = {"approve": "executing", "reject": "planned"}   # approve_action decision → 응답에 돌려주는 바로 다음 status
 # 검증 카드 context.outcome → (상태, note). 세 경우 모두 closed_at 을 채운다 (SPEC 2절)
 # −1 은 RCA_EXECUTE=1 이고 조치가 실제로 적용됐고 rollback_command 가 있으면 롤백을 돌린 뒤 rolled_back(실패하면 escalated "롤백 실패")
 OUTCOMES = {1: ("resolved", None),
@@ -365,6 +367,48 @@ def submit_card(card: dict) -> dict:
 def submit_verification(card: dict) -> dict:
     """별칭: report_verification과 같다."""
     return report_verification(card)
+
+
+@mcp.tool()
+def approve_action(incident_id: str, action_id: str, decision: str, approver: str, note: str | None = None) -> dict:
+    """승인 대기(awaiting_approval) 중인 조치에 사람이 답한다. decision ∈ approve · reject. 인자만(봉투 아님).
+    approve → 그 후보를 실행 경로로(가정값 금지·RCA_EXECUTE·dry-run ok 규칙 그대로) → verifying.
+    reject → 그 후보를 빼고 다음 후보부터 다시 게이트 (auto 면 실행, 또 require_approval 이면 다시 대기, 없으면 escalated).
+    응답 {accepted, incident_id, action_id, decision, status}. 모르는 incident → unknown_incident,
+    대기 중이 아니거나 action_id 가 다르면 invalid_envelope(field action_id)."""
+    res = _approve_action(incident_id, action_id, decision, approver, note)
+    tail = f"{res['status']}" if res.get("accepted") else f"REJECTED code={res['error']['code']} field={res['error']['field']}"
+    print(f"[approve] {incident_id} {action_id} {decision} approver={approver} → {tail}", flush=True)
+    return res
+
+
+def _approve_action(incident_id: str, action_id: str, decision: str, approver: str, note: str | None) -> dict:
+    inc = store.incidents.get(incident_id)
+    if inc is None:
+        return reject("unknown_incident", "incident_id", f"no incident '{incident_id}'", None)
+    if decision not in APPROVAL_DECISIONS:
+        return reject("invalid_envelope", "decision", f"decision must be one of {sorted(APPROVAL_DECISIONS)}, got {decision!r}", None)
+    pending = inc.pending_approval
+    if inc.status != "awaiting_approval" or pending is None:
+        return reject("invalid_envelope", "action_id", f"incident is not awaiting approval (status '{inc.status}')", None)
+    if action_id != pending["action_id"]:
+        return reject("invalid_envelope", "action_id", f"pending action is '{pending['action_id']}', got '{action_id}'", None)
+    inc.status = APPROVAL_DECISIONS[decision]      # 바로 바꿔 두 번째 approve_action 이 겹치지 않게. 이어 도는 건 뒤에서
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:                           # 이벤트 루프 밖(동기 테스트) — 응답만
+        return {"accepted": True, "incident_id": incident_id, "action_id": action_id, "decision": decision, "status": inc.status}
+    task = loop.create_task(_run_decision(inc, decision, approver, note))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return {"accepted": True, "incident_id": incident_id, "action_id": action_id, "decision": decision, "status": inc.status}
+
+
+async def _run_decision(inc: Incident, decision: str, approver: str, note: str | None):
+    try:
+        await pipeline.decide(inc, decision, approver=approver, note=note)
+    except Exception as e:              # 이어 도는 파이프라인이 죽어도 서버는 산다
+        pipeline.escalate(inc, f"파이프라인 실패 ({type(e).__name__}: {e})")
 
 
 @mcp.tool()

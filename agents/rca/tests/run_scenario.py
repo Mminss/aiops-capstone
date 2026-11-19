@@ -5,9 +5,13 @@
     python tests/run_scenario.py              # RCA 서버에 HTTP 로 보낸다 (기본 http://localhost:8105/mcp)
     python tests/run_scenario.py --inproc     # RCA 서버 없이 도구 함수를 이 프로세스에서 직접 부른다 (mock 4개는 필요)
     python tests/run_scenario.py --inproc --outcome -1   # 검증 카드 outcome 을 −1 로 (기본 +1)
+    python tests/run_scenario.py --inproc --approve      # A11 이 승인 대기에 걸리면 approve → A11 경로로 끝까지 (기본은 reject → A3)
 
 대본: T+1m Log 예측 카드 → L1 · T+2m Metric 예측 카드 → L2 → (뒤에서 파이프라인) → T+5m Metric 검증 카드(outcome +1)
       → resolved · closed_at · (뒤에서) 점수표 갱신 + knowledge.store_evaluation.
+승인 대기: memory_leak 의 첫 후보 A11 은 schema_changed 를 몰라 require_approval → 파이프라인이 awaiting_approval 에서 멈춘다.
+      대본은 pending_approval 을 찍고 approve_action 을 부른다 — --approve 면 approve(A11 실행 경로), 아니면 reject(다음 후보 A3 auto).
+      (사람이 직접 답하려면 python tests/approve.py INC-… A11 approve|reject)
 끝에 cause == memory_leak, actions[0] ∈ {A3, A11}, status 가 기대값, store_evaluation 응답(evaluation) 있음이면 종료 코드 0.
 기대 status: outcome +1 → resolved · 0 → escalated · −1 → RCA_EXECUTE=1 이고 실제 적용됐으면 rolled_back, 아니면 escalated.
 RCA_EXECUTE=1 이면 (kind 등 진짜 클러스터에서) 조치가 실제로 적용된다 — actions[0].executed 가 찍힌다.
@@ -31,6 +35,7 @@ from mcp.client.streamable_http import streamablehttp_client    # noqa: E402
 from tests.cards import log_prediction, metric_prediction      # noqa: E402
 
 FINAL = {"verifying", "escalated", "resolved", "rolled_back"}
+SETTLED = FINAL | {"awaiting_approval"}                                  # 파이프라인이 멈추는 자리 (승인 대기 포함)
 EXPECTED_STATUS = {1: "resolved", 0: "escalated", -1: "escalated"}      # −1 은 실제 적용됐으면 rolled_back (main 에서 바꿈)
 WAIT_S = 60
 CLOSE_WAIT_S = 15       # 검증 카드 뒤 store_evaluation 까지 (5초 타임아웃 × 재시도 1회 + 여유)
@@ -50,7 +55,7 @@ class Http:
     async def settle(self, incident_id):
         for _ in range(WAIT_S * 2):
             inc = await self.call("get_incident", incident_id=incident_id)
-            if inc["status"] in FINAL:
+            if inc["status"] in SETTLED:
                 return inc
             await asyncio.sleep(0.5)
         return inc
@@ -89,7 +94,7 @@ def step(title, res):
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
-async def main(rca, outcome=1):
+async def main(rca, outcome=1, approve=False):
     tag = int(time.time() * 1000)
     r1 = await rca.call("report_evidence", card=log_prediction(msg_id=f"log-{tag}"))
     step("T+1m Log 예측 카드", r1)
@@ -101,6 +106,18 @@ async def main(rca, outcome=1):
     step("T+2m Metric 예측 카드", r2)
 
     inc = await rca.settle(inc_id)
+    decisions = []
+    while inc["status"] == "awaiting_approval" and inc["pending_approval"]:
+        p = inc["pending_approval"]
+        step("T+3m 승인 대기 — get_incident.pending_approval", p)
+        decision = "approve" if approve else "reject"
+        res = await rca.call("approve_action", incident_id=inc_id, action_id=p["action_id"], decision=decision,
+                             approver="run_scenario", note="--approve" if approve else "--approve 없음 → 다음 후보")
+        step(f"T+3m approve_action {p['action_id']} {decision}", res)
+        decisions.append(f"{p['action_id']} {decision}")
+        if not res.get("accepted"):
+            print("!! approve_action 거절"); return 1
+        inc = await rca.settle(inc_id)
     step("파이프라인 끝 — get_incident", {k: inc[k] for k in ("status", "level", "cause", "confidence", "cause_reason",
                                                             "silent_agents", "note")})
     print("\n   조치 후보(action_plan):")
@@ -108,7 +125,8 @@ async def main(rca, outcome=1):
         print(f"     {a['action_id']:<4} " + (f"제외 — {a['reason']}" if a.get("excluded") else f"score {a['score']}"))
     print("   게이트 판정(gate_decisions):")
     for d in inc["gate_decisions"]:
-        print(f"     {d['action_id']:<4} {d['result']:<17} @{d['gate']} {d['gate_name']:<8} {d['reason']}")
+        who = f"  (승인: {d['approved_by']} @ {d['approved_at']})" if d.get("approved_by") else ""
+        print(f"     {d['action_id']:<4} {d['result']:<17} @{d['gate']} {d['gate_name']:<8} {d['reason']}{who}")
         for c in d["checks"]:
             print(f"          {c['gate']} {c['name']:<8} {c['result']:<17} {c['reason']}")
     print("   actions:")
@@ -155,6 +173,7 @@ async def main(rca, outcome=1):
             how = f"RCA_EXECUTE=1 — 적용됨 ok={ex['ok']}"
         print(f"   execute = {how}")
     print(f"   gate    = " + ", ".join(f"{d['action_id']}→{d['result']}" for d in inc["gate_decisions"]))
+    print(f"   approval= " + (" → ".join(decisions) if decisions else "승인 대기 없음"))
     print(f"   store_evaluation = {inc['evaluation']}  {'OK' if ok_eval else 'FAIL (확인 불가)'}")
     return 0 if ok_cause and ok_action and ok_status and ok_eval else 1
 
@@ -170,4 +189,4 @@ if __name__ == "__main__":
         sys.exit(f"--outcome 은 1, 0, -1 중 하나 (받음: {outcome})")
     args = [a for a in argv if not a.startswith("--")]
     rca = InProc() if "--inproc" in argv else Http(args[0] if args else "http://localhost:8105/mcp")
-    sys.exit(asyncio.run(main(rca, outcome)))
+    sys.exit(asyncio.run(main(rca, outcome, approve="--approve" in argv)))
