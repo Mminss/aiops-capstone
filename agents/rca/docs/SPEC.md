@@ -62,6 +62,22 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 `metric.start_verification` 뒤 `rules/policy.yaml verification_timeout_s`(180초) 안에 검증 카드가 안 오면 `escalated` note `검증 응답 없음` + 닫음
 (store_evaluation은 보내지 않는다).
 
+**정정 카드 (11/19, #12)**: 닫힌 장애에 `context.revised: true` 검증 카드가 오면 Metric의 정정으로 본다.
+
+| revised outcome | 처리 | 응답 note |
+|---|---|---|
+| −1, 조치가 실제 적용됐고(`executed.ok true`) 아직 안 되돌림 + `RCA_EXECUTE=1` + rollback_command | 롤백 실행 → `rolled_back` (실패면 `escalated` "롤백 실패") | `revised (<이전 status> → rolling back)` |
+| −1, 그 밖에 | `escalated` note `정정 — 악화, 수동 롤백 필요` | `revised (<이전> → escalated)` |
+| 0 | `escalated` note `정정 — 조치 효과 없음` | `revised (<이전> → escalated)` |
+| +1 | 기록만 (상태·closed_at 그대로) | `already_closed (…)` |
+
+−1·0 은 `closed_at`을 지금으로 다시 채우고 뒤에서 점수표를 정정 reward로 한 번 더 갱신 + `knowledge.store_evaluation`을 **같은 incident_id**로 다시 보낸다 (Knowledge가 upsert).
+열린(verifying) 장애에 온 `revised: true`는 보통 검증 카드와 같다.
+
+**파이프라인 escalated 의 닫힘 (11/19, #12)**: 원인 없음(L2+)·후보 없음·auto 후보 없음·실행 실패·start_verification 확인 불가·파이프라인 실패로 `escalated`가 되면
+그 자리에서 닫지 않고(사람이 볼 시간) `policy.yaml escalated_close_s`(600초) 뒤 `closed_at`을 채운다 (note 유지, store_evaluation 없음). 그 뒤 같은 서비스 카드는 새 INC.
+그 안에 카드가 와서 파이프라인이 다시 돌면 타이머는 취소. L1 원인 불명(`diagnosing`, "추가 증거 대기")은 타이머 없이 열린 채로 둔다.
+
 ### get_incident(incident_id?: str, service?: str) — 인자만
 ```json
 { "found": true, "incident_id": "INC-20261109-001", "service": "ts-order-service", "status": "diagnosing",
@@ -100,7 +116,7 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 
 **store_evaluation 입력** (Knowledge 필수 7 + RCA 추가 + `symptom`):
 ```json
-{ "incident_id": "INC-20261109-001", "service": "ts-order-service",
+{ "incident_id": "INC-20261109-001", "service": "ts-order-service", "status": "resolved",
   "opened_at": "...", "resolved_at": "...", "cause": "memory_leak", "action_id": "A3", "outcome": 1,
   "confidence": 0.87, "recovery_s": 95, "refuted_causes": ["resource_shortage"],
   "actions": [ { "action_id": "A3", "t0": "...", "outcome": 1, "reward": 1, "side_effect": false } ],
@@ -112,6 +128,7 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 - `symptom`: 진단 때 `knowledge.search_cases`에 보낸 `query` 문장과 **같은 것** (증거 detail을 ` · `로 이은 것). Knowledge가 사례 검색과 평가를 같은 문장으로 잇기 위해.
 - `actions[].side_effect`: 검증 카드 `context.side_effect` 값 그대로 (목록이든 null이든). `actions[].reward`: 1차는 outcome 그대로 (보상 공식은 튜닝 주).
 - `recovery_s`: 검증 카드 `decided_at_s`, 없으면 t0 → closed_at 초. `version`·`ground_truth_cause`: 1차엔 null.
+- `status` (11/19, #12): 보낼 때의 장애 status (`resolved` / `escalated` / `rolled_back`). 정정 카드(2절 revised)로 다시 보낼 때 같은 incident_id 에 바뀐 status·outcome 이 간다.
 타임아웃: 기본 5초, 상한 10초, 1회 재시도. 초과·실패 → None, "확인 불가"로 기록하고 진행.
 
 ## 4. 단계 판정 입력 (level.py)
@@ -165,15 +182,17 @@ Trace는 **이미 `data` 객체·`tr-ev-n` 지속 증가·같은 msg_id 재시�
 | `RCA_NAMESPACE` | `default` | RCA가 돌리는 **모든** kubectl 명령 끝에 `-n <값>`을 붙인다 (현재 한도 읽기·dry-run·실행·롤백). 카탈로그 템플릿에는 쓰지 않는다 |
 | `RCA_EXECUTE` | 없음 | `1`일 때만 실제 적용·롤백. 없으면 dry-run까지 (actions[0].executed null) |
 
-조치 한 번의 순서 (pipeline.run): 게이트 5단계 → 첫 `auto` 후보 → **`RCA_EXECUTE=1`이고 dry-run `ok`가 `True`(진짜 `--dry-run=server` 성공)일 때만** 카탈로그 `execute`를 돌린다.
+조치 한 번의 순서 (pipeline.run): 게이트 5단계 → 첫 `auto` 후보 → **`RCA_EXECUTE=1`이고 가정값이 없고 dry-run `ok`가 `True`(진짜 `--dry-run=server` 성공)일 때만** 카탈로그 `execute`를 돌린다.
 dry-run `ok`가 `None`(kubectl·클러스터 없음)이면 `RCA_EXECUTE=1`이어도 실행하지 않는다. 실행 결과는 `actions[0].executed = {ok, command, output(마지막 줄), at}`.
 실패하면 `escalated` note `실행 실패: …` 이고 `metric.start_verification`은 보내지 않는다. 성공하면 지금처럼 `start_verification` → `verifying`.
+**가정값 금지 (11/19, #12)**: `state.assumed`(replicas·cpu_limit_cores)나 `actions[0].target.assumed`(memory_limit)가 비어 있지 않으면 `RCA_EXECUTE=1`이어도 실행하지 않는다 —
+dry-run까지만, `executed = {ok: null, reason: "가정값 있음 — 실행 안 함: memory_limit"}`. limit이 없는 Deployment가 그 예 (현재 한도를 모르니 되돌릴 값도 모름).
 
 dry-run 명령: 카탈로그 `actions.<id>.dry_run`(있으면 그것, `--dry-run=server` 포함) 아니면 `execute + --dry-run=server`.
 `kubectl rollout restart`(A7)·`rollout pause`(A12)는 `--dry-run` 플래그가 없어 같은 효과의 `kubectl patch … --dry-run=server`를 `dry_run`에 둔다 (`<now>` = dry-run 시각 ISO).
 명령 문자열은 shlex로 쪼개 리스트로 subprocess에 넘긴다 — Windows에서도 `-p '{"spec":…}'`의 JSON이 그대로 간다.
 
-롤백: 카탈로그 `rollback_cmd`를 **실행 때의 target**으로 채워 `actions[0].rollback_command`에 둔다.
+롤백: 카탈로그 `rollback_cmd`를 **실행 때의 target**으로 채워 `actions[0].rollback_command`에 둔다. 채울 값이 `null`이면(한도를 못 읽음) 명령을 만들지 않는다 (`null`, `--limits=memory=None` 같은 명령 없음).
 
 | 조치 | rollback_cmd | 채우는 값 |
 |---|---|---|

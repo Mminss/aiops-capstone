@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from common.envelope import parse_card
 from rca import actuator, pipeline
 from rca.evidence import EvidenceSet
 from rca.planner import load_policy
@@ -229,13 +230,85 @@ def test_execute_skipped_without_env(monkeypatch, capsys):
 
 
 def test_execute_skipped_when_dry_run_not_confirmed(monkeypatch, capsys):
-    """kubectl 이 없어 dry-run ok None → RCA_EXECUTE=1 이어도 실행하지 않고 start_verification 까지만."""
+    """Deployment 는 읽혔지만(가정값 없음) dry-run ok None → RCA_EXECUTE=1 이어도 실행하지 않고 start_verification 까지만."""
     fake_agents(monkeypatch)
+    ran = fake_deployment(monkeypatch)
+    monkeypatch.setattr(actuator, "dry_run", lambda c, t: {"ok": None, "command": "x --dry-run=server", "output": "클러스터 없음", "reason": "클러스터 없음"})
     monkeypatch.setenv("RCA_EXECUTE", "1")
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert inc.status == "verifying" and a["dry_run"]["ok"] is None and a["executed"] is None
-    assert "건너뜀" in capsys.readouterr().out
+    assert a["target"]["assumed"] == [] and kubectl_commands(ran) == []                # get 만, 실제 적용 없음
+    assert "건너뜀 — dry-run 확인 못 함" in capsys.readouterr().out
+
+
+def test_execute_refused_when_any_value_is_assumed(monkeypatch, capsys):
+    """limit 없는 Deployment(snapshot memory_limit None) + RCA_EXECUTE=1 → 가정값(memory_limit)이 있으니 dry-run 까지만.
+    executed 는 {ok None, reason} 로 이유를 남기고, 되돌릴 값을 모르니 rollback_command 도 None."""
+    fake_agents(monkeypatch)
+    ran = fake_deployment(monkeypatch, replicas=2, cpu="2", memory=None)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert inc.status == "verifying" and a["action_id"] == "A3"
+    assert a["dry_run"]["ok"] is True and "가정값: memory_limit" in a["dry_run"]["reason"]   # dry-run 은 통과했지만
+    assert a["executed"] == {"ok": None, "reason": "가정값 있음 — 실행 안 함: memory_limit"}
+    assert a["rollback_command"] is None and a["target"]["current_memory"] is None
+    assert all("--dry-run=server" in c for c in kubectl_commands(ran))                  # 실제 적용 명령 없음
+    assert "execute A3 건너뜀 — 가정값 있음" in capsys.readouterr().out
+
+
+def test_execute_refused_when_replicas_or_cpu_limit_assumed(monkeypatch, capsys):
+    """kubectl 없음 → replicas·cpu_limit_cores·memory_limit 전부 가정값 → 순서대로 reason 에."""
+    fake_agents(monkeypatch)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert a["executed"] == {"ok": None, "reason": "가정값 있음 — 실행 안 함: replicas, cpu_limit_cores, memory_limit"}
+    assert a["rollback_command"] is None
+
+
+# ---- 파이프라인 escalated 는 policy escalated_close_s 뒤 closed_at (note 유지). L1 원인 불명 diagnosing 은 그대로 ----
+def test_escalated_closes_after_timeout_keeping_note(monkeypatch, capsys):
+    fake_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.1})
+    ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
+
+    async def main():
+        inc = await pipeline.run(incident(metric_prediction(evidence=ev17_only)), now=NOW)   # L2 원인 없음 → escalated
+        assert inc.status == "escalated" and inc.is_open and inc.escalate_timer is not None
+        l1 = incident(log_prediction())
+        l1.level = 1
+        await pipeline.run(l1, now=NOW)                                                     # L1 원인 불명 → diagnosing 대기
+        await asyncio.sleep(0.3)
+        return inc, l1
+
+    inc, l1 = asyncio.run(main())
+    assert inc.status == "escalated" and inc.closed_at is not None and inc.escalate_timer is None
+    assert inc.note.startswith("원인 없음")                                                   # note 유지
+    assert l1.status == "diagnosing" and l1.is_open and l1.escalate_timer is None
+    assert "escalated 닫음" in capsys.readouterr().out
+
+
+def test_rerun_cancels_escalated_close_timer(monkeypatch, capsys):
+    """escalated 로 기다리는 동안 새 카드로 파이프라인이 다시 돌면 닫기 타이머는 취소된다."""
+    fake_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.1})
+    ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
+
+    async def main():
+        inc = await pipeline.run(incident(metric_prediction(evidence=ev17_only)), now=NOW)
+        timer = inc.escalate_timer
+        inc.cards += [parse_card(log_prediction())[0], parse_card(metric_prediction(msg_id="met-2"))[0]]
+        await pipeline.run(inc, now=NOW)                                                    # 증거가 갖춰져 verifying
+        await asyncio.sleep(0.3)
+        return inc, timer
+
+    inc, timer = asyncio.run(main())
+    assert timer.cancelled() and inc.escalate_timer is None
+    assert inc.status == "verifying" and inc.is_open
 
 
 def test_execute_failure_escalates(monkeypatch, capsys):

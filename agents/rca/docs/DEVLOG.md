@@ -405,3 +405,53 @@ $ kubectl get deployment … → limit 2Gi · replicas 2 · generation 8 (안 �
 - `deployment_snapshot`은 첫 컨테이너만 본다 (sidecar가 앞에 오는 Deployment면 틀린 한도). 컨테이너 이름을 policy에 두거나 서비스명과 같은 컨테이너를 고르는 건 다음.
 - `data/scoreboard.json` memory_leak/L2/A3 = 0.2531 (반복 실행 흔적). 시연 전 `data/` 정리.
 
+
+## 2026-11-19 (목) — 팀장 리뷰 반영 (#12)
+
+### 시킨 것
+0. 정리: #8 머지로 GitHub가 `rca/execute`를 main 위로 재배치(커밋 ID 바뀜, 내용 같음) → 로컬 `rca/execute`를 `origin/rca/execute`로 옮기고(`git diff` 비어 있음 확인) `rca/reward`를 그 위로 rebase. 푸시 안 함.
+1. **가정값이 있으면 실행 금지** — `target.assumed`(memory_limit)나 `state.assumed`(replicas·cpu_limit_cores)가 비어 있지 않으면 `RCA_EXECUTE=1`이어도 dry-run까지만. `executed = {ok: None, reason: "가정값 있음 — 실행 안 함: memory_limit"}`. 롤백 명령도 None이 들어가면 만들지 않는다.
+2. **닫힌 장애에 `revised: true` 검증 카드** — 실행됐고 −1이면 롤백 → `rolled_back`, 0이면 `escalated` "정정 — 조치 효과 없음", +1이면 기록만. 롤백 뒤 `store_evaluation`을 같은 incident_id로 다시 보내 정정(Knowledge upsert) + 점수표도 정정 reward로.
+3. `evaluation_payload`에 `"status": inc.status`.
+4. 파이프라인 `escalated`(원인 불명 L2+·auto 후보 없음·실행 실패 등)는 `policy.yaml escalated_close_s: 600` 뒤 `closed_at`(note 유지). L1 원인 불명 diagnosing 대기는 그대로.
+
+### 결과
+- 0: `git diff origin/rca/execute rca/execute` 비어 있음 → `branch -f`. `rca/reward`의 작업 트리 변경을 먼저 커밋(`627c281` "rca: 보상 공식 (설계서 R식) — 점수표·store_evaluation에 반영") 후 `rebase --onto origin/rca/execute c3d3b27` — 충돌 없음. 지금 `rca/reward` = `627c281` → `63d33ef`(origin/rca/execute 끝).
+- pytest **176개 통과** (165 → +11: pipeline 4 · server 7. actuator 는 기존 테스트에 None 자리 단언만, 기존 2개는 가정값 경로에 맞춰 수정). 커밋 안 함.
+- mock 4개 + `python tests/run_scenario.py --inproc` (이 PC: kubectl 있음, kind 클러스터는 꺼져 있어 TLS handshake timeout → kubectl마다 15초 타임아웃, 대본 전체 70초):
+```
+── 파이프라인 끝  status verifying · cause memory_leak (0.9) · A11 require_approval · A3 auto
+     3 dry_run  pass  경고로 통과 (kubectl 실행 실패: TimeoutExpired … (가정값: memory_limit))
+   A3 raise_memory_limit dry_run.ok=None parameters={'memory': '1Gi'}
+       executed=None            rollback_command=None        ← 전엔 `--limits=memory=None` 이 들어갔다
+[rca] INC-20261119-001 resolved (outcome +1) · 점수표 memory_leak/L2/A3 reward=+1 → 0.4069 · store_evaluation → KN-0032
+   status = resolved (기대 resolved) OK · execute = dry-run 까지 (RCA_EXECUTE 없음)   (exit 0)
+```
+- 같은 환경에서 `RCA_EXECUTE=1 … --outcome -1` (가정값 금지 경로):
+```
+[rca] INC-20261119-001 execute A3 건너뜀 — 가정값 있음 — 실행 안 함: replicas, cpu_limit_cores, memory_limit
+       executed={'ok': None, 'reason': '가정값 있음 — 실행 안 함: replicas, cpu_limit_cores, memory_limit'}   rollback_command=None
+[rca] INC-20261119-001 escalated (outcome -1): 악화 — 수동 롤백 필요 · 점수표 reward=-1 → -0.0152 · store_evaluation → KN-0032
+   status = escalated (기대 escalated) OK · execute = RCA_EXECUTE=1 — 적용 안 됨(가정값 있음 — …)   (exit 0)
+```
+- mock knowledge 콘솔의 `store_evaluation` 인자에 `"status": "resolved"` / `"status": "escalated"` 가 찍힌다.
+- revised·escalated_close 경로는 kind가 꺼져 있어 테스트(가짜 kubectl)로만 확인. kind 켜고 `--outcome -1` → `rolled_back` 재확인은 다음.
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| 1 | `pipeline.assumed_values(state, target)` = `state.assumed + target.assumed`(순서 유지·중복 제거). `run`의 실행 분기: `RCA_EXECUTE=1` → 가정값 있으면 `executed = {ok: None, reason}` + 로그 "건너뜀" → 아니면 dry-run ok True일 때만 `actuator.execute`. `actuator.fill`이 값 `None`인 자리를 KeyError로 — `rollback_command`가 None을 돌려준다(전엔 `"None"` 문자열로 채워 `--limits=memory=None`). dry-run·execute 템플릿도 None 자리는 "채울 수 없는 자리"로 ok False. 테스트 `test_execute_refused_when_any_value_is_assumed`(limit 없는 Deployment: dry-run ok True인데 executed ok None, rollback None, 실제 적용 kubectl 없음) · `test_execute_refused_when_replicas_or_cpu_limit_assumed` · `test_rollback_command_filled_from_target`에 current_memory None 케이스. 기존 `test_execute_skipped_when_dry_run_not_confirmed`는 fake_deployment + dry_run 가짜(ok None)로 바꿔 가정값 없이 dry-run 미확인만 보게 |
+| 2 | `server._report_verification`: 닫힌 장애 + `context.revised is True` + outcome ∈ {−1, 0} → `_revise`. −1이고 `_rollback_possible`(실행 ok True · rollback_command · 아직 `rolled_back` None · RCA_EXECUTE=1)이면 기존 `_start_rollback` 그대로(→ `_rollback_then_close` → `_finish`), 아니면 `REVISED` 표({0: "정정 — 조치 효과 없음", −1: "정정 — 악화, 수동 롤백 필요"})로 `close` + `_after_close`. `_finish`는 그대로 `planner.update(reward=outcome)` + `store_evaluation`(같은 incident_id) — 두 번째 전송이 정정. +1은 기존 `already_closed` 경로(기록만). 응답 note `revised (resolved → rolling back)` / `revised (resolved → escalated)`. `_rollback_possible`에 `rolled_back is None` 조건 추가(정정 −1이 두 번 와도 두 번 되돌리지 않게). 테스트 5개: `test_revised_minus_one_after_resolved_rolls_back_and_corrects`(rolled_back · store_evaluation 2번 같은 incident_id · status resolved→rolled_back · 점수표 +1 뒤 −1 한 번 더) · `test_revised_zero_…`(escalated 정정 note, 롤백 없음) · `test_revised_plus_one_after_escalated_is_recorded_only`(상태·closed_at 그대로, 재전송 없음) · `test_revised_minus_one_without_execute_env_…` · `test_revised_card_on_open_incident_is_normal_verification` |
+| 3 | `evaluation_payload`에 `"status": inc.status`. 기존 테스트 2개에 `status` 단언 추가. SPEC 3절 payload 예시·설명 |
+| 4 | `policy.yaml escalated_close_s: 600`. `pipeline.escalate(inc, note, pol)`(공개, server의 "파이프라인 실패"도 이걸 씀)이 `inc.escalate_timer`(asyncio.Task)를 걸고, 시간 뒤 `status == escalated and is_open`이면 `close("escalated", note)` — note 유지, store_evaluation 없음. `pipeline.run` 첫머리에서 타이머 취소(새 카드로 다시 도는 경우), `Incident.close`가 두 타이머 모두 취소. `Incident.escalate_timer` 필드 추가. 이벤트 루프 밖이면 타이머 없음(동기 테스트). 테스트: pipeline `test_escalated_closes_after_timeout_keeping_note`(+ L1 diagnosing은 안 닫힘) · `test_rerun_cancels_escalated_close_timer`, server `test_pipeline_escalated_closes_after_timeout_then_new_incident`(닫히기 전 Trace 카드는 붙고, 타임아웃 뒤 Metric 카드는 INC-…-002) · `test_level_1_unknown_cause_does_not_close_after_timeout` |
+
+그 밖에:
+- `run_scenario.py` 요약의 `execute =` 줄: `executed.ok None`이면 "적용 안 됨(이유)"로 — 전엔 `{ok: None}`도 "적용됨 ok=None"으로 찍혔다.
+- README(실제 실행 주의 2줄 · escalated 닫힘 1줄) · SPEC 2절(정정 카드 표, escalated 닫힘) · 8절(가정값 금지, 롤백 None).
+- 바인드 주소: `FastMCP(host="0.0.0.0", port=8105)` 고정 → 환경변수 `RCA_HOST`(기본 127.0.0.1)·`RCA_PORT`(기본 8105), `server.bind()`. 공용 서버는 연구실 규칙대로 127.0.0.1(외부는 SSH 터널), 노트북에서 팀원이 직접 붙을 땐 `RCA_HOST=0.0.0.0`. `.env.example` 2줄, README 1줄, 테스트 3개 (환경변수 없음·빈 값 → 127.0.0.1:8105).
+
+### 남은 것
+- `rca/reward`를 이 변경 위로 다시 rebase 해야 한다 — `evaluation_payload`·`_learn`·`test_server.py`가 양쪽에서 바뀌어 충돌이 날 것 (reward 브랜치의 `reward` 계산이 정정 경로에서도 같은 함수를 타도록 맞출 것).
+- 정정 카드가 `rolled_back`으로 닫힌 장애에 또 −1로 오면 롤백은 안 하고 `escalated` "정정 — 악화, 수동 롤백 필요"로 덮는다 — 이미 되돌린 뒤라 note가 어색함. "이미 롤백됨"으로 구분할지 결정 필요.
+- `escalated_close_s` 동안 `escalated`인 채로 열려 있으므로 그 사이 같은 서비스 카드는 붙기만 하고(단계 안 오르면) 파이프라인은 안 돈다 — 의도한 동작이지만 로그에 escalated 장애에 카드가 쌓이는 걸로 보일 수 있다.
+- kind가 꺼져 있어(TLS handshake timeout) 실제 롤백 경로는 테스트(가짜 kubectl)로만 확인. 켜고 `RCA_EXECUTE=1 --outcome -1` 재확인.

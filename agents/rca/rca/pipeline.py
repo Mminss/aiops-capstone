@@ -9,10 +9,15 @@
            actuator.execute 를 to_thread 로 돌리고 actions[0].executed = {ok, command, output(마지막 줄), at} 에 남긴다.
            실패하면 escalated "실행 실패: …" (start_verification 은 보내지 않는다). RCA_EXECUTE 가 없으면 dry-run 까지 (executed: null).
            dry-run ok 가 None(kubectl·클러스터 없음)이면 RCA_EXECUTE=1 이어도 실행하지 않는다.
+           가정값이 하나라도 있으면(state.assumed: replicas·cpu_limit_cores, target.assumed: memory_limit) RCA_EXECUTE=1 이어도
+           실행하지 않고 executed = {ok: None, reason: "가정값 있음 — 실행 안 함: memory_limit"} 으로 남긴다 (dry-run 까지만).
 롤백 준비: 카탈로그 rollback_cmd 를 실행 때의 target 으로 채워 actions[0].rollback_command 에 둔다 (A3: 실행 전 한도, A1: 원래 replicas).
-           검증 outcome −1 이면 server.report_verification 이 이것을 돌린다.
+           채울 값이 None 이면(현재 한도를 못 읽음) 명령을 만들지 않는다 (null). 검증 outcome −1 이면 server.report_verification 이 이것을 돌린다.
 verifying 뒤에는 policy.yaml verification_timeout_s 안에 검증 카드(server.report_verification)가 와야 한다.
 안 오면 escalated "검증 응답 없음" 으로 닫는다 (incident.verification_timer).
+파이프라인 escalated(원인 없음 L2+·후보 없음·auto 후보 없음·실행 실패·start_verification 확인 불가)는 열린 채로 두되
+policy.yaml escalated_close_s(600초) 뒤 closed_at 을 채운다(note 유지, incident.escalate_timer) — 그 뒤 같은 서비스 카드는 새 INC.
+그 안에 카드가 와서 파이프라인이 다시 돌면 타이머는 취소. L1 원인 불명 diagnosing 대기는 타이머 없이 그대로.
 
 gate.check 는 안에서 kubectl dry-run(subprocess, 최대 15초)을 돌리므로 asyncio.to_thread 로 — 이벤트 루프(다른 카드 수신)를 막지 않는다.
 """
@@ -120,9 +125,22 @@ def execute_enabled() -> bool:
     return os.environ.get("RCA_EXECUTE") == "1"
 
 
-def _escalate(inc: Incident, note: str) -> Incident:
+def assumed_values(state: State, target: dict) -> list[str]:
+    """실행 전 확인: 가정값으로 채운 칸 이름 (state.assumed + target.assumed, 순서 유지·중복 제거). 비어 있어야 실제 실행."""
+    out = []
+    for name in list(state.assumed or []) + list(target.get("assumed") or []):
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def escalate(inc: Incident, note: str, pol: dict | None = None) -> Incident:
+    """escalated 로 두고(닫지는 않음) policy.yaml escalated_close_s 뒤에 닫는 타이머를 건다. server 의 파이프라인 실패 경로도 쓴다."""
     inc.status, inc.note = "escalated", note
     print(f"[rca] {inc.incident_id} escalated: {note}", flush=True)
+    close_s = (pol or load_policy()).get("escalated_close_s")
+    if close_s is not None:
+        _start_escalate_timer(inc, float(close_s))
     return inc
 
 
@@ -134,6 +152,15 @@ async def _verification_timeout(inc: Incident, timeout_s: float):
         print(f"[rca] {inc.incident_id} escalated: 검증 응답 없음 ({timeout_s}초)", flush=True)
 
 
+async def _escalated_close(inc: Incident, close_s: float):
+    """escalated 인 채로 close_s 지나면 closed_at 만 채운다 (note 그대로). 그 사이 상태가 바뀌었으면 아무것도 안 함."""
+    await asyncio.sleep(close_s)
+    inc.escalate_timer = None
+    if inc.status == "escalated" and inc.is_open:
+        inc.close("escalated", inc.note)
+        print(f"[rca] {inc.incident_id} escalated 닫음 ({close_s:g}초 경과): {inc.note}", flush=True)
+
+
 def _start_timer(inc: Incident, timeout_s: float):
     try:
         loop = asyncio.get_running_loop()
@@ -142,9 +169,25 @@ def _start_timer(inc: Incident, timeout_s: float):
     inc.verification_timer = loop.create_task(_verification_timeout(inc, timeout_s))
 
 
+def _start_escalate_timer(inc: Incident, close_s: float):
+    _cancel_escalate_timer(inc)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:                # 이벤트 루프 밖(동기 테스트) — 타이머 없이 escalated 로만
+        return
+    inc.escalate_timer = loop.create_task(_escalated_close(inc, close_s))
+
+
+def _cancel_escalate_timer(inc: Incident):
+    if inc.escalate_timer is not None:
+        inc.escalate_timer.cancel()
+        inc.escalate_timer = None
+
+
 async def run(inc: Incident, now: datetime | None = None) -> Incident:
     now = now or datetime.now(timezone.utc)
     pol = load_policy()
+    _cancel_escalate_timer(inc)         # escalated 로 기다리던 중 새 카드로 다시 도는 경우 — 닫기 타이머 취소
     inc.status, inc.note = "diagnosing", None
     inc.actions, inc.action_plan, inc.gate_decisions = [], [], []
 
@@ -160,12 +203,12 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
             inc.status, inc.note = "diagnosing", "원인 불명 — 추가 증거 대기"
             print(f"[rca] {inc.incident_id} diagnosing 유지: {inc.note} ({result.reason})", flush=True)
             return inc
-        return _escalate(inc, f"원인 없음 ({result.reason})")
+        return escalate(inc, f"원인 없음 ({result.reason})", pol)
 
     plan = planner.plan(result.cause, inc.level)
     inc.action_plan = [c.view() for c in plan.candidates] + [{**e, "excluded": True} for e in plan.excluded]
     if not plan.candidates:
-        return _escalate(inc, f"단계 {inc.level}에서 낼 수 있는 조치 후보 없음")
+        return escalate(inc, f"단계 {inc.level}에서 낼 수 있는 조치 후보 없음", pol)
     inc.status = "planned"
 
     # Deployment 현재 값(replicas·CPU limit·메모리 한도)은 한 바퀴에 kubectl 한 번 — subprocess 라 스레드에서
@@ -183,7 +226,7 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
             break
     if chosen is None:
         summary = "; ".join(f"{d['action_id']} {d['result']}@{d['gate_name']}" for d in inc.gate_decisions)
-        return _escalate(inc, f"auto 후보 없음 ({summary})")
+        return escalate(inc, f"auto 후보 없음 ({summary})", pol)
 
     cand, d, target = chosen
     inc.status = "executing"
@@ -195,15 +238,19 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
               "rollback_command": actuator.rollback_command(cand, target), "rolled_back": None, "verification": None}
     inc.actions = [action]
 
-    # 실제 적용 — RCA_EXECUTE=1 + 게이트 auto + dry-run 이 진짜로 통과(ok True)했을 때만
+    # 실제 적용 — RCA_EXECUTE=1 + 게이트 auto + 가정값 없음 + dry-run 이 진짜로 통과(ok True)했을 때만
     if execute_enabled():
-        if d.dry_run and d.dry_run.get("ok") is True:
+        if assumed := assumed_values(state, target):
+            reason = f"가정값 있음 — 실행 안 함: {', '.join(assumed)}"
+            action["executed"] = {"ok": None, "reason": reason}
+            print(f"[rca] {inc.incident_id} execute {cand.action_id} 건너뜀 — {reason}", flush=True)
+        elif d.dry_run and d.dry_run.get("ok") is True:
             ex = await asyncio.to_thread(actuator.execute, cand, target)
             action["executed"] = execution_view(ex, datetime.now(timezone.utc))
             print(f"[rca] {inc.incident_id} execute {cand.action_id}: ok={ex['ok']} {ex['command']} → {action['executed']['output']}",
                   flush=True)
             if ex["ok"] is not True:
-                return _escalate(inc, f"실행 실패: {ex.get('reason') or action['executed']['output']}")
+                return escalate(inc, f"실행 실패: {ex.get('reason') or action['executed']['output']}", pol)
         else:
             why = (d.dry_run or {}).get("reason", "dry-run 결과 없음")
             print(f"[rca] {inc.incident_id} execute {cand.action_id} 건너뜀 — dry-run 확인 못 함 ({why})", flush=True)
@@ -218,5 +265,5 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
         print(f"[rca] {inc.incident_id} verifying: {cand.action_id} t0={t0} max_wait_s={res.get('max_wait_s')} "
               f"(검증 카드 {timeout_s}초 대기)", flush=True)
     else:
-        _escalate(inc, f"metric.start_verification 확인 불가 ({cand.action_id} dry-run 뒤)")
+        escalate(inc, f"metric.start_verification 확인 불가 ({cand.action_id} dry-run 뒤)", pol)
     return inc

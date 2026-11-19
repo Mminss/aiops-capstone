@@ -155,12 +155,19 @@ def _not_a_raise(target: dict) -> str | None:
 
 
 def fill(template: str, target: dict) -> str:
-    """<name> → target["name"], <current+2> → target["current"] + 2. 없는 자리는 KeyError(자리 이름)."""
+    """<name> → target["name"], <current+2> → target["current"] + 2. 없는 자리·값이 None 인 자리는 KeyError(자리 이름).
+    (None 을 "None" 으로 채우면 `--limits=memory=None` 같은 명령이 되므로 — 롤백 명령은 이 경우 만들지 않는다)"""
+    def value(key: str):
+        v = target.get(key)
+        if v is None:
+            raise KeyError(key)
+        return v
+
     def repl(m: re.Match) -> str:
         expr = m.group(1)
         if plus := re.fullmatch(r"(\w+)\+(\d+)", expr):
-            return str(int(target[plus.group(1)]) + int(plus.group(2)))
-        return str(target[expr])
+            return str(int(value(plus.group(1))) + int(plus.group(2)))
+        return str(value(expr))
     return re.sub(r"<([^<>]+)>", repl, template)
 
 
@@ -241,7 +248,8 @@ def execute(candidate: ActionCandidate, target: dict) -> dict:
 
 
 def rollback_command(candidate: ActionCandidate, target: dict) -> str | None:
-    """카탈로그 rollback_cmd 를 실행 때의 target 으로 채운 것. 없거나(A11 등) 자리를 못 채우면 None."""
+    """카탈로그 rollback_cmd 를 실행 때의 target 으로 채운 것. 없거나(A11 등) 자리를 못 채우면(값이 None 포함) None.
+    A3 에서 현재 한도를 못 읽었으면(current_memory None) 롤백 명령도 없다 — 되돌릴 값을 모르므로."""
     if not candidate.rollback_cmd:
         return None
     try:

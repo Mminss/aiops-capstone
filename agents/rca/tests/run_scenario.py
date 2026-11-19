@@ -143,7 +143,15 @@ async def main(rca, outcome=1):
     print(f"   status  = {inc['status']} (기대 {expected})  {'OK' if ok_status else 'FAIL'}" + (f"  note: {inc['note']}" if inc["note"] else ""))
     if inc["actions"]:
         ex = inc["actions"][0].get("executed")
-        print(f"   execute = {'RCA_EXECUTE=1 — ' + ('적용됨 ok=' + str(ex['ok']) if ex else '적용 안 됨(dry-run 확인 못 함)') if os.environ.get('RCA_EXECUTE') == '1' else 'dry-run 까지 (RCA_EXECUTE 없음)'}")
+        if os.environ.get("RCA_EXECUTE") != "1":
+            how = "dry-run 까지 (RCA_EXECUTE 없음)"
+        elif ex is None:
+            how = "RCA_EXECUTE=1 — 적용 안 됨(dry-run 확인 못 함)"
+        elif ex.get("ok") is None:
+            how = f"RCA_EXECUTE=1 — 적용 안 됨({ex.get('reason') or ex.get('output')})"      # 가정값 있음 등
+        else:
+            how = f"RCA_EXECUTE=1 — 적용됨 ok={ex['ok']}"
+        print(f"   execute = {how}")
     print(f"   gate    = " + ", ".join(f"{d['action_id']}→{d['result']}" for d in inc["gate_decisions"]))
     print(f"   store_evaluation = {inc['evaluation']}  {'OK' if ok_eval else 'FAIL (확인 불가)'}")
     return 0 if ok_cause and ok_action and ok_status and ok_eval else 1

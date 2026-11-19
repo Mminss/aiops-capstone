@@ -21,6 +21,8 @@ def test_fill_templates():
         == "kubectl set resources deployment/svc --limits=memory=1Gi"
     with pytest.raises(KeyError):
         actuator.fill("kubectl delete pod <pod>", {"name": "svc"})
+    with pytest.raises(KeyError):                                                   # 값이 None 인 자리도 못 채움 ("None" 으로 안 채움)
+        actuator.fill("kubectl set resources deployment/<name> --limits=memory=<current_memory>", {"name": "svc", "current_memory": None})
 
 
 def test_dry_run_without_kubectl_returns_none():
@@ -144,6 +146,7 @@ def test_rollback_command_filled_from_target():
         == "kubectl rollout resume deployment/svc"
     assert actuator.rollback_command(cand("A11"), {"name": "svc"}) is None                 # undo 가 곧 롤백 — 없음
     assert actuator.rollback_command(cand("A1", cause="resource_shortage", level=2), {"name": "svc"}) is None   # 자리 못 채움
+    assert actuator.rollback_command(cand("A3"), {"name": "svc", "value": "1Gi", "current_memory": None}) is None   # 현재 한도 모름 → 없음
 
 
 def test_rollback_refused_without_env_and_runs_with_env(monkeypatch):

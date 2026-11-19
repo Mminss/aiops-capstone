@@ -1,9 +1,12 @@
-"""RCA MCP 서버 :8105 /mcp. 도구 3개: report_evidence, report_verification, get_incident.
+"""RCA MCP 서버 /mcp (RCA_HOST:RCA_PORT, 기본 127.0.0.1:8105). 도구 3개: report_evidence, report_verification, get_incident.
 별칭 2개: submit_card(= report_evidence), submit_verification(= report_verification).
 
 실행: python -m rca.server
+바인드 주소: 환경변수 RCA_HOST(기본 127.0.0.1 — 공용 서버는 연구실 규칙대로 로컬만, 외부는 SSH 터널) · RCA_PORT(기본 8105).
+노트북에서 팀원이 직접 붙게 하려면 RCA_HOST=0.0.0.0.
 """
 import asyncio
+import os
 import sys
 from datetime import datetime, timezone
 
@@ -22,8 +25,27 @@ OUTCOMES = {1: ("resolved", None),
             0: ("escalated", "조치 효과 없음 — 사람 확인"),
             -1: ("escalated", "악화 — 수동 롤백 필요")}
 ROLLING_BACK_NOTE = "악화 — 롤백 실행 중"
+# 닫힌 장애에 context.revised: true 검증 카드(Metric 의 정정)가 오면: −1 은 실행됐으면 롤백 → rolled_back, 0 은 escalated 로 다시 닫고
+# store_evaluation 을 같은 incident_id 로 다시 보내 정정(Knowledge 가 upsert) + 점수표도 정정 reward 로 갱신. +1 은 기록만
+REVISED = {0: ("escalated", "정정 — 조치 효과 없음"),
+           -1: ("escalated", "정정 — 악화, 수동 롤백 필요")}
 
-mcp = FastMCP("rca", host="0.0.0.0", port=8105, stateless_http=True)
+DEFAULT_HOST, DEFAULT_PORT = "127.0.0.1", 8105
+
+
+def bind() -> tuple[str, int]:
+    """서버가 붙을 (host, port). 환경변수 RCA_HOST·RCA_PORT, 없거나 비어 있으면 127.0.0.1:8105. RCA_PORT 가 숫자가 아니면 ValueError."""
+    host = os.environ.get("RCA_HOST") or DEFAULT_HOST
+    port_s = os.environ.get("RCA_PORT") or ""
+    try:
+        port = int(port_s) if port_s.strip() else DEFAULT_PORT
+    except ValueError:
+        raise ValueError(f"RCA_PORT 는 포트 번호여야 함 (받음: {port_s!r})") from None
+    return host, port
+
+
+HOST, PORT = bind()
+mcp = FastMCP("rca", host=HOST, port=PORT, stateless_http=True)
 store = IncidentStore()
 judges: dict[str, LevelJudge] = {}      # 서비스마다 하나 (히스테리시스 때문)
 _tasks: set[asyncio.Task] = set()       # 뒤에서 도는 파이프라인 (GC 방지용 참조)
@@ -145,9 +167,8 @@ async def _run_pipeline(inc: Incident):
             await pipeline.run(inc)
             if not inc.rerun or inc.status in NO_RERUN:
                 break
-    except Exception as e:              # 파이프라인이 죽어도 서버는 산다
-        inc.status, inc.note = "escalated", f"파이프라인 실패 ({type(e).__name__}: {e})"
-        print(f"[rca] {inc.incident_id} 파이프라인 실패 ({type(e).__name__}: {e})", flush=True)
+    except Exception as e:              # 파이프라인이 죽어도 서버는 산다 (escalated_close_s 뒤 닫힘)
+        pipeline.escalate(inc, f"파이프라인 실패 ({type(e).__name__}: {e})")
     finally:
         inc.pipeline_running = False
 
@@ -180,8 +201,11 @@ def _report_verification(card: dict) -> dict:
     now = datetime.now(timezone.utc)
     inc.verifications.append(env)
     res = {"accepted": True, "msg_id": new_res_id(now), "reply_to": env.msg_id}
-    if not inc.is_open:                 # 타임아웃 등으로 이미 닫힌 뒤 늦게 온 카드 — 기록만
-        res["note"] = f"already_closed ({inc.status})"
+    if not inc.is_open:
+        if env.context.get("revised") is True and outcome in REVISED:
+            res["note"] = _revise(inc, env, outcome, now)
+        else:                           # 타임아웃 등으로 이미 닫힌 뒤 늦게 온 카드, revised +1 — 기록만
+            res["note"] = f"already_closed ({inc.status})"
     elif outcome == -1 and _rollback_possible(inc):
         _start_rollback(inc, env, outcome)
     else:
@@ -194,12 +218,28 @@ def _report_verification(card: dict) -> dict:
     return res
 
 
+def _revise(inc: Incident, env: Envelope, outcome: int, now: datetime) -> str:
+    """닫힌 장애의 정정(revised: true, outcome −1·0). −1 이고 실행됐고 아직 안 되돌렸으면 롤백(→ rolled_back), 아니면 REVISED 표대로
+    escalated 로 다시 닫는다. 둘 다 뒤에서 점수표 정정 + store_evaluation 재전송(같은 incident_id). 응답 note 를 돌려준다."""
+    before = inc.status
+    print(f"[rca] {inc.incident_id} 정정 카드 (revised, outcome {inc.outcome} → {outcome:+d}, 상태 {before})", flush=True)
+    if outcome == -1 and _rollback_possible(inc):
+        _start_rollback(inc, env, outcome)
+        return f"revised ({before} → rolling back)"
+    status, note = REVISED[outcome]
+    inc.outcome = outcome
+    inc.close(status, note, now)
+    print(f"[rca] {inc.incident_id} {status} (정정 outcome {outcome:+d}): {note}", flush=True)
+    _after_close(inc, env)
+    return f"revised ({before} → {status})"
+
+
 def _rollback_possible(inc: Incident) -> bool:
-    """RCA_EXECUTE=1 + 조치가 실제로 적용됨(executed.ok True) + rollback_command 있음 + 이벤트 루프 안."""
+    """RCA_EXECUTE=1 + 조치가 실제로 적용됨(executed.ok True) + rollback_command 있음 + 아직 안 되돌림 + 이벤트 루프 안."""
     if not pipeline.execute_enabled() or not inc.actions:
         return False
     a = inc.actions[0]
-    if not ((a.get("executed") or {}).get("ok") is True and a.get("rollback_command")):
+    if not ((a.get("executed") or {}).get("ok") is True and a.get("rollback_command")) or a.get("rolled_back") is not None:
         return False
     try:
         asyncio.get_running_loop()
@@ -270,7 +310,7 @@ def evaluation_payload(inc: Incident, ver: Envelope) -> dict:
     if recovery_s is None and t0 and inc.closed_at:
         recovery_s = round((inc.closed_at - datetime.fromisoformat(t0.replace("Z", "+00:00"))).total_seconds(), 1)
     return {
-        "incident_id": inc.incident_id, "service": inc.service,
+        "incident_id": inc.incident_id, "service": inc.service, "status": inc.status,
         "opened_at": iso(inc.opened_at), "resolved_at": iso(inc.closed_at) if inc.closed_at else None,
         "cause": inc.cause, "action_id": action_id, "outcome": inc.outcome,
         "confidence": inc.confidence, "recovery_s": recovery_s,
@@ -325,4 +365,5 @@ def get_incident(incident_id: str | None = None, service: str | None = None) -> 
 if __name__ == "__main__":
     # Windows 콘솔(cp949)에서 로그의 '—' 같은 글자가 UnicodeEncodeError 로 파이프라인을 죽이지 않게
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    print(f"[rca] MCP 서버 http://{HOST}:{PORT}/mcp (RCA_HOST·RCA_PORT 로 바꿈)", flush=True)
     mcp.run(transport="streamable-http")

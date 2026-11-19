@@ -4,6 +4,8 @@ alpha: 0.3              # 점수 갱신 비율: score = (1-α)·score + α·rewa
 cooldown_s: 300         # 같은 서비스에 다음 조치를 내기 전 기다리는 시간
 approval_wait_s: 600    # 사람 승인을 기다리는 최대 시간
 verification_timeout_s: 180   # metric.start_verification 뒤 검증 카드를 기다리는 최대 시간. 넘기면 escalated "검증 응답 없음" + 닫음
+escalated_close_s: 600        # 파이프라인 escalated(원인 불명 L2+·auto 후보 없음·실행 실패 등) 뒤 이만큼 지나면 closed_at 을 채운다 (note 유지)
+                              # → 그 뒤 같은 서비스 카드는 새 INC. L1 원인 불명 diagnosing 대기에는 적용 안 함. null 이면 안 닫음
 
 scoreboard_init:        # 점수표 초기값: main_actions 순서대로 top, top-step, top-2·step …
   top: 1.0
