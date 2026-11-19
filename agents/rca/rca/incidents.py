@@ -37,18 +37,22 @@ class Incident:
     cards: list[Envelope] = field(default_factory=list)
     verifications: list[Envelope] = field(default_factory=list)
     verification_timer: object = field(default=None, repr=False)  # 검증 카드 대기 asyncio.Task (pipeline 이 만들고 close 가 취소)
+    escalate_timer: object = field(default=None, repr=False)      # 파이프라인 escalated 뒤 닫기 asyncio.Task (policy escalated_close_s)
 
     @property
     def is_open(self) -> bool:
         return self.closed_at is None
 
     def close(self, status: str, note: str | None, now: datetime | None = None):
-        """상태를 정하고 closed_at 을 채운다. 닫힌 장애에는 같은 서비스의 다음 카드가 붙지 않는다 (open_for 가 건너뜀)."""
+        """상태를 정하고 closed_at 을 채운다. 닫힌 장애에는 같은 서비스의 다음 카드가 붙지 않는다 (open_for 가 건너뜀).
+        이미 닫힌 장애를 다시 부르면(revised 검증 카드) closed_at 이 지금으로 바뀐다."""
         self.status, self.note = status, note
         self.closed_at = now or datetime.now(timezone.utc)
-        if self.verification_timer is not None:
-            self.verification_timer.cancel()
-            self.verification_timer = None
+        for name in ("verification_timer", "escalate_timer"):
+            timer = getattr(self, name)
+            if timer is not None:
+                timer.cancel()
+                setattr(self, name, None)
 
     def view(self) -> dict:
         return {

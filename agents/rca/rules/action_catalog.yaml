@@ -4,6 +4,11 @@
 # - 내용 출처: RCA 에이전트 설계서 — 3주차 피드백 반영 (9/22) 1장 액션 카탈로그, 3장 원인 규칙표
 # - 1차 구현 6종 + A18(1차 제외)만 상세를 적었다. 나머지 13종은 같은 형식으로 추가한다.
 # - parameters: metric.start_verification 에 보내는 {이름: <자리>}. execute 템플릿과 같은 자리를 같은 값으로 채운다 (없으면 {}).
+# - dry_run: 게이트 3에 돌릴 명령 (선택, --dry-run=server 포함). 없으면 execute + --dry-run=server.
+#   rollout restart·pause 는 kubectl 에 --dry-run 이 없어 같은 효과의 patch 로 확인한다. <now> = dry-run 시각(ISO).
+# - rollback_cmd: 검증 outcome −1 때 RCA가 돌리는 롤백 명령 (선택). 실행 때의 target(<current>=실행 전 replicas,
+#   <current_memory>=실행 전 메모리 한도)으로 채운다. 없으면 자동 롤백 없음 → escalated "수동 롤백 필요". rollback 은 사람용 설명.
+# - 모든 kubectl 명령에는 코드가 `-n <RCA_NAMESPACE>` 를 붙인다 (템플릿에 쓰지 않는다).
 catalog_version: "2026-10-04"
 implemented_first: [A1, A3, A6, A7, A11, A12]
 
@@ -15,6 +20,7 @@ actions:
     reversible: true
     execute: "kubectl scale deployment/<name> --replicas=<current+2>"
     parameters: {replicas: "<current+2>"}
+    rollback_cmd: "kubectl scale deployment/<name> --replicas=<current>"
     effect_sec: [20, 60]
     side_effects: ["DB 커넥션 증가로 풀 고갈 가능", "비용 증가"]
     precondition: "병목이 하위 서비스(DB 등)가 아님 - Trace 확인"
@@ -26,6 +32,7 @@ actions:
     reversible: true
     execute: "kubectl set resources deployment/<name> --limits=memory=<value>"
     parameters: {memory: "<value>"}
+    rollback_cmd: "kubectl set resources deployment/<name> --limits=memory=<current_memory>"
     effect_sec: [30, 300]      # 롤링 교체 시간
     side_effects: ["누수라면 시간만 벌어줌"]
     rollback: "이전 limit으로 재설정"
@@ -45,6 +52,7 @@ actions:
     levels: [3, 4]
     reversible: false
     execute: "kubectl rollout restart deployment/<name>"
+    dry_run: "kubectl patch deployment/<name> -p '{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":\"<now>\"}}}}}' --dry-run=server"
     effect_sec: [30, 300]
     side_effects: ["교체 중 일시적 용량 감소", "원인은 그대로 남음"]
     precondition: "replica 2개 이상, 상태를 저장하지 않는 서비스"
@@ -63,6 +71,8 @@ actions:
     levels: [1, 2, 3]
     reversible: true
     execute: "kubectl rollout pause deployment/<name>"
+    dry_run: "kubectl patch deployment/<name> -p '{\"spec\":{\"paused\":true}}' --dry-run=server"
+    rollback_cmd: "kubectl rollout resume deployment/<name>"
     effect_sec: [0, 5]
     side_effects: ["신구 버전이 섞인 채로 멈춤"]
     rollback: "kubectl rollout resume deployment/<name>"

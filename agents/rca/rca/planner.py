@@ -61,6 +61,16 @@ class ActionCandidate:
         return self.spec.get("execute")
 
     @property
+    def dry_run_template(self) -> str | None:
+        """카탈로그 dry_run — 게이트 3에 돌릴 명령(--dry-run=server 포함). 없으면 execute + --dry-run=server 를 쓴다."""
+        return self.spec.get("dry_run")
+
+    @property
+    def rollback_cmd(self) -> str | None:
+        """카탈로그 rollback_cmd — 검증 outcome −1 때 돌릴 명령 템플릿. 없으면 자동 롤백 없음 (escalated)."""
+        return self.spec.get("rollback_cmd")
+
+    @property
     def parameters(self) -> dict:
         """start_verification 에 보낼 {이름: "<자리>"} 템플릿 (카탈로그 parameters). 없으면 {}."""
         return dict(self.spec.get("parameters") or {})
