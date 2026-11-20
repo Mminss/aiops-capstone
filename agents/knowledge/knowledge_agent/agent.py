@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from aiops_common.envelope import IdGen, evidence, make_card, now_utc
 
 from .models import Incident, KnowledgeRecord
-from .store import KnowledgeStore
+from .store import KnowledgeStore, record_search_text
 
 CAUSES = {
     "resource_shortage", "memory_leak", "deploy_regression", "downstream_dependency",
@@ -27,6 +28,29 @@ CAUSE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "abnormal_traffic": ("트래픽", "요청 급증", "traffic"),
     "config_error": ("설정", "configmap", "config"),
 }
+
+
+class Rejected(ValueError):
+    """잘못된 입력. 서버가 잡아 RCA 명세 2절 거절 모양 {accepted: false, error: {code, field, message}}로 돌려준다."""
+
+    def __init__(self, code: str, field: str, message: str):
+        super().__init__(message)
+        self.code, self.field, self.message = code, field, message
+
+
+def check_time(value: Any, field: str) -> datetime:
+    """ISO 8601 시각. 아니면 store에서 파싱하다 isError로 나가므로 여기서 거절한다."""
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        raise Rejected("invalid_value", field, f"{field} must be ISO 8601 (e.g. 2026-11-09T05:20:00.000Z)") from None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def check_outcome(value: Any, field: str) -> None:
+    # bool은 int라 True in (-1, 0, 1) 이 참이 된다
+    if isinstance(value, bool) or value not in (-1, 0, 1):
+        raise Rejected("invalid_value", field, f"{field} must be -1, 0, or 1")
 
 
 def tokens(text: str) -> set[str]:
@@ -49,12 +73,13 @@ class KnowledgeAgent:
                      msg_id: str | None = None) -> dict[str, Any]:
         started = time.perf_counter()
         if incident_id is not None and not INCIDENT_ID.fullmatch(incident_id):
-            raise ValueError("incident_id must match INC-YYYYMMDD-NNN")
+            raise Rejected("invalid_value", "incident_id", "incident_id must match INC-YYYYMMDD-NNN")
         words = tokens(query)
         causes = query_causes(query)
         ranked: list[tuple[float, Incident, KnowledgeRecord]] = []
         for incident, record in self.store.list_cases():
-            text = f"{incident.symptom} {incident.cause}".lower()
+            # 증상 + 원인 + 정리 자료(템플릿·전조 원문, Trace 호출 관계): 로그 문장으로 온 query도 과거 사례에 닿게
+            text = f"{incident.symptom} {incident.cause} {record_search_text(record.content)}".lower()
             overlap = sum(word in text for word in words)
             cause_hit = incident.cause in causes
             score = overlap * 3 + (6 if cause_hit else 0)
@@ -102,17 +127,41 @@ class KnowledgeAgent:
             evidence=items,
         )
 
+    def reject(self, error: Rejected, service: str | None, msg_id: str | None) -> dict[str, Any]:
+        return {
+            "accepted": False,
+            "msg_id": self.ids.msg_id(service or "unknown"),
+            "reply_to": msg_id,
+            "error": {"code": error.code, "field": error.field, "message": error.message},
+        }
+
     def store_evaluation(self, payload: dict[str, Any]) -> dict[str, Any]:
         required = ("incident_id", "service", "opened_at", "resolved_at", "cause", "action_id", "outcome")
         missing = next((field for field in required if payload.get(field) is None), None)
         if missing:
-            raise ValueError(f"{missing} is required")
+            raise Rejected("missing_field", missing, f"{missing} is required")
         if not INCIDENT_ID.fullmatch(payload["incident_id"]):
-            raise ValueError("incident_id must match INC-YYYYMMDD-NNN")
+            raise Rejected("invalid_value", "incident_id", "incident_id must match INC-YYYYMMDD-NNN")
+        if not payload["service"].strip():
+            raise Rejected("invalid_value", "service", "service must not be empty")
         if payload["cause"] not in CAUSES:
-            raise ValueError("unsupported cause")
-        if payload["outcome"] not in (-1, 0, 1):
-            raise ValueError("outcome must be -1, 0, or 1")
+            raise Rejected("invalid_value", "cause", f"unsupported cause: {payload['cause']}")
+        check_outcome(payload["outcome"], "outcome")
+        opened = check_time(payload["opened_at"], "opened_at")
+        if check_time(payload["resolved_at"], "resolved_at") < opened:
+            raise Rejected("invalid_value", "resolved_at", "resolved_at must not be earlier than opened_at")
+        confidence = payload.get("confidence")
+        if confidence is not None and not 0 <= confidence <= 1:
+            raise Rejected("invalid_value", "confidence", "confidence must be between 0 and 1")
+        unknown = [cause for cause in payload.get("refuted_causes") or [] if cause not in CAUSES]
+        if unknown:
+            raise Rejected("invalid_value", "refuted_causes", f"unsupported cause: {unknown[0]}")
+        for i, action in enumerate(payload.get("actions") or []):
+            if "outcome" in action:
+                check_outcome(action["outcome"], f"actions[{i}].outcome")
+            if action.get("t0") is not None:
+                check_time(action["t0"], f"actions[{i}].t0")
+        # action_id 범위는 아직 안 본다: 명세 1차 6종 vs RCA action_catalog(A18 등) 합의 전
         knowledge_id = self.store.save_evaluation(payload)
         return {
             "accepted": True,
