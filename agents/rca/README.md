@@ -129,3 +129,5 @@ async def send(card):
             res = await s.call_tool("report_evidence", {"card": card})
             return json.loads(res.content[0].text)   # {"accepted": true, "incident_id": ..., "level": ...}
 ```
+
+운영 서버(worker01)에서 띄우고 끄는 순서는 [`docs/서버_운영.md`](docs/서버_운영.md).
