@@ -82,6 +82,14 @@ def test_store_evaluation_rejects_invalid_values(agent, change):
     ({"incident_id": "INC-1"}, "invalid_value", "incident_id"),
     ({"cause": "oom"}, "invalid_value", "cause"),
     ({"outcome": 2}, "invalid_value", "outcome"),
+    ({"opened_at": "어제"}, "invalid_value", "opened_at"),                     # 예전엔 store 파싱에서 isError
+    ({"resolved_at": "2026-11-16T00:59:00.000Z"}, "invalid_value", "resolved_at"),  # opened_at보다 이름
+    ({"service": " "}, "invalid_value", "service"),
+    ({"confidence": 3}, "invalid_value", "confidence"),
+    ({"refuted_causes": ["resource_shortage", "oom"]}, "invalid_value", "refuted_causes"),
+    ({"actions": [{"action_id": "A3", "outcome": 5}]}, "invalid_value", "actions[0].outcome"),
+    ({"actions": [{"action_id": "A3", "outcome": True}]}, "invalid_value", "actions[0].outcome"),  # dict 안은 MCP가 int로 안 바꿈
+    ({"actions": [{"action_id": "A3", "t0": "nope"}]}, "invalid_value", "actions[0].t0"),
 ])
 async def test_store_evaluation_rejects_with_accepted_false(agent, store, change, code, field):
     """잘못된 입력은 isError가 아니라 거절 모양. RCA clients.py가 isError면 헛되이 재시도하고 이유를 잃는다."""
@@ -197,8 +205,8 @@ async def test_collect_saves_four_observations_with_spec_windows(agent, store):
     assert status == {"log_templates": "ok", "log_weak_precursors": "ok", "metric_baseline": "ok", "trace_summary": "ok"}
     args = {f"{a}.{t}": x for a, t, x in peers.calls}
     assert args["log.get_templates"] == {"template_ids": ["T0311"]}
-    assert args["log.get_weak_precursors"]["from"] == "2026-11-17T04:30:00.000Z"   # opened_at − policy baseline.lead_min(30)
-    assert args["log.get_weak_precursors"]["to"] == "2026-11-17T05:00:00.000Z"
+    assert args["log.get_weak_precursors"]["from"] == "2026-11-17T04:45:00.000Z"   # 명세 5절: opened_at − 15분
+    assert args["log.get_weak_precursors"]["to"] == "2026-11-17T05:05:00.000Z"     # resolved_at
     assert args["metric.get_baseline"]["at"] == "2026-11-17T05:00:00.000Z"
     assert (args["trace.get_incident_summary"]["from"], args["trace.get_incident_summary"]["to"]) == (
         "2026-11-17T05:00:00.000Z", "2026-11-17T05:05:00.000Z")
@@ -235,3 +243,51 @@ async def test_mcp_peers_gives_none_when_agent_is_down():
     peers = McpPeers({"log": "http://127.0.0.1:9/mcp"}, timeout_s=1)                 # 아무도 없는 포트
     assert await peers("log", "get_templates", {"template_ids": ["T1"]}) is None
     assert await peers("metric", "get_baseline", {}) is None                          # 주소 없음
+
+
+async def test_collected_observations_feed_next_search(agent, store):
+    """11단계: 정리 자료(템플릿·전조 원문, Trace 호출 관계)가 knowledge_record 에 합쳐지고, 다음 장애의 로그 문장 검색에 걸린다."""
+    case = {**CLOSED, "incident_id": "INC-20261120-001", "service": "ts-payment-service",
+            "cause": "downstream_dependency", "action_id": "A1", "confidence": 0.9, "symptom": "결제 지연"}
+
+    async def peers(agent_name, tool, args):
+        if tool == "get_templates":
+            return {"T0311": "Payment gateway handshake refused <*>"}
+        if tool == "get_weak_precursors":
+            return {"type": "none", "context": {"precursors": [
+                {"template_id": "T0400", "text": "Retrying upstream settlement call <*>", "count": 9,
+                 "baseline": 1.0, "first_seen_at": "2026-11-17T04:52:00.000Z"}]}}
+        if tool == "get_incident_summary":
+            return {"type": "none", "context": {"status": "ok", "data": {
+                "association_status": "unconfirmed",
+                "dependency": [{"caller": "ts-payment-service", "callee": "ts-inside-payment-service",
+                                "call_count": 15, "trace_count": 15, "error_span_count": 4}],
+                "request_path": [{"services": ["ts-payment-service", "ts-inside-payment-service"]}],
+                "representative_trace_ids": [f"t{i}" for i in range(30)]}}}
+        return {"type": "none", "context": {"metrics": []}}
+
+    agent.store_evaluation(case)
+    await Collector(store, peers).collect(case["incident_id"])
+
+    with store.sessions() as session:
+        content = session.scalar(select(KnowledgeRecord).where(KnowledgeRecord.incident_id == case["incident_id"])).content
+    assert content["templates"] == {"T0311": "Payment gateway handshake refused <*>"}
+    assert content["precursors"] == [{"template_id": "T0400", "text": "Retrying upstream settlement call <*>",
+                                      "first_seen_at": "2026-11-17T04:52:00.000Z"}]
+    assert content["trace_summary"]["dependency"][0]["callee"] == "ts-inside-payment-service"
+    assert len(content["trace_summary"]["representative_trace_ids"]) == 5            # 원본은 observation 에, 레코드엔 핵심만
+    assert content["symptom"] == "결제 지연" and content["template_ids"] == ["T0311"]
+
+    # 증상 문장엔 없는 로그 문장으로만 물어도 이 사례가 1위
+    found = agent.search_cases("ts-order-service", "gateway handshake refused 증가")
+    assert found["evidence"][0]["data"]["past_incident_id"] == case["incident_id"]
+    assert found["evidence"][0]["data"]["validation_status"] == "validated"
+
+
+async def test_unavailable_observations_leave_empty_digest(agent, store):
+    agent.store_evaluation({**CLOSED, "evidence_refs": []})
+    await Collector(store, FakePeers(down={"log.get_weak_precursors", "trace.get_incident_summary"})).collect(
+        CLOSED["incident_id"])
+    with store.sessions() as session:
+        content = session.scalar(select(KnowledgeRecord).where(KnowledgeRecord.incident_id == CLOSED["incident_id"])).content
+    assert content["templates"] == {} and content["precursors"] == [] and content["trace_summary"] is None

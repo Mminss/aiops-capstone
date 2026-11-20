@@ -5,12 +5,13 @@ store_evaluation 을 저장한 뒤 서버가 뒤에서 Collector.collect() 를 �
 
   observation_type     부르는 도구                     구간
   log_templates        log.get_templates              사례의 template_ids (없으면 skipped)
-  log_weak_precursors  log.get_weak_precursors        [opened_at − lead, opened_at)  전조라서 장애 직전
+  log_weak_precursors  log.get_weak_precursors        [opened_at − 15분, resolved_at)  명세 5절. first_seen_at 으로 사건 몇 분 전부터 늘었는지 본다
   metric_baseline      metric.get_baseline            at = opened_at (기준 기간·전조 구간은 Metric 이 policy 로 정함)
   trace_summary        trace.get_incident_summary     [opened_at, resolved_at)
 
 value = {"status": "ok" | "unavailable" | "skipped", "args": 보낸 인자, "result": 응답 context (get_templates 는 사전 그대로)}
-lead 는 common/policy.yaml baseline.lead_min (Metric get_baseline 과 같은 값).
+15분 = 사건 종료 후 전조를 찾으려고 opened_at 앞을 거슬러 보는 범위 (lookback). 명세 5절 · 통합 명세 3절 값.
+Log 모델의 예측 horizon(앞으로 몇 분 뒤를 맞히나, 지금 HORIZON_MIN=5)과는 다른 값이다.
 
 공통 규칙: 호출 상한 10초, 1회 재시도, 넘으면 "확인 불가"(unavailable)로 기록하고 다음 것으로 진행.
 """
@@ -24,13 +25,13 @@ from datetime import timedelta
 from typing import Any, Awaitable, Callable
 
 from aiops_common.envelope import to_iso
-from aiops_common.policy import Policy
 
 from .store import KnowledgeStore
 
 log = logging.getLogger("knowledge.peers")
 
 MAX_CALL_S = 10
+LOG_PRECURSOR_LOOKBACK = timedelta(minutes=15)  # 사후 전조 조회 범위: from = opened_at − 15분 (명세 5절). Log 예측 horizon 과 별개
 URL_ENV = {
     "log": ("LOG_MCP_URL", "http://127.0.0.1:8102/mcp"),
     "metric": ("METRIC_MCP_URL", "http://127.0.0.1:8101/mcp"),
@@ -87,10 +88,9 @@ def _result(response: dict[str, Any]) -> Any:
 
 
 class Collector:
-    def __init__(self, store: KnowledgeStore, call: PeerCall, policy: Policy | None = None):
+    def __init__(self, store: KnowledgeStore, call: PeerCall):
         self.store = store
         self.call = call
-        self.policy = policy or Policy()
         self._tasks: set[asyncio.Task] = set()
 
     def start(self, incident_id: str) -> asyncio.Task:
@@ -117,14 +117,13 @@ class Collector:
             log.warning("[knowledge] %s 정리 자료 수집 건너뜀: 저장된 장애 없음", incident_id)
             return {}
         service, opened, resolved = window["service"], window["opened_at"], window["resolved_at"]
-        lead = timedelta(minutes=self.policy["baseline"]["lead_min"])
 
         plan: dict[str, tuple[str, str, dict[str, Any]] | None] = {
             "log_templates": ("log", "get_templates", {"template_ids": window["template_ids"]})
             if window["template_ids"] else None,
             "log_weak_precursors": ("log", "get_weak_precursors", {
                 "service": service, "incident_id": incident_id,
-                "from": to_iso(opened - lead), "to": to_iso(opened),
+                "from": to_iso(opened - LOG_PRECURSOR_LOOKBACK), "to": to_iso(resolved),
             }),
             "metric_baseline": ("metric", "get_baseline", {
                 "service": service, "incident_id": incident_id, "at": to_iso(opened),
