@@ -28,6 +28,7 @@ class Incident:
     cause_reason: str | None = None                              # cause가 None일 때 "원인 불명" | "신뢰도 부족"
     action_plan: list = field(default_factory=list)              # planner 결과: 후보(점수) + 제외(이유)
     gate_decisions: list = field(default_factory=list)           # 후보마다 gate.check 결과
+    pending_approval: dict | None = None                         # awaiting_approval 일 때 {action_id, gate, reason, requested_at, expires_at}
     note: str | None = None                                      # escalated 등일 때 이유 한 줄
     symptom: str | None = None                                   # 진단 때 knowledge.search_cases 에 보낸 query 문장
     evidence_refs: list[dict] = field(default_factory=list)      # 진단에 쓴 증거 [{source, evidence_id, usage, template_id?}]
@@ -40,6 +41,8 @@ class Incident:
     verifications: list[Envelope] = field(default_factory=list)
     verification_timer: object = field(default=None, repr=False)  # 검증 카드 대기 asyncio.Task (pipeline 이 만들고 close 가 취소)
     escalate_timer: object = field(default=None, repr=False)      # 파이프라인 escalated 뒤 닫기 asyncio.Task (policy escalated_close_s)
+    approval_timer: object = field(default=None, repr=False)      # 승인 대기 asyncio.Task (policy approval_wait_s) — 넘기면 다음 후보로
+    approval_ctx: object = field(default=None, repr=False)        # 승인 대기 중 멈춘 파이프라인 자리 (pipeline._Ctx). decide 가 이어 돈다
 
     def __post_init__(self):
         self.max_level = max(self.max_level, self.level)
@@ -58,7 +61,7 @@ class Incident:
         이미 닫힌 장애를 다시 부르면(revised 검증 카드) closed_at 이 지금으로 바뀐다."""
         self.status, self.note = status, note
         self.closed_at = now or datetime.now(timezone.utc)
-        for name in ("verification_timer", "escalate_timer"):
+        for name in ("verification_timer", "escalate_timer", "approval_timer"):
             timer = getattr(self, name)
             if timer is not None:
                 timer.cancel()
@@ -81,6 +84,7 @@ class Incident:
             "actions": self.actions,
             "action_plan": self.action_plan,
             "gate_decisions": self.gate_decisions,
+            "pending_approval": self.pending_approval,
             "note": self.note,
             "symptom": self.symptom,
             "outcome": self.outcome,

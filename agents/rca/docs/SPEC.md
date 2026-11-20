@@ -74,17 +74,56 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 −1·0 은 `closed_at`을 지금으로 다시 채우고 뒤에서 점수표를 정정 reward로 한 번 더 갱신 + `knowledge.store_evaluation`을 **같은 incident_id**로 다시 보낸다 (Knowledge가 upsert).
 열린(verifying) 장애에 온 `revised: true`는 보통 검증 카드와 같다.
 
-**파이프라인 escalated 의 닫힘 (11/19, #12)**: 원인 없음(L2+)·후보 없음·auto 후보 없음·실행 실패·start_verification 확인 불가·파이프라인 실패로 `escalated`가 되면
+**파이프라인 escalated 의 닫힘 (11/19, #12)**: 원인 없음(L2+)·후보 없음·auto 후보 없음·승인 거절/시간 초과 뒤 남은 후보 없음·실행 실패·start_verification 확인 불가·파이프라인 실패로 `escalated`가 되면
 그 자리에서 닫지 않고(사람이 볼 시간) `policy.yaml escalated_close_s`(600초) 뒤 `closed_at`을 채운다 (note 유지, store_evaluation 없음). 그 뒤 같은 서비스 카드는 새 INC.
 그 안에 카드가 와서 파이프라인이 다시 돌면 타이머는 취소. L1 원인 불명(`diagnosing`, "추가 증거 대기")은 타이머 없이 열린 채로 둔다.
+
+### approve_action(incident_id, action_id, decision, approver, note?) — 인자만 (11/19, 승인 대기)
+사람(운영자·시연자)이 부른다. `decision` ∈ `approve` `reject`. 봉투가 아니라 인자만. `awaiting_approval`(아래 **승인 모드** `wait`, 또는 `recommend`에서 auto 후보가 없을 때)에만 받는다.
+```json
+{ "accepted": true, "incident_id": "INC-20261119-001", "action_id": "A11", "decision": "approve", "status": "executing" }
+```
+`status`는 접수 직후 값 — `approve`면 `executing`, `reject`면 `planned`. 이어 도는 결과는 `get_incident`로 (verifying / 다시 awaiting_approval / escalated).
+거절: 모르는 incident → `unknown_incident`(field `incident_id`) · 대기 중이 아니거나(`status != awaiting_approval`) `action_id`가 `pending_approval.action_id`와 다르면
+`invalid_envelope`(field `action_id`) · decision이 둘 중 하나가 아니면 `invalid_envelope`(field `decision`) · `pending_approval.kind`가 `recommendation`이면(recommend 모드에서
+auto 후보가 이미 진행) `invalid_envelope`(field `action_id`, message `A3 진행 중 — A11은 추천만, 승인 대기 아님 (status '…')`). 거절은 상태를 바꾸지 않는다.
+한 번 접수되면 상태가 바로 바뀌므로 겹쳐 온 두 번째 approve_action은 "대기 중 아님"으로 거절된다. 시연 스크립트 `tests/approve.py`.
+접수 뒤 이어 도는 동안(승인 뒤 dry-run 재확인·다음 후보 게이트)은 `pipeline_running` — 그 사이 온 카드는 붙기만 하고(rerun 플래그) 겹쳐 돌지 않는다. 끝이 `verifying`·`awaiting_approval`이면 그대로, `escalated` 등이면 한 바퀴 더.
+
+**승인 모드 (11/20, #20)**: `rules/policy.yaml approval.mode`, 환경변수 `RCA_APPROVAL_MODE`가 있으면 그것이 우선. 모르는 값은 추측하지 않고 파이프라인 실패(`escalated` "파이프라인 실패 (ValueError: …)").
+
+| mode | 후보 순회에서 `require_approval`을 만나면 |
+|---|---|
+| `recommend` (기본) | `pending_approval = {kind: "recommendation", action_id, gate, reason, requested_at, cards_since, last_card_at}`로 **기록만** 하고 다음 후보를 계속 본다. `auto` 후보가 나오면 즉시 실행(승인 대기·타이머 없음 — 추천은 `get_incident`에 그대로 남는다). `auto` 후보가 하나도 없을 때만 첫 `require_approval` 후보로 아래 승인 대기(`kind: "waiting"`) |
+| `wait` | 첫 `require_approval`에서 멈춰 승인 대기 (11/19 동작 그대로) |
+
+6절 대본의 memory_leak(A11 require_approval → A3 auto)은 기본(recommend)에서 **A3 즉시 실행 + A11 추천**, `wait`에서 A11 승인 대기. `run_scenario.py --approve`는 `RCA_APPROVAL_MODE=wait`를 켜고 돈다 (`--inproc`에서. HTTP는 서버 쪽 환경변수).
+
+**awaiting_approval 전이 (파이프라인, `wait` 모드 또는 `recommend`에서 auto 후보 없음)**: 후보를 점수순으로 게이트에 넣다가 **첫 `require_approval`**을 만나면(그 앞에 `auto` 후보가 없을 때) 거기서 멈춘다 —
+`status: awaiting_approval`, `pending_approval = {kind: "waiting", action_id, gate, reason, requested_at, expires_at, cards_since, last_card_at}`, `policy.yaml approval.wait_s`(600초, 옛 키 `approval_wait_s`도 읽힘) 타이머.
+앞에 `auto` 후보가 있으면 그것을 실행하고 승인은 묻지 않는다. `block`·`hold`는 건너뛴다. 대기 중에 온 카드는 붙기만 하고 파이프라인은 다시 돌지 않는다 (단계가 올라도) —
+대신 `pending_approval.cards_since`(대기 시작 뒤 붙은 카드 수)와 `last_card_at`을 카드가 붙을 때마다 올린다 (사람이 급한지 보게. `recommendation`에도 같은 칸).
+
+| 답 | 처리 |
+|---|---|
+| `approve` | 먼저 Deployment snapshot과 **그 후보의 dry-run을 다시 돌린다** (대기 동안 클러스터가 바뀔 수 있으니). 기준은 모드에 따라 — `RCA_EXECUTE=1`이면 새 dry-run이 `ok True`가 아니면(False·None), dry-run 모드면 `ok False`일 때만(None은 게이트 3처럼 경고 통과) 실행하지 않고 reject와 같은 경로(다음 후보), note `승인 뒤 dry-run 실패 (A11: …) — 다음 후보`. `ok True`면 그 후보로 기존 실행 경로 그대로 (8절: 가정값 금지 · `RCA_EXECUTE` · dry-run `ok True` 확인 전부, 새 snapshot·dry-run 기준) → `metric.start_verification` → `verifying`. `gate_decisions`의 그 판정에 `approved_by`·`approved_at`·`rechecked_at`·`recheck_dry_run`(새 dry-run 결과) |
+| `reject` · 시간 초과 | 그 후보를 빼고 **다음 후보부터 다시 게이트 순회** — `auto`면 실행, 또 `require_approval`이면 다시 대기(새 `pending_approval`), 남은 후보가 없으면 `escalated` note `승인 거절/시간 초과 — 남은 후보 없음 (…)` (escalated_close_s 뒤 닫힘) |
+
+시간 초과는 `escalated_close_s`처럼 뒤에서 돈다. 멈춘 자리(증거·원인·후보·state)를 들고 있다가 이어 돌므로 다시 수집·진단하지 않는다 —
+snapshot과 dry-run만 승인 시점에 새로 돈다 (`ok None`은 dry-run 모드면 경고 통과, `RCA_EXECUTE=1`이면 다음 후보 — 클러스터 없는 mock 통합에서도 `--approve`로 A11 경로를 보기 위해).
+대기 시작·approve·reject·timeout은 `data/approvals.jsonl`에 한 줄씩 `{incident_id, action_id, event, approver, note, gate, reason, expires_at, at}`.
+memory_leak의 첫 후보 A11은 `schema_changed`를 몰라 늘 `require_approval` → 6절 대본은 이제 A11 승인 대기에서 멈추고, 답에 따라 A11(approve) 또는 A3(reject) 경로로 간다.
 
 ### get_incident(incident_id?: str, service?: str) — 인자만
 ```json
 { "found": true, "incident_id": "INC-20261109-001", "service": "ts-order-service", "status": "diagnosing",
   "level": 2, "cause": null, "confidence": null, "actions": [], "opened_at": "...", "closed_at": null,
-  "symptom": null, "outcome": null, "evaluation": null }
+  "symptom": null, "outcome": null, "evaluation": null, "pending_approval": null }
 ```
 status 값: `received diagnosing planned awaiting_approval executing verifying resolved rolled_back escalated`
+11/19 추가(승인 대기): `pending_approval`(`awaiting_approval`일 때 `{kind: "waiting", action_id, gate, reason, requested_at, expires_at, cards_since, last_card_at}`,
+recommend 모드에서 추천만 남았으면 `{kind: "recommendation", …(expires_at 없음)}`, 아니면 null — 11/20 `kind`·`cards_since`·`last_card_at`) ·
+`gate_decisions[].approved_by`·`approved_at`(승인된 판정에만) · `actions[].gate`가 `require_approval`이면 사람이 승인해 실행된 조치.
 11/17 추가 필드: `symptom`(진단 때 search_cases에 보낸 query 문장) · `outcome`(검증 카드 값) · `evaluation`(store_evaluation 응답, 확인 불가면 null)
 · `actions[].target`(dry-run에 채운 값. A3면 `{value, current_memory, assumed}`) · `actions[].parameters`(start_verification에 보낸 것).
 11/17 추가(실행 주): `actions[].executed`(실제 적용 결과 `{ok, command, output, at}`, dry-run까지만이면 null) · `actions[].rollback_command`(실행 때 채운 롤백 명령, 없으면 null)
@@ -92,7 +131,7 @@ status 값: `received diagnosing planned awaiting_approval executing verifying r
 11/17 추가(보상): `max_level`(열린 뒤 가장 높았던 단계) · `opened_by`(장애를 연 카드의 type) · `actions[].reward`(`{reward, terms}`, 검증 뒤 채움, 그 전엔 없음). 9절.
 service로 조회하면 열린 장애, 없으면 가장 최근 것.
 
-### 거절 응답 (세 도구 공통)
+### 거절 응답 (네 도구 공통)
 ```json
 { "accepted": false, "msg_id": "rca-res-20261109-052200-1", "reply_to": "met-...",
   "error": { "code": "unknown_field", "field": "severity", "message": "..." } }
@@ -144,6 +183,7 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 
 ## 6. 11/9 통합 대본 (RCA 줄만)
 T+1m Log 예측 카드 → L1, INC 발급 · T+2m Metric 예측 카드 → attached, L2 · T+2m RCA → metric.get_burn_rate, get_series, log.get_evidence · T+2m knowledge.search_cases(query=증상 문장) · T+3m trace.check_action_impact(A3) → 없으면 대체 규칙 · dry-run · metric.start_verification · T+5m report_verification 수신(outcome +1) → **resolved**, closed_at · 뒤에서 점수표 갱신 + knowledge.store_evaluation(symptom = 같은 증상 문장) → get_incident `evaluation`에 응답
+11/19 승인 대기: T+3m 게이트에서 첫 후보 A11이 `require_approval` → **awaiting_approval** (`pending_approval` A11) → 사람이 `approve_action`(A11 approve → A11 dry-run·start_verification, reject → A3 auto) → 그 뒤는 같다. 600초 안에 답이 없으면 reject와 같다.
 
 ## 7. mock 응답 샘플 (fixtures에 넣을 것)
 다른 팀 명세의 샘플 JSON을 그대로 쓴다. 상위 폴더의 `Metric_에이전트_연동명세_v1.pdf`, `Log_에이전트_연동명세_v1.pdf`, Knowledge 명세 5절, Trace 명세 6절(11/6, 상위 폴더에 PDF 있음).

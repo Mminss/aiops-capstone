@@ -61,7 +61,9 @@ python test_rca.py
 6번이 성공했으면 `card = {...}`를 **본인 명세 PDF 5절의 샘플 카드**로 통째로 바꿔 한 번 더 실행.
 통과하면 통합 할 일의 절반은 끝. 거절되면 그게 오늘 맞출 지점 — 출력을 보내 주세요. RCA 쪽이 틀렸을 수도 있습니다.
 
-## 참고 — RCA 도구 3개
+## 참고 — RCA 도구 3개 (+ 사람용 approve_action)
+- memory_leak 대본의 첫 후보 A11은 `require_approval`입니다. 기본(승인 모드 `recommend`)에서는 A11을 추천으로만 남기고(`get_incident.pending_approval.kind: recommendation`) A3가 바로 실행됩니다.
+  서버를 `RCA_APPROVAL_MODE=wait`로 띄우면 A11 승인 대기(`awaiting_approval`)에서 멈춥니다 — `python tests/approve.py INC-… A11 approve|reject`로 답하거나 `run_scenario.py --inproc --approve` 옵션을 쓰세요.
 - `report_evidence(card)` (= `submit_card`) — 카드 보내기. type은 `detection` / `prediction` / `evidence`
 - `report_verification(card)` (= `submit_verification`) — Metric 검증 결과. type `verification`
 - `get_incident(incident_id=...)` 또는 `get_incident(service=...)` — 장애 상태 조회. 봉투 없이 인자만

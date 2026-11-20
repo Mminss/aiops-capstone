@@ -494,3 +494,150 @@ outcome 0이면 이득 항 0, −1이면 −1 고정. `store_evaluation actions[
 - 정정 카드가 `rolled_back`으로 닫힌 장애에 또 −1로 오면 롤백은 안 하고 `escalated` "정정 — 악화, 수동 롤백 필요"로 덮는다 — 이미 되돌린 뒤라 note가 어색함. "이미 롤백됨"으로 구분할지 결정 필요.
 - `escalated_close_s` 동안 `escalated`인 채로 열려 있으므로 그 사이 같은 서비스 카드는 붙기만 하고(단계 안 오르면) 파이프라인은 안 돈다 — 의도한 동작이지만 로그에 escalated 장애에 카드가 쌓이는 걸로 보일 수 있다.
 - kind가 꺼져 있어(TLS handshake timeout) 실제 롤백 경로는 테스트(가짜 kubectl)로만 확인. 켜고 `RCA_EXECUTE=1 --outcome -1` 재확인.
+
+## 2026-11-19 (목) — 승인 대기 흐름 (브랜치 rca/approval, rca/reward 위)
+
+### 시킨 것
+파이프라인이 게이트 결과 `require_approval`인 후보를 건너뛰고 다음 auto 후보로 가던 것을 바꿈:
+1. 후보 순서대로 보다가 **첫 `require_approval`**(그 앞에 auto 후보 없음)에서 멈춰 `awaiting_approval`, `incident.pending_approval = {action_id, gate, reason, requested_at, expires_at}`, `policy.yaml approval_wait_s`(600) 타이머. 앞에 auto 후보가 있으면 지금처럼 그것 실행.
+2. 새 MCP 도구 `approve_action(incident_id, action_id, decision, approver, note=None)` — 인자만. 응답 `{accepted, incident_id, action_id, decision, status}`. 모르는 incident → `unknown_incident`, 대기 중 아님·action_id 다름 → `invalid_envelope`(field `action_id`).
+3. approve → 그 후보로 기존 실행 경로(가정값 금지·RCA_EXECUTE·dry-run ok 전부) → start_verification → verifying. `gate_decisions` 해당 항목에 `approved_by`·`approved_at`.
+4. reject·타임아웃 → 그 후보 빼고 다음 후보부터 다시 게이트 순회 (auto면 실행 / 또 require_approval이면 다시 대기 / 없으면 escalated "승인 거절/시간 초과 — 남은 후보 없음"). 타임아웃은 뒤에서(escalated_close_s처럼).
+5. `NO_RERUN`에 `awaiting_approval`, `get_incident`에 `pending_approval`, 시작·승인·거절·타임아웃을 `data/approvals.jsonl`에 한 줄씩.
+6. `tests/approve.py INC-… A11 approve|reject`(시연용), `run_scenario.py --approve`, 테스트 7종, SPEC 2절·README·DEVLOG. 커밋 안 함.
+
+### 결과
+- pytest **207개 통과** (192 → +15: pipeline 8 · server 7). 기존 테스트는 바뀐 흐름에 맞춰 helper만 손봄 (아래).
+- mock 4개 + `python tests/run_scenario.py --inproc --approve` (이 PC: kubectl 있음, kind 꺼짐 → kubectl마다 15초 타임아웃, dry-run ok None, RCA_EXECUTE 없음 → dry-run 경로). 대본 전체 54초, exit 0:
+```
+[rca] INC-20261119-001 gate A11: require_approval @5 policy — auto_if 불만족: schema_changed 알 수 없음(state에 없음)
+[rca] INC-20261119-001 awaiting_approval: A11 @5 policy — … (600초 안에 approve_action, 넘기면 다음 후보)
+── T+3m 승인 대기 — get_incident.pending_approval
+{ "action_id": "A11", "gate": 5, "reason": "auto_if 불만족: schema_changed …", "requested_at": "…08:39:23.998Z", "expires_at": "…08:49:23.998Z" }
+[approve] INC-20261119-001 A11 approve approver=run_scenario → executing
+[rca] INC-20261119-001 A11 승인 (approver=run_scenario) → 실행 경로
+[rca] INC-20261119-001 verifying: A11 t0=… max_wait_s=120                    ← A3 dry-run 은 돌지 않음 (gate = A11→require_approval 하나)
+     A11  require_approval  @5 policy   …  (승인: run_scenario @ 2026-11-19T08:40:03.602Z)
+[rca] INC-20261119-001 resolved (outcome +1) · 점수표 memory_leak/L2/A11 outcome=+1 reward=+0.38 (… res -0.00 dis -0.30 …) → 0.8152 · store_evaluation → KN-0032
+   actions = ['A11'] OK · status = resolved OK · approval= A11 approve · store_evaluation OK
+```
+  mock knowledge 콘솔의 `store_evaluation` 인자에 `"action_id": "A11"`. `data/approvals.jsonl` 두 줄: `requested`(gate 5, reason, expires_at) → `approve`(approver run_scenario, note "--approve").
+- 같은 환경 `--inproc`(기본 = reject, exit 0): `gate A11: require_approval` → `[approve] … A11 reject → planned` → `A11 승인 거절 (approver=run_scenario) — 다음 후보부터 다시 게이트` → `gate A3: auto` → `verifying: A3` (dry-run ok None, parameters 1Gi 가정값) → `resolved (outcome +1)` → `점수표 memory_leak/L2/A3 reward=+0.36 → 0.0986` → `store_evaluation → KN-0032`. 요약 `actions = ['A3'] OK · approval= A11 reject` — 전과 같은 A3 결과에 승인 거절 한 단계가 끼었다. 재수집 없음 (search_cases 두 번 = L1 바퀴 + L2 바퀴).
+- revised·타임아웃·L3 두 번째 대기·앞선 auto 후보 경로는 테스트(가짜 kubectl, mock fixture, `approval_wait_s` 0.1 monkeypatch)로만.
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| 파이프라인 | `run`을 셋으로 나눔: 수집·진단·후보·snapshot까지는 그대로 → `_gate_from(inc, ctx, start, now)`(후보 `start`부터 게이트, 첫 auto → `_act`, 첫 require_approval → `_await_approval`, 둘 다 없으면 escalated) → `_act`(기존 executing → execute → start_verification → verifying 블록 그대로). 멈춘 자리는 `_Ctx(es, result, candidates, state, snapshot, pol, now, index, chosen)`를 `inc.approval_ctx`에 — 이어 돌 때 다시 수집·진단·snapshot 하지 않는다 (바퀴당 kubectl get 한 번 유지) |
+| 대기 | `_await_approval`: `awaiting_approval` + `pending_approval` + `gate.record_approval("requested")` + `inc.approval_timer`(`_approval_timeout` → `decide(inc, "timeout")`; 타이머 태스크가 자기 자신을 cancel 하지 않게 먼저 `approval_timer = None`). `Incident.close`가 이 타이머도 취소. `run` 첫머리에서 타이머·pending·ctx 비움 |
+| 답 | `pipeline.decide(inc, approve\|reject\|timeout, approver, note, now)`: 타이머 취소 → pending·ctx 비움 → approvals.jsonl 한 줄 → approve면 `gate_decisions`의 그 판정에 `approved_by`·`approved_at` 붙이고 `_act`(t0 = 승인 시각) / 아니면 `status planned` + `_gate_from(index+1)`. 대기 중이 아니면 로그만 하고 무시(기록도 안 함) |
+| 서버 | `approve_action`: 검증(unknown_incident → decision → 대기 중 아님 → action_id 다름, 거절은 상태 안 바꿈) → `inc.status`를 바로 `executing`(approve)/`planned`(reject)로 바꿔 겹친 두 번째 호출이 "대기 중 아님"으로 거절되게 → `_run_decision` 태스크(`_tasks`, 예외는 `pipeline.escalate` "파이프라인 실패"). 응답 status는 이 접수 직후 값. `NO_RERUN`에 `awaiting_approval` — `_start_pipeline`이 "카드만 붙임" 로그, `_run_pipeline`의 rerun 도 안 돈다 |
+| 기록 | `gate.record_approval(incident_id, action_id, event, approver, note, gate, reason, expires_at, now, data_dir)` → `data/approvals.jsonl` `{incident_id, action_id, event, approver, note, gate, reason, expires_at, at}` (없는 칸 null). `gate.DATA_DIR`를 쓰므로 테스트는 conftest의 tmp_path. `gate_decisions.jsonl`에는 안 쓴다(append 전용이라 항목 수정 불가) — 승인 표시는 `get_incident gate_decisions[]`의 그 항목 + approvals.jsonl |
+| 대본 | `run_scenario.py`: `settle`이 `awaiting_approval`에서도 멈추고(`SETTLED`), `pending_approval`을 찍은 뒤 `approve_action`(--approve면 approve, 아니면 reject, approver run_scenario) → 또 대기면 반복. 요약에 `approval=` 줄, 게이트 줄에 `(승인: 누구 @ 언제)`. `tests/approve.py INC-… A11 approve\|reject [--approver] [--note] [URL]` — approve_action 한 번 HTTP 호출, 결과는 `peek.py` |
+| 테스트 | memory_leak 첫 후보 A11이 늘 require_approval이라 기존 A3 경로 테스트가 전부 승인 대기에 걸림 → `test_pipeline.run(inc, decision="reject")`·`settle`, `test_server.drain(decision="reject")`가 대기를 reject로 답해 A3 경로를 그대로 봄 (`decision=None`이면 대기 상태에서 멈춤). 바뀐 단언은 `test_a3_at_max_value_is_blocked_at_gate_3`(note "승인 거절/시간 초과 — 남은 후보 없음 (…)")뿐. 새 테스트: 대기(pending_approval 모양·expires_at 600초·A3 안 봄·approvals requested) · approve(가짜 kubectl + RCA_EXECUTE=1 → `kubectl rollout undo` 실제 실행, rollback_command None, approved_by, start_verification A11, A3 dry-run 안 돎) · approve인데 가정값 → 실행 안 함 · reject → A3 · 타임아웃 0.1초 → A3 · L3 A11 거절 → A7 다시 대기 → A3 · 점수표에서 A3가 앞서면 대기 없이 A3(approvals 비어 있음) · 대기 아닐 때 decide 무시 · 서버: 도구 등록 · get_incident pending_approval · approve → 응답 executing → verifying → +1 resolved(store_evaluation A11) + 겹친 두 번째 approve 거절 · reject → planned → A3(재수집 없음) · 타임아웃 · 대기 중 Trace·L3 카드 → 붙기만(pending 그대로, search_cases 1번) · unknown_incident / action_id 다름 / decision 이상 / verifying 뒤 늦은 approve 거절 |
+
+### 남은 것
+- 승인한 후보의 dry-run 결과와 Deployment snapshot은 **대기 시작 때** 것이다 — 10분 뒤 승인해도 다시 dry-run 하지 않는다 (reject 뒤 다음 후보의 dry-run은 새로 돈다). 승인 시점에 dry-run을 한 번 더 돌릴지 결정 필요.
+- 대기 중 단계가 올라도(L2 → L3) 후보 목록은 대기 시작 때 것이다 (NO_RERUN). 승인 뒤 `inc.level`은 올라간 값으로 start_verification에 간다.
+- `approve_action`의 `approver`는 문자열 그대로 믿는다 — 인증 없음 (1차). 공용 서버는 127.0.0.1 + SSH 터널이라 일단 그대로.
+- `data/scoreboard.json` memory_leak/L2: A11 0.8152 · A3 −0.0152 (반복 실행 흔적 — 이대로면 다음 대본도 A11 먼저). 시연 전 `data/` 정리.
+- CLAUDE.md의 "도구 3개"와 `docs/팀원용_RCA_호출법.md`는 안 고침 (팀원이 부르는 도구는 그대로 3개. approve_action은 사람용).
+- kind가 꺼져 있어(Docker Desktop 일시정지) approve → 실제 `rollout undo`는 테스트(가짜 kubectl)로만. 켜고 `RCA_EXECUTE=1 … --approve` 재확인.
+
+### 추가 (같은 날) — 승인 뒤 dry-run 재확인 · 문서 두 줄
+
+**시킨 것** ① `decide(…, "approve")`가 실행 전에 Deployment snapshot과 그 후보의 dry-run을 다시 돌린다(대기 동안 클러스터가 바뀔 수 있으니). 새 dry-run이 ok True가 아니면 실행하지 않고 reject와 같은 경로(다음 후보), note "승인 뒤 dry-run 실패", `gate_decisions` 항목에 `rechecked_at`과 새 dry-run 결과. ② CLAUDE.md "도구 3개" → 4개 + approve_action 한 줄, `docs/팀원용_RCA_호출법.md`에 A11 승인 대기 안내 한 줄. pytest 전체. 커밋 안 함.
+
+**결과**
+- pytest **210개 통과** (207 → +3: 재확인 실패 → A3 · 재확인 실패 + 남은 후보 없음 → escalated(note에 실패 이유 같이) · kubectl 없음 ok None → 다음 후보. 기존 approve 테스트 2개는 kubectl 호출 순서(대기 dry-run → 승인 뒤 get + dry-run → 실행)와 `recheck_dry_run` 단언으로 수정, 가정값 테스트는 `fake_deployment(replicas=None)`로).
+- 이 PC(kind 꺼짐)에서 `--inproc --approve`: 승인 뒤 재확인 dry-run이 `ok None`(kubectl 타임아웃)이라 **A11을 실행하지 않고 A3로 간다** (exit 0, 대본 ~100초):
+```
+[rca] INC-20261119-001 awaiting_approval: A11 @5 policy — … (600초 안에 approve_action, 넘기면 다음 후보)
+[rca] INC-20261119-001 A11 승인 (approver=run_scenario) 했지만 승인 뒤 dry-run 실패 (A11: kubectl 실행 실패: TimeoutExpired: … rollout undo … --dry-run=server …) — 다음 후보
+[rca] INC-20261119-001 gate A3: auto @5 policy → verifying: A3 → resolved (outcome +1)
+     A11  require_approval  @5 policy   …  (승인: run_scenario @ 2026-11-19T08:50:21.367Z)      ← get_incident 의 note 에 "승인 뒤 dry-run 실패 (A11: …) — 다음 후보"
+   actions = ['A3'] OK · status = resolved OK · approval= A11 approve
+```
+  kind를 켜면 재확인 dry-run이 ok True → A11 경로(오전 결과와 같음). 켜고 `--approve` 재확인은 다음.
+
+**고친 방법** `decide` approve 분기: `approved_by·approved_at` → `ctx.snapshot = deployment_snapshot` 다시 → `ctx.state = build_state` 다시 → `_target` 다시 → `actuator.dry_run` (to_thread) → 항목에 `rechecked_at`·`recheck_dry_run` → `ok is not True`면 `inc.note = "승인 뒤 dry-run 실패 (A11: <reason>) — 다음 후보"` + `status planned` + `_gate_from(index+1)` / True면 `GateDecision(…, dry_run=새 것)`으로 `_act`. 이후 후보(A3)도 새 snapshot·state를 쓴다. `_gate_from`이 `start > 0`에서 escalated로 끝날 때 기존 note(재확인 실패 이유)를 `· ` 뒤에 붙인다. approvals.jsonl에는 approve 한 줄만(재확인 실패는 note·gate_decisions에).
+
+**남은 것**
+- ~~재확인은 "ok True가 아니면"이라 `None`(kubectl·클러스터 없음)도 다음 후보로 간다 — 클러스터 없는 노트북 시연에서 `--approve`로 A11 경로를 볼 수 없다.~~ → 아래 추가 2에서 모드별 기준으로 바꿈.
+- 재확인 실패는 approvals.jsonl에 따로 남기지 않는다 (approve 줄 + note + gate_decisions.recheck_dry_run). 감사 기록으로 따로 줄이 필요한지 결정.
+
+### 추가 2 (같은 날) — 승인 뒤 재확인 기준을 모드에 따라
+
+**시킨 것** `RCA_EXECUTE=1`이면 지금처럼 ok True만, 아니면(dry-run 모드) 대기 때 게이트 3과 같게 ok None도 경고 통과(False만 다음 후보). 이유: 클러스터 없는 mock 통합에서도 `--approve`로 A11 경로를 보여줄 수 있어야 함. 테스트 2개, SPEC·README·DEVLOG 한 줄씩. 커밋 안 함.
+
+**결과**
+- pytest **212개 통과** (210 → +2: `RCA_EXECUTE` 없음 + kubectl 없음 → approve → A11 verifying(executed None, note None, 로그 "dry-run 모드라 경고로 통과") · `RCA_EXECUTE=1` + None → A3(기존 테스트 이름만 바꿈) · dry-run 모드라도 False는 A3).
+- mock 4개 + `--inproc --approve` (kind 꺼짐, RCA_EXECUTE 없음) — **A11 경로로 끝난다** (exit 0):
+```
+[rca] INC-20261119-001 A11 승인 뒤 dry-run 확인 못 함 — dry-run 모드라 경고로 통과 (kubectl 실행 실패: TimeoutExpired: … rollout undo …)
+[rca] INC-20261119-001 A11 승인 (approver=run_scenario) · 승인 뒤 dry-run ok → 실행 경로
+[rca] INC-20261119-001 verifying: A11 t0=… → resolved (outcome +1) · 점수표 memory_leak/L2/A11 reward=+0.38 → 0.6858
+     A11  require_approval  @5 policy   …  (승인: run_scenario @ 2026-11-19T08:55:10.057Z)   executed=None
+   actions = ['A11'] OK · status = resolved OK · approval= A11 approve
+```
+  `RCA_EXECUTE=1`이면 같은 환경에서 None → A3로 간다 (테스트로만 확인, 추가 1의 대본 결과와 같은 모양).
+
+**고친 방법** `decide` approve 분기 한 줄: `failed = ok is not True if execute_enabled() else ok is False`. None이 경고 통과될 때 로그 "승인 뒤 dry-run 확인 못 함 — dry-run 모드라 경고로 통과 (이유)". 실행 경로(`_act`)는 그대로라 `RCA_EXECUTE=1`이 아니면 어차피 아무것도 적용하지 않는다 — 그래서 None을 통과시켜도 안전.
+
+## 2026-11-20 (목) — 팀장 리뷰 반영 (#20, 브랜치 rca/approval) — 승인 모드 recommend·이어 도는 동안 rerun 막기
+
+### 시킨 것
+`git merge origin/main`(CI #21: Python 3.13 matrix + 대본 smoke job) 뒤 PR #20 리뷰 세 가지. 커밋 안 함.
+1. `_run_decision`과 `_approval_timeout`이 `decide`를 도는 동안 `inc.pipeline_running = True`(finally False) — 그 사이 온 카드는 기존 rerun 경로로 막히게. `_approval_timeout`에도 `_run_decision`과 같은 try/except → `pipeline.escalate(inc, "파이프라인 실패 (…)")`.
+2. `rules/policy.yaml`에 `approval: {mode: recommend, wait_s: 600}` (`approval_wait_s`는 `approval.wait_s`로 옮기고 옛 키도 읽히게). 환경변수 `RCA_APPROVAL_MODE`가 우선.
+   - **recommend(기본)**: 후보 순회에서 `require_approval`을 만나면 `pending_approval`에 `kind: "recommendation"`으로 기록만 하고 다음 후보를 계속. auto 후보가 나오면 즉시 실행(대기·타이머 없음). auto 후보가 하나도 없을 때만 지금처럼 `awaiting_approval` + 타이머(`kind: "waiting"`).
+   - **wait**: 11/19 동작 그대로 (첫 `require_approval`에서 멈춤).
+   - recommendation 상태의 `approve_action` → `invalid_envelope`(field `action_id`, "A3 진행 중 — A11은 추천만, 승인 대기 아님"). `get_incident.pending_approval`에 `kind`.
+   - `run_scenario.py --approve`는 `RCA_APPROVAL_MODE=wait`로 돌게, CI scenario job 둘째 step에 `env: RCA_APPROVAL_MODE: wait`.
+3. `pending_approval`에 `cards_since`(대기 시작 뒤 붙은 카드 수)·`last_card_at` — 카드가 붙을 때마다 server가 올림.
+테스트 갱신(기본 대본은 A3 즉시 + kind recommendation / wait 모드 테스트는 `RCA_APPROVAL_MODE=wait` monkeypatch), SPEC 2절·README·DEVLOG.
+
+### 결과
+- `git merge origin/main` — 충돌 없음 (`.github/workflows/test.yml`만 들어옴).
+- pytest **222개 통과** (213 → +9: pipeline 6 · planner 1 · server 2). 기존 wait 흐름 테스트 17개(pipeline 10 · server 6 · `_recheck_flow`)는 `wait_mode` fixture(conftest, `monkeypatch.setenv("RCA_APPROVAL_MODE", "wait")`)만 붙여 결과 그대로.
+- mock 4개 + `python tests/run_scenario.py --inproc` (기본 recommend, kind 꺼짐 → kubectl 15초 타임아웃, dry-run ok None) — **승인 대기 없이 A3 즉시**, exit 0:
+```
+[rca] INC-20261120-001 gate A11: require_approval @5 policy — auto_if 불만족: schema_changed 알 수 없음(state에 없음)
+[rca] INC-20261120-001 추천만 기록: A11 @5 policy — … (승인 대기 없음, 다음 후보)
+[rca] INC-20261120-001 gate A3: auto @5 policy — auto_if 전부 만족: reversible=True, min_confidence=0.8
+[rca] INC-20261120-001 verifying: A3 t0=2026-11-20T04:18:31.437Z max_wait_s=120
+── 추천만 기록 (recommend 모드, 승인 대기 없음) — get_incident.pending_approval
+{ "kind": "recommendation", "action_id": "A11", "gate": 5, "reason": "auto_if 불만족: schema_changed …",
+  "requested_at": "2026-11-20T04:18:31.437Z", "cards_since": 0, "last_card_at": null }
+[rca] INC-20261120-001 resolved (outcome +1) · 점수표 memory_leak/L2/A3 reward=+0.36 → 0.2339 · store_evaluation → KN-0032
+   actions = ['A3'] OK · status = resolved OK · gate = A11→require_approval, A3→auto
+   approval= 승인 대기 없음 — A11 추천만 (recommend 모드) · store_evaluation OK
+```
+- 같은 환경 `RCA_APPROVAL_MODE=wait python tests/run_scenario.py --inproc --approve` (= CI 둘째 step) — 11/19 추가 2와 같은 A11 경로, exit 0:
+```
+[rca] INC-20261120-001 awaiting_approval: A11 @5 policy — … (600초 안에 approve_action, 넘기면 다음 후보)
+── T+3m 승인 대기 — get_incident.pending_approval
+{ "kind": "waiting", "action_id": "A11", "gate": 5, "reason": "…", "requested_at": "…04:19:44.803Z",
+  "cards_since": 0, "last_card_at": null, "expires_at": "…04:29:44.803Z" }
+[approve] INC-20261120-001 A11 approve approver=run_scenario → executing
+[rca] INC-20261120-001 A11 승인 뒤 dry-run 확인 못 함 — dry-run 모드라 경고로 통과 (kubectl … TimeoutExpired …)
+[rca] INC-20261120-001 A11 승인 (approver=run_scenario) · 승인 뒤 dry-run ok → 실행 경로 → verifying: A11 → resolved (outcome +1)
+   actions = ['A11'] OK · status = resolved OK · approval= A11 approve
+```
+  `--approve` 없이 `RCA_APPROVAL_MODE` 도 없으면(기본) 위 recommend 결과. 옵션이 모드를 켠다 (`--inproc` 에서. HTTP 는 서버 쪽 환경변수 — 대본이 한 줄 경고).
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| ① rerun 막기 | server에 `_guarded(inc, first)`: `pipeline_running = True` → `rerun = False` → `await first()` → `while inc.rerun and status not in NO_RERUN: pipeline.run` → except `escalate("파이프라인 실패")` → finally `pipeline_running = False`. `_run_pipeline`은 `first = pipeline.run`, `_run_decision`은 `first = pipeline.decide` — 둘이 같은 경로. `approve_action`이 태스크를 만들기 **전에** `pipeline_running = True`(reject는 status `planned`라 NO_RERUN이 아니어서, 태스크가 돌기 전 창에 카드가 오면 새 run이 떴을 것). `pipeline._approval_timeout`은 `pipeline_running = True` + try/except `escalate(…)` + finally — server를 모르므로 rerun 한 바퀴 더는 안 함(카드는 붙어 있고, 끝이 escalated면 다음 카드가 새로 돌린다) |
+| ② 모드 | `pipeline.approval_settings(pol) → (mode, wait_s)`: `RCA_APPROVAL_MODE` → `approval.mode` → 기본 recommend. 모르는 값 ValueError(추측 안 함 → run이 죽어 escalated "파이프라인 실패 (ValueError: …)"). `wait_s`는 `approval.wait_s`, 없으면 옛 `approval_wait_s`. `planner.load_policy`도 `approval` 절을 기본값과 합치고 옛 키를 `approval.wait_s`로 옮긴다(둘 다 있으면 새 키). `_gate_from`: `require_approval`에서 wait면 `_await_approval`, recommend면 첫 것만 `_recommend`(pending_approval kind recommendation + 로그 "추천만 기록") 하고 계속 → auto가 나오면 `_act`, 순회가 끝났는데 추천이 있으면 그 후보로 `_await_approval`(kind waiting, 타이머). `pending_approval` 모양은 `_pending(kind, …)` 하나에서 — waiting만 `expires_at` 추가 |
+| ② 서버 | `_approve_action`: `pending.kind == "recommendation"`이면 상태 확인보다 먼저 `invalid_envelope`(field action_id, "A3 진행 중 — A11은 추천만, 승인 대기 아님 (status '…')"). `decide`는 approval_ctx가 없어 어차피 무시하지만 응답을 분명히 |
+| ③ 카드 수 | `_report_evidence`에서 attached이고 `pending_approval`이 있으면 `cards_since += 1`, `last_card_at = now`. recommendation에도 같은 칸(진행 중인 A3 뒤로 카드가 얼마나 왔는지) |
+| 대본·CI | `run_scenario.py`: `--approve`면 `os.environ["RCA_APPROVAL_MODE"] = "wait"`(HTTP면 경고 한 줄), recommend면 `pending_approval` 추천을 한 단계로 찍고 요약 `approval= 승인 대기 없음 — A11 추천만`. `test.yml` scenario 둘째 step `env: RCA_APPROVAL_MODE: wait`. `.env.example`에 `RCA_APPROVAL_MODE=recommend` |
+| 테스트 | conftest가 `RCA_APPROVAL_MODE`를 지우고(기본 recommend) `wait_mode` fixture 제공. 새 테스트: recommend 기본(A3 즉시·pending kind recommendation·타이머/approvals 없음) · recommend인데 auto 없음(A3 max 한도 block) → A11 waiting · policy 파일 mode wait / env가 이김 · `approval_settings` 검증·옛 키 · 모르는 모드 ValueError · 타임아웃 경로 예외 → escalated "파이프라인 실패 (RuntimeError: boom)" + pipeline_running True/False · planner 옛 키 파일 · server: recommend에서 approve_action 거절 메시지 · reject 이어 도는 중(가짜 dry-run 0.3초 sleep) L3 카드 → `rerun` True·`pipeline.run` 추가 0·start_verification 1번·끝 verifying L3 · 대기 중 카드 2장 → `cards_since 2`·`last_card_at` |
+
+### 남은 것
+- recommend 모드에서 추천(A11)은 `get_incident`에만 남는다 — approvals.jsonl에는 안 쓴다(사람이 답할 것이 없으니). 감사 기록으로 `recommended` 줄이 필요한지 결정.
+- `_approval_timeout` 경로는 이어 도는 동안 온 카드로 한 바퀴 더 돌지 않는다(server의 rerun 루프는 `_guarded`에만). 끝이 verifying/awaiting이면 어차피 안 돌고, escalated면 다음 카드가 새로 돌린다 — 타이머를 server 쪽으로 옮길지는 다음.
+- HTTP 모드 `--approve`는 서버가 wait 모드여야 한다. 팀 공용 서버 기본은 recommend(policy.yaml) — 시연에서 승인 대기를 보여주려면 `RCA_APPROVAL_MODE=wait python -m rca.server`.
+- kind 꺼짐 → 승인 뒤 재확인 dry-run ok None(경고 통과). 켜고 `RCA_EXECUTE=1 … --approve` 재확인은 그대로 남음.
