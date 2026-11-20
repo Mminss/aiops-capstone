@@ -1,6 +1,8 @@
 """RCA MCP 서버 /mcp (RCA_HOST:RCA_PORT, 기본 127.0.0.1:8105). 도구 4개: report_evidence, report_verification, get_incident, approve_action.
 별칭 2개: submit_card(= report_evidence), submit_verification(= report_verification).
 approve_action(incident_id, action_id, decision, approver, note) — awaiting_approval 장애의 승인(approve)·거절(reject). 인자만, 봉투 아님.
+승인 모드는 policy.yaml approval.mode (환경변수 RCA_APPROVAL_MODE 우선): recommend(기본) 는 require_approval 후보를 추천(pending_approval
+kind "recommendation")으로만 남기고 auto 후보를 바로 실행 — 그 상태의 approve_action 은 거절. wait 는 첫 require_approval 에서 승인 대기.
 
 실행: python -m rca.server
 바인드 주소: 환경변수 RCA_HOST(기본 127.0.0.1 — 공용 서버는 연구실 규칙대로 로컬만, 외부는 SSH 터널) · RCA_PORT(기본 8105).
@@ -21,6 +23,8 @@ from rca.planner import load_policy
 
 EVIDENCE_TYPES = {"detection", "prediction", "evidence"}
 NO_RERUN = {"awaiting_approval", "executing", "verifying"}   # 승인 대기·조치가 나간 뒤엔 카드가 더 와도 다시 돌리지 않는다
+# pipeline.run 과 pipeline.decide(approve_action 뒤·타임아웃 뒤)가 도는 동안은 inc.pipeline_running — 그 사이 온 카드는 rerun 플래그로 막고
+# 끝난 뒤(상태가 NO_RERUN 이 아니면) 한 바퀴 더. 겹쳐 돌지 않는다
 APPROVAL_DECISIONS = {"approve": "executing", "reject": "planned"}   # approve_action decision → 응답에 돌려주는 바로 다음 status
 # 검증 카드 context.outcome → (상태, note). 세 경우 모두 closed_at 을 채운다 (SPEC 2절)
 # −1 은 RCA_EXECUTE=1 이고 조치가 실제로 적용됐고 rollback_command 가 있으면 롤백을 돌린 뒤 rolled_back(실패하면 escalated "롤백 실패")
@@ -138,6 +142,9 @@ def _report_evidence(card: dict) -> dict:
         inc, attached = hit
         res |= {"incident_id": inc.incident_id, "service": env.service, "level": inc.level,
                 "attached": attached}
+        if attached and inc.pending_approval is not None:   # 승인 대기(또는 추천 기록) 뒤 붙은 카드 수·시각 — 사람이 급한지 보게
+            inc.pending_approval["cards_since"] = inc.pending_approval.get("cards_since", 0) + 1
+            inc.pending_approval["last_card_at"] = iso(now)
         if not attached or inc.level > prev_level:      # 새로 열렸거나 단계가 올랐을 때만
             _start_pipeline(inc)
     store.seen_msg[env.msg_id] = res
@@ -164,12 +171,19 @@ def _start_pipeline(inc: Incident):
 
 
 async def _run_pipeline(inc: Incident):
+    await _guarded(inc, lambda: pipeline.run(inc))
+
+
+async def _guarded(inc: Incident, first):
+    """first() 를 돌리고, 도는 동안 카드가 와서 rerun 이 섰으면(끝 상태가 NO_RERUN 이 아닐 때) pipeline.run 을 한 바퀴 더.
+    도는 내내 inc.pipeline_running = True — _start_pipeline 이 겹쳐 띄우지 않는다. 예외는 escalated "파이프라인 실패" (서버는 산다)."""
+    inc.pipeline_running = True
     try:
-        while True:
+        inc.rerun = False
+        await first()
+        while inc.rerun and inc.status not in NO_RERUN:
             inc.rerun = False
             await pipeline.run(inc)
-            if not inc.rerun or inc.status in NO_RERUN:
-                break
     except Exception as e:              # 파이프라인이 죽어도 서버는 산다 (escalated_close_s 뒤 닫힘)
         pipeline.escalate(inc, f"파이프라인 실패 ({type(e).__name__}: {e})")
     finally:
@@ -375,7 +389,8 @@ def approve_action(incident_id: str, action_id: str, decision: str, approver: st
     approve → 그 후보를 실행 경로로(가정값 금지·RCA_EXECUTE·dry-run ok 규칙 그대로) → verifying.
     reject → 그 후보를 빼고 다음 후보부터 다시 게이트 (auto 면 실행, 또 require_approval 이면 다시 대기, 없으면 escalated).
     응답 {accepted, incident_id, action_id, decision, status}. 모르는 incident → unknown_incident,
-    대기 중이 아니거나 action_id 가 다르면 invalid_envelope(field action_id)."""
+    대기 중이 아니거나 action_id 가 다르면 invalid_envelope(field action_id).
+    recommend 모드에서 추천만 남은 장애(pending_approval.kind recommendation — auto 후보가 이미 진행)는 "추천만, 승인 대기 아님" 으로 거절."""
     res = _approve_action(incident_id, action_id, decision, approver, note)
     tail = f"{res['status']}" if res.get("accepted") else f"REJECTED code={res['error']['code']} field={res['error']['field']}"
     print(f"[approve] {incident_id} {action_id} {decision} approver={approver} → {tail}", flush=True)
@@ -389,6 +404,10 @@ def _approve_action(incident_id: str, action_id: str, decision: str, approver: s
     if decision not in APPROVAL_DECISIONS:
         return reject("invalid_envelope", "decision", f"decision must be one of {sorted(APPROVAL_DECISIONS)}, got {decision!r}", None)
     pending = inc.pending_approval
+    if pending is not None and pending.get("kind") == "recommendation":
+        running = inc.actions[0]["action_id"] if inc.actions else "auto 후보"
+        return reject("invalid_envelope", "action_id",
+                      f"{running} 진행 중 — {pending['action_id']}은 추천만, 승인 대기 아님 (status '{inc.status}')", None)
     if inc.status != "awaiting_approval" or pending is None:
         return reject("invalid_envelope", "action_id", f"incident is not awaiting approval (status '{inc.status}')", None)
     if action_id != pending["action_id"]:
@@ -398,6 +417,7 @@ def _approve_action(incident_id: str, action_id: str, decision: str, approver: s
         loop = asyncio.get_running_loop()
     except RuntimeError:                           # 이벤트 루프 밖(동기 테스트) — 응답만
         return {"accepted": True, "incident_id": incident_id, "action_id": action_id, "decision": decision, "status": inc.status}
+    inc.pipeline_running = True                    # 태스크가 돌기 전에 온 카드도 rerun 경로로 (reject 는 status planned 라 NO_RERUN 이 아님)
     task = loop.create_task(_run_decision(inc, decision, approver, note))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
@@ -405,10 +425,8 @@ def _approve_action(incident_id: str, action_id: str, decision: str, approver: s
 
 
 async def _run_decision(inc: Incident, decision: str, approver: str, note: str | None):
-    try:
-        await pipeline.decide(inc, decision, approver=approver, note=note)
-    except Exception as e:              # 이어 도는 파이프라인이 죽어도 서버는 산다
-        pipeline.escalate(inc, f"파이프라인 실패 ({type(e).__name__}: {e})")
+    """approve_action 뒤 이어 도는 파이프라인. 도는 동안 pipeline_running — 그 사이 온 카드는 _run_pipeline 과 같은 rerun 경로."""
+    await _guarded(inc, lambda: pipeline.decide(inc, decision, approver=approver, note=note))
 
 
 @mcp.tool()

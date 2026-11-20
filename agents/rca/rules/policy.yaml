@@ -2,7 +2,11 @@
 # 자동/승인 규칙은 action_policy.yaml, 조치 속성은 action_catalog.yaml.
 alpha: 0.3              # 점수 갱신 비율: score = (1-α)·score + α·reward
 cooldown_s: 300         # 같은 서비스에 다음 조치를 내기 전 기다리는 시간
-approval_wait_s: 600    # 사람 승인을 기다리는 최대 시간
+approval:               # 승인 대기 (pipeline.py). 환경변수 RCA_APPROVAL_MODE 가 있으면 mode 보다 우선
+  mode: recommend       # recommend: require_approval 후보는 pending_approval 에 추천(kind recommendation)만 남기고 다음 후보를 본다 —
+                        #            auto 후보가 나오면 바로 실행, auto 후보가 하나도 없을 때만 승인 대기(kind waiting) + 타이머
+                        # wait:      첫 require_approval 에서 멈춰 승인 대기 (approve_action 또는 wait_s 초과까지)
+  wait_s: 600           # 사람 승인을 기다리는 최대 시간 (옛 키 approval_wait_s 도 읽힌다)
 verification_timeout_s: 180   # metric.start_verification 뒤 검증 카드를 기다리는 최대 시간. 넘기면 escalated "검증 응답 없음" + 닫음
 escalated_close_s: 600        # 파이프라인 escalated(원인 불명 L2+·auto 후보 없음·실행 실패 등) 뒤 이만큼 지나면 closed_at 을 채운다 (note 유지)
                               # → 그 뒤 같은 서비스 카드는 새 INC. L1 원인 불명 diagnosing 대기에는 적용 안 함. null 이면 안 닫음

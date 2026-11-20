@@ -5,9 +5,14 @@
 
 상태 전이: received → diagnosing → planned(후보 있음) → executing(dry-run · 실제 적용) → verifying(start_verification 보냄)
            원인 불명 · 후보 없음 · auto 후보 없음 · 실행 실패 · Metric 확인 불가 → escalated (incident.note 에 이유)
-승인 대기: 후보를 점수순으로 게이트에 넣다가 첫 require_approval 을 만나면(그 앞에 auto 후보가 없을 때) 거기서 멈춰 awaiting_approval.
-           incident.pending_approval = {action_id, gate, reason, requested_at, expires_at}, policy.yaml approval_wait_s 타이머.
-           앞에 auto 후보가 있으면 그것을 실행하고 승인은 묻지 않는다 (지금처럼). block·hold 는 건너뛴다.
+승인 모드 (policy.yaml approval.mode, 환경변수 RCA_APPROVAL_MODE 가 우선 — approval_settings):
+  recommend(기본): 후보 순회에서 require_approval 을 만나면 pending_approval = {kind: "recommendation", action_id, gate, reason, requested_at}
+           으로 기록만 하고 다음 후보를 계속 본다. auto 후보가 나오면 즉시 실행(승인 대기·타이머 없음, 추천은 그대로 남아 get_incident 에 보임).
+           auto 후보가 하나도 없을 때만 첫 require_approval 후보로 승인 대기(kind "waiting").
+  wait:    첫 require_approval 에서 멈춰 awaiting_approval (그 앞에 auto 후보가 없을 때. 앞에 auto 가 있으면 그것을 실행하고 묻지 않는다).
+승인 대기: incident.pending_approval = {kind: "waiting", action_id, gate, reason, requested_at, expires_at, cards_since, last_card_at},
+           policy.yaml approval.wait_s 타이머. cards_since·last_card_at 은 대기 시작 뒤 붙은 카드 수·시각 — server 가 카드가 붙을 때마다 올린다.
+           block·hold 는 건너뛴다.
            await pipeline.decide(inc, "approve" | "reject" | "timeout", approver, note)   # server.approve_action · 타이머가 부른다
              approve → Deployment snapshot 과 그 후보의 dry-run 을 다시 돌린다(대기 동안 클러스터가 바뀔 수 있으니).
                        RCA_EXECUTE=1 이면 새 dry-run 이 ok True 가 아니면, dry-run 모드면 ok False 일 때만(None 은 게이트 3 처럼 경고 통과)
@@ -17,6 +22,8 @@
                                없으면 escalated "승인 거절/시간 초과 — 남은 후보 없음")
            시작·승인·거절·시간 초과는 data/approvals.jsonl 에 한 줄씩 (gate.record_approval). 대기 중엔 카드가 와도 다시 돌지 않는다 (server NO_RERUN).
            멈춘 자리(증거·원인·후보·state·snapshot)는 incident.approval_ctx 에 두고 이어 돈다 — 다시 수집·진단하지 않는다.
+           decide 가 이어 도는 동안은 incident.pipeline_running = True (server._run_decision · _approval_timeout) — 그 사이 온 카드는 rerun 경로.
+           타임아웃 경로에서 decide 가 죽으면 escalate "파이프라인 실패 (…)" (server._run_decision 과 같게).
 실제 적용: 환경변수 RCA_EXECUTE=1 이고 게이트가 auto 이고 dry-run ok 가 True(진짜 --dry-run=server 성공) 일 때만
            actuator.execute 를 to_thread 로 돌리고 actions[0].executed = {ok, command, output(마지막 줄), at} 에 남긴다.
            실패하면 escalated "실행 실패: …" (start_verification 은 보내지 않는다). RCA_EXECUTE 가 없으면 dry-run 까지 (executed: null).
@@ -49,6 +56,22 @@ FINAL = {"verifying", "escalated", "resolved", "rolled_back"}
 WAIT_LEVEL = 1          # 이 단계 이하에서 원인 불명이면 escalated 대신 diagnosing 유지 (L2 이상은 escalated)
 DECISIONS = ("approve", "reject", "timeout")
 NO_CANDIDATE_LEFT = "승인 거절/시간 초과 — 남은 후보 없음"
+APPROVAL_MODES = ("recommend", "wait")
+APPROVAL_MODE_ENV = "RCA_APPROVAL_MODE"
+
+
+def approval_settings(pol: dict) -> tuple[str, float]:
+    """(mode, wait_s). mode 는 환경변수 RCA_APPROVAL_MODE 가 있으면 그것, 없으면 policy.yaml approval.mode (기본 recommend).
+    wait_s 는 approval.wait_s, 없으면 옛 키 approval_wait_s. 모르는 mode 는 ValueError (추측하지 않는다)."""
+    ap = pol.get("approval") or {}
+    mode = os.environ.get(APPROVAL_MODE_ENV) or ap.get("mode") or "recommend"
+    if mode not in APPROVAL_MODES:
+        raise ValueError(f"approval mode must be one of {APPROVAL_MODES}, got {mode!r} "
+                         f"({APPROVAL_MODE_ENV} 또는 policy.yaml approval.mode)")
+    wait_s = ap.get("wait_s", pol.get("approval_wait_s"))
+    if wait_s is None:
+        raise ValueError("policy.yaml approval.wait_s 가 없음")
+    return mode, float(wait_s)
 
 
 @dataclass
@@ -214,12 +237,19 @@ def _cancel_escalate_timer(inc: Incident):
         inc.escalate_timer = None
 
 
-# ---- 승인 대기 타이머 (policy approval_wait_s) ----
+# ---- 승인 대기 타이머 (policy approval.wait_s) ----
 async def _approval_timeout(inc: Incident, wait_s: float):
     await asyncio.sleep(wait_s)
     inc.approval_timer = None            # decide 가 이 태스크 자신을 cancel 하지 않게 먼저 비운다
-    if inc.status == "awaiting_approval" and inc.pending_approval and inc.is_open:
+    if not (inc.status == "awaiting_approval" and inc.pending_approval and inc.is_open):
+        return
+    inc.pipeline_running = True          # 이어 도는 동안 온 카드는 server 의 rerun 경로로 (겹쳐 돌지 않게)
+    try:
         await decide(inc, "timeout")
+    except Exception as e:               # server._run_decision 과 같게 — 타이머가 죽어도 장애는 escalated 로 남는다
+        escalate(inc, f"파이프라인 실패 ({type(e).__name__}: {e})")
+    finally:
+        inc.pipeline_running = False
 
 
 def _start_approval_timer(inc: Incident, wait_s: float):
@@ -274,7 +304,10 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
 
 
 async def _gate_from(inc: Incident, ctx: _Ctx, start: int, now: datetime) -> Incident:
-    """ctx.candidates[start:] 를 순서대로 게이트에. 첫 auto → 실행, 첫 require_approval → 승인 대기, 둘 다 없으면 escalated."""
+    """ctx.candidates[start:] 를 순서대로 게이트에. 첫 auto → 실행. require_approval 은 모드에 따라 —
+    wait: 첫 것에서 승인 대기 / recommend: 추천으로 기록만 하고 계속, auto 가 하나도 없으면 첫 추천 후보로 승인 대기. 둘 다 없으면 escalated."""
+    mode, _ = approval_settings(ctx.pol)
+    recommended: tuple | None = None                    # recommend 모드에서 처음 만난 require_approval (i, cand, d, target)
     for i in range(start, len(ctx.candidates)):
         cand = ctx.candidates[i]
         target = _target(inc, cand, ctx.state, ctx.pol, ctx.snapshot)
@@ -285,7 +318,13 @@ async def _gate_from(inc: Incident, ctx: _Ctx, start: int, now: datetime) -> Inc
         if d.result == "auto":
             return await _act(inc, ctx, cand, d, target, now)
         if d.result == "require_approval":
-            return _await_approval(inc, ctx, i, cand, d, target, now)
+            if mode == "wait":
+                return _await_approval(inc, ctx, i, cand, d, target, now)
+            if recommended is None:
+                recommended = (i, cand, d, target)
+                _recommend(inc, cand, d, now)
+    if recommended is not None:                          # recommend 모드인데 auto 후보가 하나도 없음 → 지금처럼 대기
+        return _await_approval(inc, ctx, *recommended, now)
     summary = "; ".join(f"{d['action_id']} {d['result']}@{d['gate_name']}" for d in inc.gate_decisions)
     note = f"auto 후보 없음 ({summary})" if start == 0 else f"{NO_CANDIDATE_LEFT} ({summary})"
     if start > 0 and inc.note:                               # 승인 뒤 dry-run 실패로 넘어온 경우 그 이유를 남긴다
@@ -293,15 +332,25 @@ async def _gate_from(inc: Incident, ctx: _Ctx, start: int, now: datetime) -> Inc
     return escalate(inc, note, ctx.pol)
 
 
+def _pending(kind: str, cand: ActionCandidate, d: GateDecision, now: datetime) -> dict:
+    return {"kind": kind, "action_id": cand.action_id, "gate": d.gate, "reason": d.reason, "requested_at": iso(now),
+            "cards_since": 0, "last_card_at": None}            # 뒤의 둘은 server 가 카드가 붙을 때마다 올린다
+
+
+def _recommend(inc: Incident, cand: ActionCandidate, d: GateDecision, now: datetime):
+    """recommend 모드: require_approval 후보를 추천으로만 남기고(대기·타이머 없음) 다음 후보를 계속 본다."""
+    inc.pending_approval = _pending("recommendation", cand, d, now)
+    print(f"[rca] {inc.incident_id} 추천만 기록: {cand.action_id} @{d.gate} {d.gate_name} — {d.reason} (승인 대기 없음, 다음 후보)", flush=True)
+
+
 def _await_approval(inc: Incident, ctx: _Ctx, index: int, cand: ActionCandidate, d: GateDecision, target: dict,
                     now: datetime) -> Incident:
-    """require_approval 후보에서 멈춘다: awaiting_approval + pending_approval + approval_wait_s 타이머 + approvals.jsonl 한 줄."""
-    wait_s = float(ctx.pol["approval_wait_s"])
+    """require_approval 후보에서 멈춘다: awaiting_approval + pending_approval(kind waiting) + approval.wait_s 타이머 + approvals.jsonl 한 줄."""
+    _, wait_s = approval_settings(ctx.pol)
     ctx.index, ctx.chosen = index, (cand, d, target)
     inc.approval_ctx = ctx
     inc.status, inc.note = "awaiting_approval", None
-    inc.pending_approval = {"action_id": cand.action_id, "gate": d.gate, "reason": d.reason,
-                            "requested_at": iso(now), "expires_at": iso(now + timedelta(seconds=wait_s))}
+    inc.pending_approval = _pending("waiting", cand, d, now) | {"expires_at": iso(now + timedelta(seconds=wait_s))}
     gate.record_approval(inc.incident_id, cand.action_id, "requested", gate=d.gate, reason=d.reason,
                          expires_at=inc.pending_approval["expires_at"], now=now)
     print(f"[rca] {inc.incident_id} awaiting_approval: {cand.action_id} @{d.gate} {d.gate_name} — {d.reason} "
@@ -352,7 +401,7 @@ async def decide(inc: Incident, decision: str, approver: str | None = None, note
         d = GateDecision(d.action_id, d.result, d.gate, d.gate_name, d.reason, d.checks, dry)   # 새 dry-run 으로 실행
         print(f"[rca] {inc.incident_id} {cand.action_id} 승인 (approver={approver}) · 승인 뒤 dry-run ok → 실행 경로", flush=True)
         return await _act(inc, ctx, cand, d, target, now)
-    why = f"승인 거절 (approver={approver})" if decision == "reject" else f"승인 시간 초과 ({ctx.pol['approval_wait_s']}초)"
+    why = f"승인 거절 (approver={approver})" if decision == "reject" else f"승인 시간 초과 ({approval_settings(ctx.pol)[1]:g}초)"
     print(f"[rca] {inc.incident_id} {cand.action_id} {why} — 다음 후보부터 다시 게이트", flush=True)
     inc.status = "planned"
     return await _gate_from(inc, ctx, ctx.index + 1, now)

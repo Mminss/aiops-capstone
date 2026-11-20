@@ -24,13 +24,15 @@ POLICY_PATH = ROOT / "rules" / "policy.yaml"
 DATA_DIR = ROOT / "data"
 LEVELS = range(5)                       # 0~4
 
-DEFAULT_POLICY = {"alpha": 0.3, "cooldown_s": 300, "approval_wait_s": 600, "verification_timeout_s": 180,
-                  "scoreboard_init": {"top": 1.0, "step": 0.2}}
+DEFAULT_POLICY = {"alpha": 0.3, "cooldown_s": 300, "approval": {"mode": "recommend", "wait_s": 600},
+                  "verification_timeout_s": 180, "scoreboard_init": {"top": 1.0, "step": 0.2}}
 POLICY_TEMPLATE = """\
 # RCA 학습·대기 파라미터 (planner.py · pipeline.py가 읽는다). 값은 실험으로 조정.
 alpha: {alpha}              # 점수 갱신 비율: score = (1-α)·score + α·reward
 cooldown_s: {cooldown_s}         # 같은 서비스에 다음 조치를 내기 전 기다리는 시간
-approval_wait_s: {approval_wait_s}    # 사람 승인을 기다리는 최대 시간
+approval:               # 승인 대기: mode recommend(추천만, auto 후보 없을 때만 대기) | wait(첫 require_approval 에서 대기). 환경변수 RCA_APPROVAL_MODE 가 우선
+  mode: {mode}
+  wait_s: {wait_s}           # 사람 승인을 기다리는 최대 시간
 verification_timeout_s: {verification_timeout_s}   # 검증 카드를 기다리는 최대 시간
 scoreboard_init:        # 점수표 초기값: main_actions 순서대로 top, top-step, top-2·step …
   top: {top}
@@ -108,11 +110,15 @@ def load_policy(path: Path = POLICY_PATH) -> dict:
     """rules/policy.yaml. 없으면 기본값으로 만든다. 빠진 키는 기본값으로 채운다."""
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(POLICY_TEMPLATE.format(**DEFAULT_POLICY, **DEFAULT_POLICY["scoreboard_init"]),
-                        encoding="utf-8")
+        path.write_text(POLICY_TEMPLATE.format(**DEFAULT_POLICY, **DEFAULT_POLICY["scoreboard_init"],
+                                               **DEFAULT_POLICY["approval"]), encoding="utf-8")
     loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     policy = {**DEFAULT_POLICY, **loaded}
     policy["scoreboard_init"] = {**DEFAULT_POLICY["scoreboard_init"], **(loaded.get("scoreboard_init") or {})}
+    approval = {**DEFAULT_POLICY["approval"], **(loaded.get("approval") or {})}
+    if "wait_s" not in (loaded.get("approval") or {}) and loaded.get("approval_wait_s") is not None:
+        approval["wait_s"] = loaded["approval_wait_s"]          # 옛 키 (approval 절로 옮기기 전 파일)
+    policy["approval"] = approval
     return policy
 
 

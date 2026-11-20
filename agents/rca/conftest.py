@@ -21,4 +21,11 @@ def isolated_data_and_no_kubectl(tmp_path, monkeypatch):
     monkeypatch.setattr(actuator.shutil, "which", lambda name: None)
     monkeypatch.delenv("RCA_EXECUTE", raising=False)
     monkeypatch.delenv("RCA_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("RCA_APPROVAL_MODE", raising=False)      # 승인 모드는 policy.yaml 기본(recommend). wait 는 테스트가 setenv
     gate.reset()
+
+
+@pytest.fixture
+def wait_mode(monkeypatch):
+    """승인 모드 wait — 첫 require_approval 에서 승인 대기. 환경변수 RCA_APPROVAL_MODE 가 policy.yaml approval.mode 보다 우선."""
+    monkeypatch.setenv("RCA_APPROVAL_MODE", "wait")

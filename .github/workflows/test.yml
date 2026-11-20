@@ -71,8 +71,10 @@ jobs:
         working-directory: agents/rca
         run: python tests/run_scenario.py --inproc
 
-      - name: 대본 실행 (--inproc --approve)
+      - name: 대본 실행 (--inproc --approve, 승인 모드 wait)
         working-directory: agents/rca
+        env:
+          RCA_APPROVAL_MODE: wait
         run: python tests/run_scenario.py --inproc --approve
 
       - name: mock 종료

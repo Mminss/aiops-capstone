@@ -678,15 +678,16 @@ def test_approve_action_is_a_registered_tool():
     assert "approve_action" in names
 
 
-def test_get_incident_shows_pending_approval_while_waiting(monkeypatch, capsys):
+def test_get_incident_shows_pending_approval_while_waiting(wait_mode, monkeypatch, capsys):
     async def then(inc_id):
         return server.get_incident(incident_id=inc_id)
 
     res, view, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then, decision=None)
     assert view["status"] == "awaiting_approval" and view["actions"] == [] and view["note"] is None
     p = view["pending_approval"]
-    assert p["action_id"] == "A11" and p["gate"] == 5 and "schema_changed" in p["reason"]
+    assert p["kind"] == "waiting" and p["action_id"] == "A11" and p["gate"] == 5 and "schema_changed" in p["reason"]
     assert p["requested_at"] and p["expires_at"] > p["requested_at"]
+    assert p["cards_since"] == 0 and p["last_card_at"] is None
     assert [d["result"] for d in view["gate_decisions"]] == ["require_approval"]
     assert not any((ag, t) == ("metric", "start_verification") for ag, t, _ in calls)
     assert [l["event"] for l in _approvals()] == ["requested"]
@@ -696,7 +697,7 @@ def test_get_incident_shows_pending_approval_while_waiting(monkeypatch, capsys):
     assert server.get_incident(incident_id=other["incident_id"])["pending_approval"] is None
 
 
-def test_approve_action_approve_runs_a11_then_verification_closes(monkeypatch, capsys):
+def test_approve_action_approve_runs_a11_then_verification_closes(wait_mode, monkeypatch, capsys):
     """approve → 응답 status executing → 뒤에서 승인 뒤 dry-run 재확인 → A11 실행 경로 → verifying. 검증 +1 → resolved, store_evaluation action_id A11."""
     from tests.test_actuator import fake_deployment
     fake_deployment(monkeypatch)                                                   # 승인 뒤 dry-run 재확인 ok True 경로 (None 경로는 test_pipeline)
@@ -729,7 +730,7 @@ def test_approve_action_approve_runs_a11_then_verification_closes(monkeypatch, c
     assert "[approve]" in out and "A11 approve approver=minhyuk → executing" in out
 
 
-def test_approve_action_reject_moves_to_a3(monkeypatch, capsys):
+def test_approve_action_reject_moves_to_a3(wait_mode, monkeypatch, capsys):
     async def then(inc_id):
         res = server.approve_action(inc_id, "A11", "reject", approver="minhyuk", note="스키마 바뀜")
         assert res["accepted"] is True and res["status"] == "planned" and res["decision"] == "reject"
@@ -743,10 +744,10 @@ def test_approve_action_reject_moves_to_a3(monkeypatch, capsys):
     assert len([1 for ag, t, _ in calls if (ag, t) == ("knowledge", "search_cases")]) == 1  # 거절 뒤 다시 수집·진단하지 않음
 
 
-def test_approval_timeout_moves_to_a3(monkeypatch, capsys):
+def test_approval_timeout_moves_to_a3(wait_mode, monkeypatch, capsys):
     from rca import pipeline
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "approval_wait_s": 0.1})
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "approval": {"mode": "wait", "wait_s": 0.1}})
 
     async def then(inc_id):
         inc = server.store.incidents[inc_id]
@@ -760,8 +761,8 @@ def test_approval_timeout_moves_to_a3(monkeypatch, capsys):
     assert "A11 승인 시간 초과" in capsys.readouterr().out
 
 
-def test_card_while_awaiting_approval_attaches_only(monkeypatch, capsys):
-    """대기 중에 카드가 와도(단계가 올라도) 붙기만 하고 파이프라인은 다시 돌지 않는다 — pending_approval 그대로."""
+def test_card_while_awaiting_approval_attaches_only(wait_mode, monkeypatch, capsys):
+    """대기 중에 카드가 와도(단계가 올라도) 붙기만 하고 파이프라인은 다시 돌지 않는다 — pending_approval 은 cards_since·last_card_at 만 오른다."""
     l3 = metric_prediction(msg_id="met-l3", type="detection", probability=None, horizon_min=None,
                            burn_rate={"availability": {"1h": 15.0, "6h": 7.0, "3d": 2.0}})
 
@@ -775,12 +776,80 @@ def test_card_while_awaiting_approval_attaches_only(monkeypatch, capsys):
     res, (before, tr, up), calls = _flow(monkeypatch, [metric_prediction()], then, decision=None)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
     assert tr["attached"] is True and up["attached"] is True and up["level"] == 3
-    assert inc["status"] == "awaiting_approval" and inc["level"] == 3 and inc["pending_approval"] == before
+    assert inc["status"] == "awaiting_approval" and inc["level"] == 3
+    assert before["cards_since"] == 0 and before["last_card_at"] is None
+    assert inc["pending_approval"] == {**before, "cards_since": 2, "last_card_at": inc["pending_approval"]["last_card_at"]}
+    assert isinstance(inc["pending_approval"]["last_card_at"], str) and inc["pending_approval"]["last_card_at"] > before["requested_at"]
     assert len([1 for ag, t, _ in calls if (ag, t) == ("knowledge", "search_cases")]) == 1   # 한 바퀴만
     assert "awaiting_approval 중 — 카드만 붙임" in capsys.readouterr().out
 
 
-def test_approve_action_rejects_unknown_incident_wrong_action_or_not_waiting(monkeypatch, capsys):
+def test_recommend_mode_runs_a3_at_once_and_refuses_approve_on_recommendation(monkeypatch, capsys):
+    """기본(recommend): 승인 대기 없이 A3 verifying, get_incident.pending_approval 은 kind recommendation(A11).
+    그 상태의 approve_action 은 "추천만, 승인 대기 아님" 으로 거절 — 상태는 안 바뀐다."""
+    async def then(inc_id):
+        view = server.get_incident(incident_id=inc_id)
+        approve = server.approve_action(inc_id, "A11", "approve", approver="x")
+        rej = server.approve_action(inc_id, "A11", "reject", approver="x")
+        return view, approve, rej
+
+    res, (view, approve, rej), calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then, decision=None)
+    assert view["status"] == "verifying" and view["actions"][0]["action_id"] == "A3"
+    p = view["pending_approval"]
+    assert p["kind"] == "recommendation" and p["action_id"] == "A11" and p["gate"] == 5 and "expires_at" not in p
+    assert [d["result"] for d in view["gate_decisions"]] == ["require_approval", "auto"]
+    for r in (approve, rej):
+        assert r["accepted"] is False and r["error"]["code"] == "invalid_envelope" and r["error"]["field"] == "action_id"
+        assert r["error"]["message"] == "A3 진행 중 — A11은 추천만, 승인 대기 아님 (status 'verifying')"
+    assert server.get_incident(incident_id=res[0]["incident_id"])["status"] == "verifying"
+    assert [args["action_id"] for ag, t, args in calls if (ag, t) == ("metric", "start_verification")] == ["A3"]
+    assert _approvals() == []
+    out = capsys.readouterr().out
+    assert "추천만 기록: A11" in out and "awaiting_approval" not in out and "REJECTED code=invalid_envelope field=action_id" in out
+
+
+def test_card_during_reject_continuation_is_blocked_by_rerun_path(wait_mode, monkeypatch, capsys):
+    """reject 로 이어 도는 중(A3 dry-run 이 0.3초 걸림) 단계가 오른 카드가 와도 pipeline.run 이 또 뜨지 않고 start_verification 은 1번.
+    도는 동안 pipeline_running 이라 카드는 rerun 플래그만 세우고, 끝이 verifying(NO_RERUN) 이라 한 바퀴 더 돌지도 않는다."""
+    import time
+    from rca import actuator, pipeline
+    runs = []
+    real_run, real_dry = pipeline.run, actuator.dry_run
+
+    async def counting_run(inc, now=None):
+        runs.append(inc.status)
+        return await real_run(inc, now=now)
+
+    def slow_dry_run(cand, target):
+        time.sleep(0.3)
+        return real_dry(cand, target)
+
+    monkeypatch.setattr(pipeline, "run", counting_run)
+    monkeypatch.setattr(actuator, "dry_run", slow_dry_run)
+    l3 = metric_prediction(msg_id="met-l3", type="detection", probability=None, horizon_min=None,
+                           burn_rate={"availability": {"1h": 15.0, "6h": 7.0, "3d": 2.0}})
+
+    async def then(inc_id):
+        inc = server.store.incidents[inc_id]
+        before = len(runs)
+        res = server.approve_action(inc_id, "A11", "reject", approver="x")
+        assert res["accepted"] is True and inc.pipeline_running is True
+        await asyncio.sleep(0.1)                                   # A3 dry-run 이 스레드에서 자는 동안
+        up = server.report_evidence(l3)
+        assert up["attached"] is True and up["level"] == 3 and inc.rerun is True and inc.status == "planned"
+        await _settle(inc_id)
+        return before, up
+
+    res, (before, up), calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then, decision=None)
+    inc = server.store.incidents[res[0]["incident_id"]]
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3" and inc.level == 3
+    assert len(runs) == before and inc.pipeline_running is False                  # 이어 도는 동안 pipeline.run 추가 없음
+    assert [args["action_id"] for ag, t, args in calls if (ag, t) == ("metric", "start_verification")] == ["A3"]
+    assert len([1 for ag, t, _ in calls if (ag, t) == ("knowledge", "search_cases")]) == 1   # 진단 한 바퀴뿐 — L3 카드로 다시 수집 안 함
+    assert [l["event"] for l in _approvals()] == ["requested", "reject"]
+
+
+def test_approve_action_rejects_unknown_incident_wrong_action_or_not_waiting(wait_mode, monkeypatch, capsys):
     async def then(inc_id):
         unknown = server.approve_action("INC-20261109-999", "A11", "approve", approver="x")
         wrong = server.approve_action(inc_id, "A3", "approve", approver="x")

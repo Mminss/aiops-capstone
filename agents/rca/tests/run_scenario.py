@@ -5,11 +5,15 @@
     python tests/run_scenario.py              # RCA 서버에 HTTP 로 보낸다 (기본 http://localhost:8105/mcp)
     python tests/run_scenario.py --inproc     # RCA 서버 없이 도구 함수를 이 프로세스에서 직접 부른다 (mock 4개는 필요)
     python tests/run_scenario.py --inproc --outcome -1   # 검증 카드 outcome 을 −1 로 (기본 +1)
-    python tests/run_scenario.py --inproc --approve      # A11 이 승인 대기에 걸리면 approve → A11 경로로 끝까지 (기본은 reject → A3)
+    python tests/run_scenario.py --inproc --approve      # 승인 모드 wait(RCA_APPROVAL_MODE=wait 를 이 프로세스에 켬) → A11 승인 대기 → approve → A11 경로
+
+승인 모드 (policy.yaml approval.mode, 기본 recommend): A11 은 require_approval 이지만 추천(pending_approval kind recommendation)으로만 남고
+      다음 후보 A3(auto) 가 바로 실행된다 — 승인 대기 없음. --approve 는 RCA_APPROVAL_MODE=wait 를 켜서 A11 에서 멈추게 한 뒤 approve 를 보낸다
+      (--inproc 에서만 효과. HTTP 로 보낼 때는 서버 쪽에 RCA_APPROVAL_MODE=wait 를 줘야 한다).
 
 대본: T+1m Log 예측 카드 → L1 · T+2m Metric 예측 카드 → L2 → (뒤에서 파이프라인) → T+5m Metric 검증 카드(outcome +1)
       → resolved · closed_at · (뒤에서) 점수표 갱신 + knowledge.store_evaluation.
-승인 대기: memory_leak 의 첫 후보 A11 은 schema_changed 를 몰라 require_approval → 파이프라인이 awaiting_approval 에서 멈춘다.
+승인 대기(wait 모드): memory_leak 의 첫 후보 A11 은 schema_changed 를 몰라 require_approval → 파이프라인이 awaiting_approval 에서 멈춘다.
       대본은 pending_approval 을 찍고 approve_action 을 부른다 — --approve 면 approve(A11 실행 경로), 아니면 reject(다음 후보 A3 auto).
       (사람이 직접 답하려면 python tests/approve.py INC-… A11 approve|reject)
 끝에 cause == memory_leak, actions[0] ∈ {A3, A11}, status 가 기대값, store_evaluation 응답(evaluation) 있음이면 종료 코드 0.
@@ -107,6 +111,8 @@ async def main(rca, outcome=1, approve=False):
 
     inc = await rca.settle(inc_id)
     decisions = []
+    if (inc.get("pending_approval") or {}).get("kind") == "recommendation":
+        step("추천만 기록 (recommend 모드, 승인 대기 없음) — get_incident.pending_approval", inc["pending_approval"])
     while inc["status"] == "awaiting_approval" and inc["pending_approval"]:
         p = inc["pending_approval"]
         step("T+3m 승인 대기 — get_incident.pending_approval", p)
@@ -173,7 +179,14 @@ async def main(rca, outcome=1, approve=False):
             how = f"RCA_EXECUTE=1 — 적용됨 ok={ex['ok']}"
         print(f"   execute = {how}")
     print(f"   gate    = " + ", ".join(f"{d['action_id']}→{d['result']}" for d in inc["gate_decisions"]))
-    print(f"   approval= " + (" → ".join(decisions) if decisions else "승인 대기 없음"))
+    p = inc.get("pending_approval") or {}
+    if decisions:
+        approval = " → ".join(decisions)
+    elif p.get("kind") == "recommendation":
+        approval = f"승인 대기 없음 — {p['action_id']} 추천만 (recommend 모드)"
+    else:
+        approval = "승인 대기 없음"
+    print(f"   approval= {approval}")
     print(f"   store_evaluation = {inc['evaluation']}  {'OK' if ok_eval else 'FAIL (확인 불가)'}")
     return 0 if ok_cause and ok_action and ok_status and ok_eval else 1
 
@@ -188,5 +201,9 @@ if __name__ == "__main__":
     if outcome not in EXPECTED_STATUS:
         sys.exit(f"--outcome 은 1, 0, -1 중 하나 (받음: {outcome})")
     args = [a for a in argv if not a.startswith("--")]
+    if "--approve" in argv:
+        os.environ["RCA_APPROVAL_MODE"] = "wait"          # 옵션이 모드를 켠다 (--inproc 에서 효과. HTTP 는 서버 환경변수)
+        if "--inproc" not in argv:
+            print("!! --approve 는 서버 쪽 RCA_APPROVAL_MODE=wait 가 있어야 A11 에서 멈춘다 (recommend 면 A3 바로 실행)")
     rca = InProc() if "--inproc" in argv else Http(args[0] if args else "http://localhost:8105/mcp")
     sys.exit(asyncio.run(main(rca, outcome, approve="--approve" in argv)))

@@ -72,7 +72,7 @@ def test_policy_file_created_with_defaults(tmp_path):
     p = Planner(data_dir=tmp_path / "data", policy_path=path)
     assert path.exists()
     saved = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert saved["alpha"] == 0.3 and saved["cooldown_s"] == 300 and saved["approval_wait_s"] == 600
+    assert saved["alpha"] == 0.3 and saved["cooldown_s"] == 300 and saved["approval"] == {"mode": "recommend", "wait_s": 600}
     assert p.policy["alpha"] == 0.3
 
 
@@ -96,4 +96,18 @@ def test_unknown_cause_or_action_raises(p):
 def test_repo_policy_file_matches_defaults():
     """rules/policy.yaml이 레포에 있고 PROMPT 값과 같다."""
     assert planner.POLICY_PATH.exists()
-    assert POLICY["alpha"] == 0.3 and POLICY["cooldown_s"] == 300 and POLICY["approval_wait_s"] == 600
+    assert POLICY["alpha"] == 0.3 and POLICY["cooldown_s"] == 300 and POLICY["approval"] == {"mode": "recommend", "wait_s": 600}
+    assert "approval_wait_s" not in POLICY                       # 옛 키는 approval.wait_s 로 옮겼다
+
+
+def test_legacy_approval_wait_s_key_is_still_read(tmp_path):
+    """approval 절로 옮기기 전 파일(approval_wait_s 만 있음)도 읽힌다. 둘 다 있으면 approval.wait_s 가 이긴다."""
+    old = tmp_path / "old.yaml"
+    old.write_text("alpha: 0.3\napproval_wait_s: 42\n", encoding="utf-8")
+    assert planner.load_policy(old)["approval"] == {"mode": "recommend", "wait_s": 42}
+    both = tmp_path / "both.yaml"
+    both.write_text("approval_wait_s: 42\napproval:\n  mode: wait\n  wait_s: 7\n", encoding="utf-8")
+    assert planner.load_policy(both)["approval"] == {"mode": "wait", "wait_s": 7}
+    only_mode = tmp_path / "mode.yaml"
+    only_mode.write_text("approval:\n  mode: wait\n", encoding="utf-8")
+    assert planner.load_policy(only_mode)["approval"] == {"mode": "wait", "wait_s": 600}

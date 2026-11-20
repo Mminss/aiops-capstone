@@ -15,6 +15,7 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
   level.py       품질 단계 판정기 (이미 있음, 수정하지 말 것 — 호출만)
   server.py      RCA MCP 서버 :8105  도구 4개: report_evidence, report_verification, get_incident, approve_action
                  approve_action(incident_id, action_id, decision, approver, note) — awaiting_approval 장애에 사람이 approve|reject (인자만)
+                 승인 모드 policy.yaml approval.mode (env RCA_APPROVAL_MODE 우선): recommend(기본) 추천만 기록 + auto 즉시 · wait 첫 require_approval 에서 대기
                  장애가 새로 열리거나 단계가 오르면 pipeline.run 을 뒤에서 돌린다 (awaiting_approval·executing·verifying 중엔 안 돌림)
   clients.py     다른 에이전트 도구를 부르는 쪽. 주소는 환경변수(METRIC_MCP_URL …, .env.example), 기본 localhost
   adapters.py    다른 에이전트 응답 읽기 (extra="ignore"). evidence_data()로 data/case/Log 최상위 키 통일
@@ -29,7 +30,7 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
                  검증 outcome −1 이면 server 가 actions[0].rollback_command 를 돌려 rolled_back (SPEC 8절)
 rules/
   cause_rules.yaml  원인 8종 required/supporting/refuting   action_catalog.yaml  조치 속성   action_policy.yaml  자동/승인
-  policy.yaml       α·cooldown·approval_wait, 점수표 초기값, 게이트 2 대체 규칙 값(impact_check), dry-run <value>(action_params)
+  policy.yaml       α·cooldown·approval(mode·wait_s), 점수표 초기값, 게이트 2 대체 규칙 값(impact_check), dry-run <value>(action_params)
 data/            (gitignore) scoreboard.json, score_history.jsonl, gate_decisions.jsonl — 테스트는 tmp_path 만 쓴다
 ../../common/mocks/
   mock_server.py 공통 mock 서버. 레포 루트에서 `python common/mocks/mock_server.py metric 8101` 처럼 실행

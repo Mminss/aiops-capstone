@@ -61,11 +61,15 @@ T+5m 검증 카드(outcome +1)를 받으면 장애는 `resolved`로 닫히고(`c
 로그에 `reward=+0.36 (slo … lat … res … dis … rec … pro …)`처럼 항별로 찍히고 `get_incident actions[0].reward`에도 남는다.
 `--outcome -1`(또는 `0`)로 검증 카드의 outcome을 바꿀 수 있다 — −1이면 실제 적용된 조치는 롤백 뒤 `rolled_back`, 아니면 `escalated`.
 
-## 승인 대기 (`awaiting_approval`, SPEC 2절 `approve_action`)
+## 승인 모드와 승인 대기 (`awaiting_approval`, SPEC 2절 `approve_action`)
 
-후보를 점수순으로 게이트에 넣다가 **첫 `require_approval`**을 만나면(그 앞에 `auto` 후보가 없을 때) 거기서 멈춘다 — `status: awaiting_approval`,
-`get_incident`의 `pending_approval = {action_id, gate, reason, requested_at, expires_at}`. 대본의 memory_leak은 첫 후보 A11이 `schema_changed`를 몰라
-늘 여기서 멈춘다. `policy.yaml approval_wait_s`(600초) 안에 사람이 답하지 않으면 거절과 같다(다음 후보 A3로). 대기 중 카드는 붙기만 한다.
+`rules/policy.yaml approval.mode` (환경변수 `RCA_APPROVAL_MODE`가 우선):
+- **`recommend` (기본)** — `require_approval` 후보는 `get_incident`의 `pending_approval = {kind: "recommendation", action_id, gate, reason, requested_at, …}`로
+  추천만 남기고 다음 후보를 본다. `auto` 후보가 나오면 바로 실행 (승인 대기·타이머 없음). 대본의 memory_leak은 A11 추천 + **A3 즉시 실행**.
+  이 상태에서 `approve_action`을 부르면 `invalid_envelope`(field `action_id`, "A3 진행 중 — A11은 추천만, 승인 대기 아님"). `auto` 후보가 하나도 없을 때만 아래 승인 대기.
+- **`wait`** — 후보를 점수순으로 게이트에 넣다가 **첫 `require_approval`**을 만나면(그 앞에 `auto` 후보가 없을 때) 거기서 멈춘다 — `status: awaiting_approval`,
+  `pending_approval = {kind: "waiting", action_id, gate, reason, requested_at, expires_at, cards_since, last_card_at}`. 대본의 memory_leak은 첫 후보 A11이 `schema_changed`를 몰라
+  늘 여기서 멈춘다. `policy.yaml approval.wait_s`(600초) 안에 사람이 답하지 않으면 거절과 같다(다음 후보 A3로). 대기 중 카드는 붙기만 하고 `cards_since`·`last_card_at`만 오른다.
 
 ```bash
 python tests/peek.py INC-20261119-001                       # pending_approval 확인
@@ -74,7 +78,9 @@ python tests/approve.py INC-20261119-001 A11 approve        # snapshot·dry-run 
                                                             #   dry-run 모드면 경고 통과(A11 경로), RCA_EXECUTE=1 이면 다음 후보
 python tests/approve.py INC-20261119-001 A11 reject         # 그 후보를 빼고 다음 후보부터 다시 게이트 (A3 auto → 실행 / 또 승인 대기 / 없으면 escalated)
 python tests/approve.py INC-… A11 approve --approver minhyuk --note "배포 직후라 롤백 OK"   # approver 기본은 USERNAME
-python tests/run_scenario.py --inproc --approve             # 대본이 A11 승인 대기에 걸리면 approve 를 보내 A11 경로로 끝까지 (없으면 reject → A3)
+python tests/run_scenario.py --inproc                       # 기본 recommend: A11 추천만 + A3 즉시 (승인 대기 없음)
+python tests/run_scenario.py --inproc --approve             # RCA_APPROVAL_MODE=wait 를 켜고 A11 승인 대기 → approve → A11 경로로 끝까지
+RCA_APPROVAL_MODE=wait python -m rca.server                 # HTTP 서버를 wait 모드로 (그래야 tests/approve.py 로 답할 것이 생긴다)
 ```
 
 접수 응답은 `{accepted, incident_id, action_id, decision, status}` (status는 접수 직후 값: approve `executing`, reject `planned`). 모르는 incident는
