@@ -8,7 +8,7 @@
                     기본 sqlite:///agents/knowledge/data/knowledge_structured.db
                     PostgreSQL 예:
                     postgresql+psycopg://user:password@host:5432/knowledge
-  KNOWLEDGE_HOST    MCP 서버 호스트 (기본 0.0.0.0)
+  KNOWLEDGE_HOST    MCP 서버 호스트 (기본 127.0.0.1 — 공용 서버 규칙: 로컬만, 팀원은 SSH 터널. 노트북 직접 접속은 0.0.0.0)
   KNOWLEDGE_PORT    MCP 서버 포트 (기본 8104)
   DATA_DIR          증거 ID와 메시지 ID 번호를 저장할 위치
                     기본 agents/knowledge/data
@@ -93,7 +93,7 @@ async def main() -> None:
     agent = build_agent()
     peers = McpPeers(timeout_s=float(os.environ.get("KNOWLEDGE_PEER_TIMEOUT_S", 5)))
     mcp = build_server(agent, Collector(agent.store, peers))
-    mcp.settings.host = os.environ.get("KNOWLEDGE_HOST", "0.0.0.0")
+    mcp.settings.host = os.environ.get("KNOWLEDGE_HOST") or "127.0.0.1"
     mcp.settings.port = int(os.environ.get("KNOWLEDGE_PORT", 8104))
     await mcp.run_streamable_http_async()
 
