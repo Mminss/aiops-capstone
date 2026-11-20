@@ -8,12 +8,16 @@ on:
 jobs:
   pytest:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]   # 서버는 3.13
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Install
@@ -25,3 +29,55 @@ jobs:
 
       - name: Log·Metric tests (루트 tests/)
         run: pytest -q
+
+  # SPEC 6절 통합 대본을 mock 4개 상대로 돌린다. kubectl 이 없으므로 dry-run 경고 통과 경로.
+  scenario:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: 설치
+        run: pip install -e ".[dev]"
+
+      - name: mock 4개 띄우기 (metric 8101 · log 8102 · trace 8103 · knowledge 8104)
+        run: |
+          mkdir -p "$RUNNER_TEMP/mocks"
+          for pair in "metric 8101" "log 8102" "trace 8103" "knowledge 8104"; do
+            set -- $pair
+            python common/mocks/mock_server.py "$1" "$2" > "$RUNNER_TEMP/mocks/$1.log" 2>&1 &
+            echo $! >> "$RUNNER_TEMP/mocks/pids"
+          done
+          for i in $(seq 1 20); do
+            open=0
+            for port in 8101 8102 8103 8104; do
+              python -c "import socket,sys; s=socket.socket(); s.settimeout(0.5); sys.exit(s.connect_ex(('127.0.0.1', $port)))" && open=$((open + 1))
+            done
+            if [ "$open" -eq 4 ]; then
+              echo "포트 4개 열림 (${i}초)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::20초 안에 mock 포트 4개가 열리지 않음 (열린 수: $open)"
+          cat "$RUNNER_TEMP"/mocks/*.log
+          exit 1
+
+      - name: 대본 실행 (--inproc)
+        working-directory: agents/rca
+        run: python tests/run_scenario.py --inproc
+
+      - name: 대본 실행 (--inproc --approve)
+        working-directory: agents/rca
+        run: python tests/run_scenario.py --inproc --approve
+
+      - name: mock 종료
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/mocks/pids" ]; then
+            xargs -r kill < "$RUNNER_TEMP/mocks/pids" || true
+          fi
