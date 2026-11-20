@@ -1,13 +1,15 @@
-#!/home/ubuntu244/mins/aiops-capstone/.venv/bin/python -I
+#!/usr/bin/env python3
 """Train-Ticket v1.0.0 매니페스트를 우리 환경용으로 변환해 out/ 에 쓴다 (원본 레포는 수정 안 함).
-- secret.yaml: 서비스별 mysql 접속 정보 (모두 tsdb-mysql-leader, 원본 gen-mysql-secret.sh 와 같은 값)
+- (--secrets) 서비스별 mysql 접속 Secret 을 파일 없이 stdout 으로: python3 gen_tt.py --secrets | kubectl -n train-ticket apply -f -
+  (모두 tsdb-mysql-leader, 비밀번호는 환경 변수 TT_MYSQL_PASSWORD. 디스크에 남기지 않음)
 - svc.yaml: NodePort → ClusterIP
 - deploy-NN.yaml: 8개씩 묶음. nodeSelector role=app, 메모리 limit 조정, Java 서비스에 OTel Java 에이전트
 """
-import copy, os, yaml
+import copy, os, sys, yaml
 
-SRC = os.path.expanduser("~/mins/train-ticket/deployment/kubernetes-manifests/quickstart-k8s/yamls")
-OUT = os.path.expanduser("~/mins/aiops-infra/train-ticket/out")
+TT_SRC = os.path.expanduser(os.environ.get("TT_SRC", "~/mins/train-ticket"))  # Train-Ticket v1.0.0 clone 위치
+SRC = f"{TT_SRC}/deployment/kubernetes-manifests/quickstart-k8s/yamls"
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out")  # git 에 올리지 않음 (.gitignore)
 OTEL_IMAGE = "ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-java:2.33.1"
 OTLP = "http://otel-collector-opentelemetry-collector.monitoring.svc.cluster.local:4318"
 NON_JAVA = {"ts-avatar-service", "ts-voucher-service", "ts-news-service", "ts-ticket-office-service"}
@@ -24,14 +26,17 @@ SVC_LIST = ("assurance auth config consign-price consign contacts delivery food 
 
 os.makedirs(OUT, exist_ok=True)
 
-# 1) secrets
-secrets = []
-for s in SVC_LIST:
-    p = s.replace("-", "_").upper() + "_MYSQL_"
-    secrets.append({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": f"ts-{s}-mysql"}, "type": "Opaque",
-                    "stringData": {p + "HOST": "tsdb-mysql-leader", p + "PORT": "3306", p + "DATABASE": "ts",
-                                   p + "USER": "ts", p + "PASSWORD": "Ts_123456"}})
-yaml.safe_dump_all(secrets, open(f"{OUT}/secret.yaml", "w"), sort_keys=False)
+# 1) secrets → stdout 전용 (파일로 쓰지 않음)
+if "--secrets" in sys.argv:
+    TT_MYSQL_PASSWORD = os.environ["TT_MYSQL_PASSWORD"]
+    secrets = []
+    for s in SVC_LIST:
+        p = s.replace("-", "_").upper() + "_MYSQL_"
+        secrets.append({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": f"ts-{s}-mysql"}, "type": "Opaque",
+                        "stringData": {p + "HOST": "tsdb-mysql-leader", p + "PORT": "3306", p + "DATABASE": "ts",
+                                       p + "USER": "ts", p + "PASSWORD": TT_MYSQL_PASSWORD}})
+    sys.stdout.write(yaml.safe_dump_all(secrets, sort_keys=False))
+    sys.exit(0)
 
 # 2) services
 svcs = [d for d in yaml.safe_load_all(open(f"{SRC}/svc.yaml")) if d]
@@ -49,6 +54,14 @@ for name, d in deps.items():
     assert not pod.get("hostNetwork") and not any("hostPath" in v for v in pod.get("volumes", []) or [])
     pod["nodeSelector"] = {"role": "app"}
     c = pod["containers"][0]
+    if name == "ts-wait-order-service":
+        # 원본 버그 2개: secretRef 이름이 ts-wait-order-service(실제 Secret 은 ts-wait-order-mysql),
+        # application.yml 은 비밀번호를 WAIT_ORDER_PASSWORD 로 읽음 (Secret 키는 WAIT_ORDER_MYSQL_PASSWORD)
+        for ef in c.get("envFrom", []):
+            if ef.get("secretRef", {}).get("name") == "ts-wait-order-service":
+                ef["secretRef"]["name"] = "ts-wait-order-mysql"
+        c.setdefault("env", []).append({"name": "WAIT_ORDER_PASSWORD", "valueFrom": {"secretKeyRef": {
+            "name": "ts-wait-order-mysql", "key": "WAIT_ORDER_MYSQL_PASSWORD"}}})
     lim = LIMITS.get(name, JAVA_LIMIT)
     c.setdefault("resources", {}).setdefault("limits", {})["memory"] = lim
     req = JAVA_REQ if name not in LIMITS else ("768Mi" if name == "ts-gateway-service" else min(lim, "256Mi", key=lambda x: int(x[:-2])))

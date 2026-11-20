@@ -1,10 +1,11 @@
-#!/home/ubuntu244/mins/aiops-capstone/.venv/bin/python -I
+#!/usr/bin/env python3
 """helm post-renderer (Train-Ticket 기반 서비스용). stdin 매니페스트 → stdout.
 - 모든 파드 템플릿: nodeSelector role=app
 - Service: NodePort/LoadBalancer → ClusterIP (nodePort 제거)
 - hostPath / hostNetwork / hostPort 가 있으면 중단 (서버 설정 보호)
 - nacos StatefulSet: replicas 1, MODE=standalone, NACOS_REPLICAS=1, memory limit 1536Mi (request 1Gi 유지)
 - rabbitmq: memory limit 512Mi
+- nacos ConfigMap: NACOS_ADDRS 를 nacos-0 하나로
 """
 import sys, yaml
 
@@ -37,5 +38,8 @@ for d in docs:
             c["resources"].setdefault("limits", {})["memory"] = "1536Mi"
         if kind == "Deployment" and name == "rabbitmq":
             pod["containers"][0]["resources"].setdefault("limits", {})["memory"] = "512Mi"
+    # nacos 를 1개로 줄였으므로 클라이언트 주소도 nacos-0 하나만 (원본 템플릿은 0·1·2 고정)
+    if kind == "ConfigMap" and name == "nacos" and "NACOS_ADDRS" in d.get("data", {}):
+        d["data"]["NACOS_ADDRS"] = d["data"]["NACOS_ADDRS"].split(",")[0]
     out.append(d)
 sys.stdout.write(yaml.safe_dump_all(out, sort_keys=False))

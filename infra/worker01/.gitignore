@@ -1,0 +1,6 @@
+# 생성물 (Secret 포함) — 올리지 않음
+train-ticket/out/
+*.kubeconfig
+rca-kubeconfig.yaml
+# 설치 전 상태 기록 (서버 고유 값)
+before-*.txt
