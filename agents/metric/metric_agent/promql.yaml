@@ -1,26 +1,29 @@
-# $service · $window 를 바꿔 끼운다. 지표 이름은 Train-Ticket 계측 기준 초안이라
-# 공용 서버에서 실제 이름을 확인한 뒤 고친다.
+# $service · $window 를 바꿔 끼운다. 지표 이름은 worker01 실측 기준 (11/19, infra/worker01):
+#   HTTP — OTel Java 에이전트 → Collector → Prometheus. http_server_request_duration_seconds_* (초),
+#          라벨 service_name(= 배포 이름) · http_response_status_code · http_route.
+#          Collector 를 긁으며 붙는 namespace="monitoring"·service 라벨은 Collector 것이라 쓰지 않는다.
+#   자원 — cAdvisor (namespace · pod · container), 재시작 — kube-state-metrics.
 
 error_ratio: >-
-  sum(rate(http_server_requests_seconds_count{service="$service",status=~"5.."}[$window]))
-  / sum(rate(http_server_requests_seconds_count{service="$service"}[$window]))
+  sum(rate(http_server_request_duration_seconds_count{service_name="$service",http_response_status_code=~"5.."}[$window]))
+  / sum(rate(http_server_request_duration_seconds_count{service_name="$service"}[$window]))
 
 slow_ratio: >-
-  1 - sum(rate(http_server_requests_seconds_bucket{service="$service",le="0.5"}[$window]))
-  / sum(rate(http_server_requests_seconds_count{service="$service"}[$window]))
+  1 - sum(rate(http_server_request_duration_seconds_bucket{service_name="$service",le="0.5"}[$window]))
+  / sum(rate(http_server_request_duration_seconds_count{service_name="$service"}[$window]))
 
-rps: sum(rate(http_server_requests_seconds_count{service="$service"}[$window]))
+rps: sum(rate(http_server_request_duration_seconds_count{service_name="$service"}[$window]))
 
 error_rate: >-
-  sum(rate(http_server_requests_seconds_count{service="$service",status=~"5.."}[$window]))
-  / sum(rate(http_server_requests_seconds_count{service="$service"}[$window]))
+  sum(rate(http_server_request_duration_seconds_count{service_name="$service",http_response_status_code=~"5.."}[$window]))
+  / sum(rate(http_server_request_duration_seconds_count{service_name="$service"}[$window]))
 
 p99_ms: >-
   1000 * histogram_quantile(0.99,
-  sum by (le) (rate(http_server_requests_seconds_bucket{service="$service"}[$window])))
+  sum by (le) (rate(http_server_request_duration_seconds_bucket{service_name="$service"}[$window])))
 
-cpu_cores: sum(rate(container_cpu_usage_seconds_total{pod=~"$service-.*",container!=""}[$window]))
+cpu_cores: sum(rate(container_cpu_usage_seconds_total{namespace="train-ticket",pod=~"$service-.*",container!="",container!="POD"}[$window]))
 
-mem_mib: sum(container_memory_working_set_bytes{pod=~"$service-.*",container!=""}) / 1048576
+mem_mib: sum(container_memory_working_set_bytes{namespace="train-ticket",pod=~"$service-.*",container!="",container!="POD"}) / 1048576
 
-restarts: sum(increase(kube_pod_container_status_restarts_total{pod=~"$service-.*"}[$window]))  # kube-state-metrics
+restarts: sum(increase(kube_pod_container_status_restarts_total{namespace="train-ticket",pod=~"$service-.*"}[$window]))  # kube-state-metrics

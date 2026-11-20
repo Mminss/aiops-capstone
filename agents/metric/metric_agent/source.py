@@ -1,6 +1,6 @@
 """지표를 어디서 읽는지. 공용 서버가 생기기 전에는 FakeMetricSource 로 개발한다.
 
-PromQL 은 promql.yaml 에 있고, Train-Ticket 실제 지표 이름은 공용 서버에서 확인 후 고친다.
+PromQL 은 promql.yaml 에 있다 (worker01 실측 지표 이름: OTel http_server_request_duration_seconds_* · cAdvisor · kube-state-metrics).
 """
 from __future__ import annotations
 
