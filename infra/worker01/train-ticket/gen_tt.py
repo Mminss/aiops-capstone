@@ -15,6 +15,9 @@ OTLP = "http://otel-collector-opentelemetry-collector.monitoring.svc.cluster.loc
 NON_JAVA = {"ts-avatar-service", "ts-voucher-service", "ts-news-service", "ts-ticket-office-service"}
 LIMITS = {"ts-gateway-service": "1536Mi", "ts-ui-dashboard": "500Mi", **{s: "384Mi" for s in NON_JAVA}}
 JAVA_LIMIT, JAVA_REQ = "768Mi", "384Mi"
+# 장애 대상 5개: 누수 실험 여유(메모리 1Gi)와 정상 상태 throttling 제거(CPU 1코어). 가벼운 부하에서 768Mi 의 82~83%, throttled 13~27% 였음
+FAULT_TARGETS = {"ts-order-service", "ts-auth-service", "ts-route-service", "ts-train-service", "ts-travel-service"}
+TARGET_MEM_LIMIT, TARGET_CPU_LIMIT = "1024Mi", "1"
 # 첫 묶음: 장애 대상(order·auth·route·train) + 이들이 기대는 서비스. travel 은 2번째 묶음
 FIRST = ["ts-auth-service", "ts-user-service", "ts-verification-code-service", "ts-route-service",
          "ts-train-service", "ts-station-service", "ts-config-service", "ts-order-service"]
@@ -62,8 +65,10 @@ for name, d in deps.items():
                 ef["secretRef"]["name"] = "ts-wait-order-mysql"
         c.setdefault("env", []).append({"name": "WAIT_ORDER_PASSWORD", "valueFrom": {"secretKeyRef": {
             "name": "ts-wait-order-mysql", "key": "WAIT_ORDER_MYSQL_PASSWORD"}}})
-    lim = LIMITS.get(name, JAVA_LIMIT)
+    lim = TARGET_MEM_LIMIT if name in FAULT_TARGETS else LIMITS.get(name, JAVA_LIMIT)
     c.setdefault("resources", {}).setdefault("limits", {})["memory"] = lim
+    if name in FAULT_TARGETS:
+        c["resources"]["limits"]["cpu"] = TARGET_CPU_LIMIT
     req = JAVA_REQ if name not in LIMITS else ("768Mi" if name == "ts-gateway-service" else min(lim, "256Mi", key=lambda x: int(x[:-2])))
     c["resources"].setdefault("requests", {})["memory"] = req
     if name in NON_JAVA or name == "ts-ui-dashboard":

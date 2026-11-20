@@ -11,8 +11,8 @@ metadata:
   namespace: train-ticket
 spec:
   hard:
-    limits.memory: 40Gi
-    requests.memory: 40Gi
+    limits.memory: 42Gi
+    requests.memory: 42Gi
 ---
 # limit 을 안 적은 컨테이너에 붙는 기본값 (5단계에서 서비스별로 조정 가능)
 apiVersion: v1

@@ -16,7 +16,7 @@
 ```
 kind 클러스터 aiops-mins (kindest/node:v1.27.3)
 ├─ control-plane            docker 메모리 상한 4g
-├─ aiops-mins-worker        role=app         상한 44g  ← Train-Ticket (ns train-ticket, quota 40Gi)
+├─ aiops-mins-worker        role=app         상한 44g  ← Train-Ticket (ns train-ticket, quota 42Gi)
 └─ aiops-mins-worker2       role=monitoring  상한 22g  ← Prometheus·OTel Collector·Loki·Tempo·Grafana·이벤트 수집기
                                                          (6단계: Chaos Mesh controller, Locust)
 Train-Ticket Java 서비스 ──OTel Java 에이전트(OTLP)──▶ OTel Collector ─┬─ 지표 ▶ Prometheus (:8889 scrape, 5s)
@@ -32,7 +32,7 @@ K8s 이벤트 ── kubernetes-event-exporter ──▶ Loki  {job="k8s-events"
 |---|---|
 | `env.example.sh` | 작업 환경 변수. 서버에서는 `~/mins/env.sh` 로 복사해 `source` |
 | `kind-aiops-mins.yaml` | kind 클러스터 설정 (노드 3개, 라벨, 이미지 sha 고정, API 서버 127.0.0.1) |
-| `ns-train-ticket.yaml` | 네임스페이스 train-ticket + ResourceQuota 40Gi + LimitRange |
+| `ns-train-ticket.yaml` | 네임스페이스 train-ticket + ResourceQuota 42Gi + LimitRange |
 | `monitoring/*.values.yaml` | 관측 도구 helm values |
 | `monitoring/event-exporter.yaml` | K8s 이벤트 → Loki 매니페스트 |
 | `train-ticket/postrender.py` | 기반 서비스 helm post-renderer (role=app, ClusterIP, hostPath 차단, nacos standalone) |
@@ -87,7 +87,7 @@ for c in aiops-mins-control-plane aiops-mins-worker aiops-mins-worker2; do
   docker inspect -f '{{.Name}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' $c; done
 
 kubectl get nodes --show-labels        # worker=role=app, worker2=role=monitoring
-kubectl apply -f ns-train-ticket.yaml  # quota 40Gi, LimitRange
+kubectl apply -f ns-train-ticket.yaml  # quota 42Gi, LimitRange
 ```
 주의: kubelet 은 docker 상한을 모르고 노드마다 호스트 전체 메모리로 인식한다. quota 와 docker 상한이 실제 안전장치.
 
@@ -198,6 +198,45 @@ kubectl delete -f ~/mins/aiops-infra/gen/smoke-load.yaml
 - 원본 Train-Ticket 버그로 `gen_tt.py` 가 고치는 것: ts-wait-order-service 의 secretRef 이름(→ `ts-wait-order-mysql`)과
   비밀번호 환경 변수(`WAIT_ORDER_PASSWORD`).
 - 로그인(`/api/v1/users/login`)은 BCrypt 라 CPU limit 500m 에서 1회 약 4초. 부하 스크립트에서 로그인을 매번 부르면 auth 앞에 줄이 선다.
+
+### 6. 부하·장애·수집
+| 파일 | 역할 |
+|---|---|
+| `gen/locustfile.py` | Locust. `MODE=base` 30분 주기 사인파(평소 rps 의 0.5~1.5배, 로그인 약 3.8% 포함), `MODE=surge` 대상 엔드포인트만 선형 증가. 세션 토큰은 프로세스당 1번 로그인해 공유(50분마다 갱신) |
+| `gen/load-base.yaml` | 상시 부하 Deployment (namespace load, role=monitoring, locustio/locust:2.31.8) |
+| `gen/chaos-mesh.values.yaml` | Chaos Mesh 2.8.7 values (controller → monitoring 노드, chaos-daemon → app 노드만, train-ticket namespace 만 주입 허용) |
+| `gen/run_experiment.py` | 실행 1회: 정상(기본 60분 = 부하 2바퀴) → 장애 서서히(20~40분) → 제거 → 수집. `--fault none` = 정상만. `--dry-run` 으로 만들 객체만 확인 |
+| `gen/collect.py` | Prometheus·Loki → `~/mins/data/<날짜-시각>_<서비스>_<장애>/` (RE2 형식) |
+| `gen/run_campaign.sh` | 정상 전용 3시간 → 여러 장애 실행을 차례로 (tmux 세션 exp) |
+
+```bash
+# (1) Chaos Mesh (우리 클러스터에만, 설치됨 2026-11-20)
+helm repo add chaos-mesh https://charts.chaos-mesh.org
+helm upgrade --install chaos-mesh chaos-mesh/chaos-mesh --version 2.8.7 -n chaos-mesh --create-namespace \
+  --kube-context kind-aiops-mins -f ~/mins/aiops-infra/gen/chaos-mesh.values.yaml
+kubectl annotate ns train-ticket chaos-mesh.org/inject=enabled
+# (2) 상시 주기 부하
+kubectl create ns load --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n load create configmap locustfile --from-file=locustfile.py=$HOME/mins/aiops-infra/gen/locustfile.py --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f ~/mins/aiops-infra/gen/load-base.yaml
+# (3) 실행 1회 (port-forward 세션 pf 필요)
+python3 ~/mins/aiops-infra/gen/run_experiment.py --svc ts-order-service --fault mem            # 램프 20~40분 무작위
+python3 ~/mins/aiops-infra/gen/run_experiment.py --svc ts-order-service --fault delay --dry-run
+# (4) 몇 시간
+tmux new -d -s exp "bash ~/mins/aiops-infra/gen/run_campaign.sh 2>&1 | tee -a ~/mins/data/campaign.log"
+```
+
+| 장애 | 방법 | 서서히 키우는 방식 (기본 60초마다 한 칸) |
+|---|---|---|
+| mem (메모리 누수) | StressChaos memory (memStress) | 칸마다 객체 1개 **추가** → 계단식 증가. 총량 = 시작 때 working set → limit 의 95%. 2.8.7 CRD 에 `time`(서서히) 필드 없음. 시험: 100MB 5분 동안 CPU 증가 없음(5.2m→4.9m) |
+| cpu (CPU 증가) | StressChaos cpu | 칸마다 worker(load=칸 크기 %) **추가** → 총 +0.8코어 |
+| traffic (트래픽 증가) | Locust `MODE=surge` Deployment | 대상 엔드포인트만 0 → 20 rps 선형 (auth 는 로그인이라 rps 를 낮게) |
+| delay (네트워크 지연) | NetworkChaos delay (나가는 방향) | 칸마다 새 값으로 **교체**, 0 → 300ms (교체 사이 1~2초 빈틈) |
+
+데이터 폴더: `simple_metrics.csv`(5초, time=unix 초; cpu=코어, mem=바이트, latency-50/90/99=초, error·workload=건/초, rate 창 30초),
+`logs.csv`(time=Loki 수집 시각 unix 초), `events.csv`(대상 서비스 K8s 이벤트, Chaos Mesh 자신의 이벤트는 정답 누설이라 제외),
+`inject_time.txt`, `inject_end.txt`(unix 초), `ramp.csv`(칸마다 time, step, intensity, unit: MB·core·ms·rps), `meta.json`(실행 설정), `collect.json`(행 수·빠진 열).
+정상 전용(`_normal_none`) 폴더엔 inject_*.txt·ramp.csv·events.csv 없음.
 
 ## 정리
 ```bash
