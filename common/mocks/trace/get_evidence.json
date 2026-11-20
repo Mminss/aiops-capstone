@@ -1,4 +1,30 @@
-{ "msg_id":"tr-res-INC-20261106-003-1", "reply_to":"rca-req-INC-20261106-003-4",
-  "type":"none", "source":"trace", "incident_id":"INC-20261106-003",
-  "service":"ts-order-service", "observed_at":"2026-11-06T05:20:01.120Z",
-  "basis":null, "context":{"status":"normal"}, "evidence":[] }
+{
+  "msg_id": "tr-res-mock-1",
+  "reply_to": null,
+  "type": "none",
+  "source": "trace",
+  "incident_id": null,
+  "service": "ts-order-service",
+  "observed_at": "2026-11-09T05:22:10.000Z",
+  "basis": null,
+  "context": {"status": "evidence_available", "data_mode": "mock_fixture"},
+  "evidence": [{
+    "id": "tr-ev-1",
+    "ev_code": "EV-12",
+    "detail": "ts-order-service -> ts-payment-service p95 latency 증가 (고정 Mock 샘플)",
+    "data": {
+      "caller": "ts-order-service",
+      "callee": "ts-payment-service",
+      "p95_ms": 620,
+      "p99_ms": 870,
+      "error_span_count": 3,
+      "sample_count": 134,
+      "baseline": {"p95_ms": 85, "p99_ms": 130, "median_ms": 52,
+                   "mad_ms": 11, "source": "static_config"},
+      "window": {"from": "2026-11-09T05:21:00.000Z", "to": "2026-11-09T05:22:00.000Z"},
+      "representative_trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "latency_source": "callee_span",
+      "metric_context": null
+    }
+  }]
+}

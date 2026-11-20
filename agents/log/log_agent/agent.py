@@ -57,6 +57,9 @@ def ev_code_for(tc: TemplateCount) -> str | None:
 
 
 QUIET = timedelta(minutes=10)  # 같은 서비스 예측 카드 중복 억제
+HISTORY_SEQ = 256              # 예측 모델 입력: 최근 템플릿 256개 (model.SEQ 와 같게)
+HISTORY_LEN = 4096             # 보관 줄 수 — 최근 60초 로그 양도 여기서 센다 (분당 4천 줄 넘는 서비스면 늘리기)
+HISTORY_WIN = timedelta(minutes=10)
 
 
 class FixedLogPredictor:
@@ -68,7 +71,7 @@ class FixedLogPredictor:
             service, horizon, prob = item.split(":")
             self.table[service] = (int(horizon), float(prob))
 
-    async def predict(self, service: str, at: datetime) -> tuple[int, float] | None:
+    async def predict(self, service: str, at: datetime, history=None) -> tuple[int, float] | None:
         return self.table.get(service)
 
 
@@ -80,7 +83,7 @@ class LogAgent:
         policy: Policy | None = None,
         ids: IdGen | None = None,
         book: TemplateBook | None = None,
-        predictor: FixedLogPredictor | None = None,
+        predictor=None,  # FixedLogPredictor | model.CnnLogPredictor
         clock: Callable[[], datetime] = now_utc,
         k8s_events: LogSource | None = None,
         metric: MetricProbe | None = None,
@@ -102,6 +105,7 @@ class LogAgent:
         self._cursor: dict[str, datetime] = {}
         self._active: dict[str, set[str]] = defaultdict(set)  # 이미 카드를 보낸, 아직 높은 템플릿
         self._last_pred: dict[str, tuple[datetime, float]] = {}  # 서비스 → 마지막 예측 카드 (시각, 확률)
+        self._recent: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_LEN))  # 서비스 → 최근 (시각, 템플릿) — 예측 모델 입력
         # 서비스 → 템플릿 → 최근 (시각, trace_id). 카드 만들 때 trace.check_trace_ids 로 넘긴다
         self._trace_ids: dict[str, dict[str, deque]] = defaultdict(lambda: defaultdict(lambda: deque(maxlen=50)))
 
@@ -117,6 +121,7 @@ class LogAgent:
         if lv and tid not in self._levels:
             self._levels[tid] = lv
         self._counts[service][self._minute(at)][tid] += 1
+        self._recent[service].append((at, tid))
         if trace_id := trace_id_of(line):
             self._trace_ids[service][tid].append((at, trace_id))
         return tid
@@ -219,11 +224,24 @@ class LogAgent:
         results = await self.trace.check(service, ids[:MAX_TRACE_IDS], self.rca.incidents.get(service))
         return None if results is None else summarize_traces(results)
 
+    def history(self, service: str, at: datetime) -> tuple[list[str], float]:
+        """예측 모델 입력: (최근 10분 안 템플릿 번호 최대 256개, 로그 양 = 최근 60초 줄 수 / 평소 분당 줄 수).
+        평소 = 탐지 기준 기간(baseline_window_min, 최근 10분 앞)에서 기록이 있는 분들의 평균. 기록이 없으면 1.0(평소와 같다고 봄)."""
+        tids = [t for a, t in self._recent[service] if at - HISTORY_WIN <= a < at][-HISTORY_SEQ:]
+        last60 = sum(1 for a, _ in self._recent[service] if at - timedelta(seconds=60) <= a < at)
+        rule = self.policy["log_detection"]
+        end = self._minute(at) - timedelta(minutes=rule["window_min"])
+        start = end - timedelta(minutes=rule["baseline_window_min"])
+        minutes = [sum(c.values()) for m, c in self._counts[service].items() if start <= m < end]
+        if not minutes:
+            return tids, 1.0
+        return tids, last60 / max(sum(minutes) / len(minutes), 1.0)
+
     async def predict(self, service: str) -> dict | None:
         """1분마다. 확률이 θ(초안 0.5) 이상이면 prediction 카드. 늘고 있는 템플릿을 증거로 붙인다.
         중복 억제 (E, 10/6): 10분 안에는 다시 안 보냄, 단 확률이 0.1 넘게 오르면 보냄."""
         at = self.clock()
-        pred = await self.predictor.predict(service, at)
+        pred = await self.predictor.predict(service, at, self.history(service, at))
         if not pred or pred[1] < self.policy["send_floor"]["log_prediction"]:
             return None
         horizon, prob = pred
@@ -234,7 +252,7 @@ class LogAgent:
         rising = sorted((tc for tc in self.window_counts(service, at) if tc.count > tc.baseline), key=lambda tc: -tc.ratio)
         card = make_card(
             msg_id=self.ids.msg_id(service, at), type="prediction", source="log", service=service,
-            observed_at=at, basis="pattern", context={"model_ver": "fixed-v0"},
+            observed_at=at, basis="pattern", context={"model_ver": getattr(self.predictor, "model_ver", "fixed-v0")},
             evidence=[self._evidence(tc, self.policy["log_detection"]["window_min"], "EV-16") for tc in rising[:3]],
             horizon_min=horizon, probability=prob,
         )

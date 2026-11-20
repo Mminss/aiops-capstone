@@ -288,17 +288,25 @@ def test_outcome_plus_one_resolves_and_stores_evaluation(monkeypatch, capsys):
     assert args["outcome"] == 1 and args["resolved_at"] == inc["closed_at"] and args["opened_at"] == inc["opened_at"]
     query = [a for ag, t, a in calls if (ag, t) == ("knowledge", "search_cases")][-1]["query"]
     assert args["symptom"] == query == inc["symptom"] and query
-    assert args["recovery_s"] == 95 and args["confidence"] == inc["confidence"]
+    assert args["recovery_s"] == 95 and args["confidence"] == inc["confidence"] and args["status"] == "resolved"
     assert "resource_shortage" in args["refuted_causes"] and all(isinstance(c, str) for c in args["refuted_causes"])
-    assert args["actions"] == [{"action_id": "A3", "t0": inc["actions"][0]["t0"], "outcome": 1, "reward": 1,
+    # 보상 공식 (SPEC 9절): Δlat (820−210)/820 · ΔSLO 없음 0 · A3 cost 0.2 · disruption 0.3 + side_effect 1개 × 0.2 · 95/120 · 예측으로 열려 L2 → pro 1
+    w = planner.load_policy()["reward"]
+    expect = round(w["w_lat"] * (820 - 210) / 820 - w["w_res"] * 0.2 - w["w_dis"] * 0.5 - w["w_rec"] * 95 / 120 + w["w_pro"] * 1, 4)
+    assert expect == pytest.approx(0.324, abs=1e-3)
+    assert args["actions"] == [{"action_id": "A3", "t0": inc["actions"][0]["t0"], "outcome": 1, "reward": expect,
                                 "side_effect": ["pod 재시작 1회"]}]                 # 검증 카드 값 그대로
+    assert inc["actions"][0]["reward"]["reward"] == expect and inc["actions"][0]["reward"]["terms"]["dis"] == -0.5
     assert {"source", "evidence_id", "usage"} <= set(args["evidence_refs"][0]) and len(args["evidence_refs"]) >= 3
     assert inc["evaluation"] == {"accepted": True, "knowledge_id": "KN-0032"}       # mock 응답
+    assert inc["max_level"] == 2 and inc["opened_by"] == "prediction"
 
-    # 점수표: reward = outcome 그대로. score = (1-α)·0.6 + α·1
+    # 점수표: score = (1-α)·0.6 + α·reward. 로그에 항별 값
     alpha = planner.load_policy()["alpha"]
     assert before == 0.6
-    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * 1, 4)
+    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * expect, 4)
+    out = capsys.readouterr().out
+    assert "점수표 memory_leak/L2/A3 outcome=+1 reward=+0.32 (slo +0.00 lat +0.74 res -0.20 dis -0.50 rec -0.79 pro +1)" in out
 
 
 def test_next_card_after_close_opens_new_incident(monkeypatch, capsys):
@@ -327,8 +335,13 @@ def test_outcome_zero_or_minus_one_escalates_and_closes(monkeypatch, capsys, out
     assert inc["outcome"] == outcome
     se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
     assert len(se) == 1 and se[0]["outcome"] == outcome and se[0]["actions"][0]["side_effect"] is None
+    assert se[0]["status"] == "escalated"
+    # 보상: 0 → 비용 항만 (음수) · −1 → −1 고정 (SPEC 9절)
+    w = planner.load_policy()["reward"]
+    expect = -1.0 if outcome == -1 else round(-w["w_res"] * 0.2 - w["w_dis"] * 0.3 - w["w_rec"] * 95 / 120, 4)
+    assert se[0]["actions"][0]["reward"] == expect and expect < 0
     alpha = planner.load_policy()["alpha"]
-    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * outcome, 4)
+    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * expect, 4)
 
 
 def test_store_evaluation_failure_keeps_incident_closed(monkeypatch, capsys):
@@ -385,3 +398,247 @@ def test_verification_card_cancels_timeout(monkeypatch, capsys):
     res, _, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
     assert inc["status"] == "resolved" and inc["note"] is None
+
+
+# ---- outcome −1 + RCA_EXECUTE=1: 롤백 실행 → rolled_back ----
+def _executed_flow(monkeypatch, outcome, rollback_rc=0, env="1"):
+    """실제 적용된 조치(가짜 kubectl, RCA_EXECUTE=1)에 검증 카드를 보낸다. rollback_rc 는 롤백 명령의 반환코드."""
+    from tests.test_actuator import fake_deployment
+    ran = fake_deployment(monkeypatch)                                             # get -o json → 2Gi, 나머지 returncode 0
+    real_run = server.actuator.subprocess.run
+
+    def run_(args, **kw):
+        if "--limits=memory=2Gi" in args:                                          # 롤백 명령만 rollback_rc
+            ran.append(args)
+            return server.actuator.subprocess.CompletedProcess(args, rollback_rc, "deployment.apps/ts-order-service resource requirements updated" if rollback_rc == 0 else "", "" if rollback_rc == 0 else "Error from server (Forbidden): cannot patch")
+        return real_run(args, **kw)
+
+    monkeypatch.setattr(server.actuator.subprocess, "run", run_)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+
+    async def then(inc_id):
+        inc = server.store.incidents[inc_id]
+        assert inc.actions[0]["executed"]["ok"] is True                           # 실제 적용됨
+        if env != "1":
+            monkeypatch.delenv("RCA_EXECUTE")
+        return server.report_verification(verification_card(inc_id, outcome))
+
+    res, ver_res, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    return res[0]["incident_id"], ver_res, calls, ran
+
+
+def test_outcome_minus_one_rolls_back_and_closes_rolled_back(monkeypatch, capsys):
+    inc_id, ver_res, calls, ran = _executed_flow(monkeypatch, -1)
+    inc = server.get_incident(incident_id=inc_id)
+    assert ver_res["accepted"] is True
+    assert inc["status"] == "rolled_back" and inc["note"] is None and inc["closed_at"] is not None and inc["outcome"] == -1
+    a = inc["actions"][0]
+    assert a["rolled_back"]["ok"] is True and a["rolled_back"]["at"]
+    assert a["rolled_back"]["command"] == "kubectl set resources deployment/ts-order-service --limits=memory=2Gi -n default"
+    assert " ".join(ran[-1]) == a["rolled_back"]["command"]                       # 롤백이 마지막 kubectl
+    se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
+    assert len(se) == 1 and se[0]["outcome"] == -1 and se[0]["resolved_at"] == inc["closed_at"]
+    assert inc["evaluation"] == {"accepted": True, "knowledge_id": "KN-0032"}
+    assert server.store.incidents[inc_id].verification_timer is None
+
+
+def test_rollback_failure_escalates(monkeypatch, capsys):
+    inc_id, _, calls, _ = _executed_flow(monkeypatch, -1, rollback_rc=1)
+    inc = server.get_incident(incident_id=inc_id)
+    assert inc["status"] == "escalated" and inc["note"].startswith("롤백 실패: ") and "Forbidden" in inc["note"]
+    assert inc["closed_at"] is not None and inc["actions"][0]["rolled_back"]["ok"] is False
+    assert any((ag, t) == ("knowledge", "store_evaluation") for ag, t, _ in calls)
+
+
+def test_outcome_minus_one_without_execute_env_is_manual_rollback(monkeypatch, capsys):
+    """조치는 적용됐지만 검증 시점에 RCA_EXECUTE 가 꺼져 있으면 롤백을 돌리지 않는다 — 수동 롤백 escalated."""
+    inc_id, _, _, ran = _executed_flow(monkeypatch, -1, env="")
+    inc = server.get_incident(incident_id=inc_id)
+    assert inc["status"] == "escalated" and inc["note"] == "악화 — 수동 롤백 필요" and inc["actions"][0]["rolled_back"] is None
+    assert not any("--limits=memory=2Gi" in a for a in ran)
+
+
+def test_outcome_plus_one_after_execute_resolves_without_rollback(monkeypatch, capsys):
+    inc_id, _, _, ran = _executed_flow(monkeypatch, 1)
+    inc = server.get_incident(incident_id=inc_id)
+    assert inc["status"] == "resolved" and inc["actions"][0]["rolled_back"] is None
+    assert not any("--limits=memory=2Gi" in a for a in ran)
+
+
+# ---- 닫힌 장애에 revised: true 검증 카드 (Metric 의 정정) ----
+def _revised_flow(monkeypatch, first, revised, env="1"):
+    """실제 적용된 조치(가짜 kubectl, RCA_EXECUTE=1)에 검증 카드 first 로 닫은 뒤, 뒤처리까지 끝나고 revised 카드를 보낸다."""
+    from tests.test_actuator import fake_deployment
+    ran = fake_deployment(monkeypatch)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+
+    async def then(inc_id):
+        inc = server.store.incidents[inc_id]
+        assert inc.actions[0]["executed"]["ok"] is True
+        r1 = server.report_verification(verification_card(inc_id, first))
+        while server._tasks:
+            await asyncio.gather(*list(server._tasks))
+        closed_at = server.get_incident(incident_id=inc_id)["closed_at"]
+        assert closed_at is not None
+        if env != "1":
+            monkeypatch.delenv("RCA_EXECUTE")
+        r2 = server.report_verification(verification_card(inc_id, revised, msg_id="met-ver-2", revised=True))
+        return r1, r2, closed_at
+
+    res, (r1, r2, closed_at), calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
+    return res[0]["incident_id"], r1, r2, closed_at, se, ran
+
+
+def formula_reward(outcome, side_effects=0):
+    """verification_card 기본값(p99 820→210, decided_at_s 95, max_wait_s 120, A3 cost 0.2 disruption 0.3, 예측으로 열려 pro 1)의 보상 공식 값."""
+    from rca import planner
+    w = planner.load_policy()["reward"]
+    if outcome == -1:
+        return -1.0
+    cost = -w["w_res"] * 0.2 - w["w_dis"] * min(1.0, 0.3 + side_effects * w["side_effect_penalty"]) - w["w_rec"] * 95 / 120
+    return round(cost, 4) if outcome == 0 else round(cost + w["w_lat"] * (820 - 210) / 820 + w["w_pro"] * 1, 4)
+
+
+def test_revised_minus_one_after_resolved_rolls_back_and_corrects(monkeypatch, capsys):
+    """resolved(+1) 로 닫힌 뒤 revised −1: 실행됐으니 롤백 → rolled_back, store_evaluation 같은 incident_id 로 재전송, 점수표 정정."""
+    from rca import planner
+    inc_id, r1, r2, closed_at, se, ran = _revised_flow(monkeypatch, 1, -1)
+    inc = server.get_incident(incident_id=inc_id)
+    assert r1["accepted"] is True and "note" not in r1
+    assert r2["accepted"] is True and r2["note"] == "revised (resolved → rolling back)"
+    assert inc["status"] == "rolled_back" and inc["outcome"] == -1 and inc["note"] is None
+    assert inc["closed_at"] is not None and inc["closed_at"] != closed_at                  # 다시 닫힘
+    a = inc["actions"][0]
+    assert a["rolled_back"]["ok"] is True and " ".join(ran[-1]) == a["rolled_back"]["command"]
+    assert [s["incident_id"] for s in se] == [inc_id, inc_id]                             # 같은 incident_id 로 두 번 (upsert)
+    assert [s["outcome"] for s in se] == [1, -1] and [s["status"] for s in se] == ["resolved", "rolled_back"]
+    assert se[1]["resolved_at"] == inc["closed_at"]
+    # 정정 때도 보상 공식으로 다시 계산: 첫 카드 +1 은 식 값, revised −1 은 −1 고정 (SPEC 9절)
+    assert [s["actions"][0]["reward"] for s in se] == [formula_reward(1), -1.0]
+    assert inc["actions"][0]["reward"]["reward"] == -1.0                                 # actions[0].reward 도 정정값으로 덮임
+    alpha = planner.load_policy()["alpha"]
+    after_plus = round((1 - alpha) * 0.6 + alpha * formula_reward(1), 4)
+    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * after_plus + alpha * -1, 4)   # 정정 reward −1 로 한 번 더
+
+
+def test_revised_zero_after_resolved_escalates_with_correction_note(monkeypatch, capsys):
+    from rca import planner
+    inc_id, _, r2, closed_at, se, ran = _revised_flow(monkeypatch, 1, 0)
+    inc = server.get_incident(incident_id=inc_id)
+    assert r2["note"] == "revised (resolved → escalated)"
+    assert inc["status"] == "escalated" and inc["note"] == "정정 — 조치 효과 없음" and inc["outcome"] == 0
+    assert inc["closed_at"] is not None and inc["closed_at"] != closed_at
+    assert inc["actions"][0]["rolled_back"] is None and not any("--limits=memory=2Gi" in a for a in ran)   # 롤백 없음
+    assert [s["outcome"] for s in se] == [1, 0] and se[1]["status"] == "escalated" and se[1]["incident_id"] == inc_id
+    # 정정 0 의 reward 는 공식대로 비용 항만 (음수) — outcome 0 을 그대로 넣지 않는다
+    expect0 = formula_reward(0)
+    assert se[1]["actions"][0]["reward"] == expect0 and expect0 < 0
+    assert inc["actions"][0]["reward"]["reward"] == expect0 and inc["actions"][0]["reward"]["terms"]["lat"] == 0
+    alpha = planner.load_policy()["alpha"]
+    after_plus = round((1 - alpha) * 0.6 + alpha * formula_reward(1), 4)
+    assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * after_plus + alpha * expect0, 4)
+
+
+def test_revised_plus_one_after_escalated_is_recorded_only(monkeypatch, capsys):
+    inc_id, _, r2, closed_at, se, _ = _revised_flow(monkeypatch, 0, 1)
+    inc = server.get_incident(incident_id=inc_id)
+    assert r2["accepted"] is True and r2["note"] == "already_closed (escalated)"
+    assert inc["status"] == "escalated" and inc["note"] == "조치 효과 없음 — 사람 확인" and inc["outcome"] == 0
+    assert inc["closed_at"] == closed_at and len(se) == 1                                 # 상태·닫힌 시각 그대로, 재전송 없음
+    assert len(server.store.incidents[inc_id].verifications) == 2                           # 기록만
+
+
+def test_revised_minus_one_without_execute_env_is_manual_rollback_note(monkeypatch, capsys):
+    """정정 −1 인데 RCA_EXECUTE 가 꺼져 있으면 롤백은 못 돌리고 정정 note 로 escalated."""
+    inc_id, _, r2, _, se, ran = _revised_flow(monkeypatch, 1, -1, env="")
+    inc = server.get_incident(incident_id=inc_id)
+    assert r2["note"] == "revised (resolved → escalated)"
+    assert inc["status"] == "escalated" and inc["note"] == "정정 — 악화, 수동 롤백 필요" and inc["outcome"] == -1
+    assert not any("--limits=memory=2Gi" in a for a in ran) and [s["outcome"] for s in se] == [1, -1]
+
+
+def test_revised_card_on_open_incident_is_normal_verification(monkeypatch, capsys):
+    """열린(verifying) 장애에 revised: true 가 와도 보통 검증 카드처럼 닫는다."""
+    async def then(inc_id):
+        return server.report_verification(verification_card(inc_id, 1, revised=True))
+
+    res, r, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert "note" not in r and inc["status"] == "resolved"
+
+
+# ---- 파이프라인 escalated 는 policy escalated_close_s 뒤 닫힘 → 같은 서비스 다음 카드는 새 INC ----
+def test_pipeline_escalated_closes_after_timeout_then_new_incident(monkeypatch, capsys):
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.1})
+    ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]      # L2 인데 EV-05 없음 → 원인 없음
+
+    async def then(inc_id):
+        inc = server.store.incidents[inc_id]
+        assert inc.status == "escalated" and inc.is_open and inc.note.startswith("원인 없음")
+        early = server.report_evidence(trace_detection())                                  # 닫히기 전 → 붙음 (단계 그대로, 재실행 없음)
+        await asyncio.sleep(0.3)
+        nxt = server.report_evidence(metric_prediction(msg_id="met-second-wave", evidence=ev17_only))
+        return early, nxt
+
+    res, (early, nxt), calls = _flow(monkeypatch, [metric_prediction(evidence=ev17_only)], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert early["attached"] is True and early["incident_id"] == res[0]["incident_id"]
+    assert inc["status"] == "escalated" and inc["closed_at"] is not None and inc["note"].startswith("원인 없음")   # note 유지
+    assert inc["outcome"] is None and not any((ag, t) == ("knowledge", "store_evaluation") for ag, t, _ in calls)
+    assert nxt["attached"] is False and nxt["incident_id"] != res[0]["incident_id"] and nxt["incident_id"].endswith("-002")
+
+
+def test_level_1_unknown_cause_does_not_close_after_timeout(monkeypatch, capsys):
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.1})
+
+    async def then(inc_id):
+        await asyncio.sleep(0.3)
+        return server.report_evidence(trace_detection())
+
+    res, nxt, _ = _flow(monkeypatch, [log_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert inc["status"] == "diagnosing" and inc["closed_at"] is None and inc["note"] == "원인 불명 — 추가 증거 대기"
+    assert nxt["attached"] is True                                                          # 여전히 열려 있어 붙는다
+
+
+def test_outcome_minus_one_dry_run_only_is_manual_rollback(monkeypatch, capsys):
+    """kubectl 없음(전부 가정값 → dry-run 까지) 이면 RCA_EXECUTE=1 이어도 적용된 게 없으니 롤백 없이 escalated."""
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+
+    async def then(inc_id):
+        a = server.store.incidents[inc_id].actions[0]
+        assert a["executed"]["ok"] is None and a["executed"]["reason"].startswith("가정값 있음") and a["rollback_command"] is None
+        return server.report_verification(verification_card(inc_id, -1))
+
+    res, _, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert inc["status"] == "escalated" and inc["note"] == "악화 — 수동 롤백 필요"
+
+
+# ---- 바인드 주소: RCA_HOST·RCA_PORT 환경변수, 없으면 127.0.0.1:8105 ----
+def test_bind_defaults_to_localhost_without_env(monkeypatch):
+    monkeypatch.delenv("RCA_HOST", raising=False)
+    monkeypatch.delenv("RCA_PORT", raising=False)
+    assert server.bind() == ("127.0.0.1", 8105)
+    monkeypatch.setenv("RCA_HOST", "")                                                      # 빈 값도 기본값
+    monkeypatch.setenv("RCA_PORT", "")
+    assert server.bind() == ("127.0.0.1", 8105)
+
+
+def test_bind_reads_env(monkeypatch):
+    monkeypatch.setenv("RCA_HOST", "0.0.0.0")
+    monkeypatch.setenv("RCA_PORT", "9105")
+    assert server.bind() == ("0.0.0.0", 9105)
+    monkeypatch.setenv("RCA_PORT", "abc")
+    with pytest.raises(ValueError):
+        server.bind()
+
+
+def test_mcp_settings_come_from_bind():
+    assert (server.mcp.settings.host, server.mcp.settings.port) == (server.HOST, server.PORT)
+    assert isinstance(server.mcp.settings.port, int)

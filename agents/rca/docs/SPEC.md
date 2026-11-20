@@ -50,13 +50,33 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 |---|---|---|
 | +1 | `resolved` | null |
 | 0 | `escalated` | `조치 효과 없음 — 사람 확인` |
-| −1 | `escalated` | `악화 — 수동 롤백 필요` |
+| −1 (조치가 실제 적용됐고 `RCA_EXECUTE=1`이고 카탈로그 `rollback_cmd`가 있으면) | 롤백 실행 → `rolled_back` (롤백 실패면 `escalated`) | null / `롤백 실패: …` |
+| −1 (그 밖에: dry-run까지만, RCA_EXECUTE 없음, A11처럼 rollback_cmd 없음) | `escalated` | `악화 — 수동 롤백 필요` |
 
-닫힌 뒤 뒤에서(응답은 기다리지 않음) ① 점수표 `planner.update(cause, level, action_id, reward=outcome)` (1차는 reward = outcome 그대로)
+−1 롤백은 뒤에서 돈다(kubectl subprocess, to_thread). 도는 동안 `status: executing`, `note: 악화 — 롤백 실행 중`, `closed_at: null`이고 끝나면 닫힌다.
+롤백 결과는 `actions[0].rolled_back = {ok, command, output, at}`. 8절 참고.
+
+닫힌 뒤 뒤에서(응답은 기다리지 않음) ① 보상 계산 `reward.compute`(9절) → 점수표 `planner.update(cause, level, action_id, reward)` → `actions[0].reward = {reward, terms}`
 ② `knowledge.store_evaluation`(3절 payload). ②가 실패하면 "확인 불가"로 남기고 장애는 닫힌 채로 (`evaluation: null`).
 닫힌 장애에는 같은 서비스의 다음 카드가 붙지 않는다 → 새 INC. 이미 닫힌 장애에 검증 카드가 오면 기록만 하고 `note: "already_closed (…)"`.
 `metric.start_verification` 뒤 `rules/policy.yaml verification_timeout_s`(180초) 안에 검증 카드가 안 오면 `escalated` note `검증 응답 없음` + 닫음
 (store_evaluation은 보내지 않는다).
+
+**정정 카드 (11/19, #12)**: 닫힌 장애에 `context.revised: true` 검증 카드가 오면 Metric의 정정으로 본다.
+
+| revised outcome | 처리 | 응답 note |
+|---|---|---|
+| −1, 조치가 실제 적용됐고(`executed.ok true`) 아직 안 되돌림 + `RCA_EXECUTE=1` + rollback_command | 롤백 실행 → `rolled_back` (실패면 `escalated` "롤백 실패") | `revised (<이전 status> → rolling back)` |
+| −1, 그 밖에 | `escalated` note `정정 — 악화, 수동 롤백 필요` | `revised (<이전> → escalated)` |
+| 0 | `escalated` note `정정 — 조치 효과 없음` | `revised (<이전> → escalated)` |
+| +1 | 기록만 (상태·closed_at 그대로) | `already_closed (…)` |
+
+−1·0 은 `closed_at`을 지금으로 다시 채우고 뒤에서 점수표를 정정 reward로 한 번 더 갱신 + `knowledge.store_evaluation`을 **같은 incident_id**로 다시 보낸다 (Knowledge가 upsert).
+열린(verifying) 장애에 온 `revised: true`는 보통 검증 카드와 같다.
+
+**파이프라인 escalated 의 닫힘 (11/19, #12)**: 원인 없음(L2+)·후보 없음·auto 후보 없음·실행 실패·start_verification 확인 불가·파이프라인 실패로 `escalated`가 되면
+그 자리에서 닫지 않고(사람이 볼 시간) `policy.yaml escalated_close_s`(600초) 뒤 `closed_at`을 채운다 (note 유지, store_evaluation 없음). 그 뒤 같은 서비스 카드는 새 INC.
+그 안에 카드가 와서 파이프라인이 다시 돌면 타이머는 취소. L1 원인 불명(`diagnosing`, "추가 증거 대기")은 타이머 없이 열린 채로 둔다.
 
 ### get_incident(incident_id?: str, service?: str) — 인자만
 ```json
@@ -67,6 +87,9 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 status 값: `received diagnosing planned awaiting_approval executing verifying resolved rolled_back escalated`
 11/17 추가 필드: `symptom`(진단 때 search_cases에 보낸 query 문장) · `outcome`(검증 카드 값) · `evaluation`(store_evaluation 응답, 확인 불가면 null)
 · `actions[].target`(dry-run에 채운 값. A3면 `{value, current_memory, assumed}`) · `actions[].parameters`(start_verification에 보낸 것).
+11/17 추가(실행 주): `actions[].executed`(실제 적용 결과 `{ok, command, output, at}`, dry-run까지만이면 null) · `actions[].rollback_command`(실행 때 채운 롤백 명령, 없으면 null)
+· `actions[].rolled_back`(outcome −1 롤백 결과, 같은 모양. 안 돌렸으면 null). 8절.
+11/17 추가(보상): `max_level`(열린 뒤 가장 높았던 단계) · `opened_by`(장애를 연 카드의 type) · `actions[].reward`(`{reward, terms}`, 검증 뒤 채움, 그 전엔 없음). 9절.
 service로 조회하면 열린 장애, 없으면 가장 최근 것.
 
 ### 거절 응답 (세 도구 공통)
@@ -94,18 +117,19 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 
 **store_evaluation 입력** (Knowledge 필수 7 + RCA 추가 + `symptom`):
 ```json
-{ "incident_id": "INC-20261109-001", "service": "ts-order-service",
+{ "incident_id": "INC-20261109-001", "service": "ts-order-service", "status": "resolved",
   "opened_at": "...", "resolved_at": "...", "cause": "memory_leak", "action_id": "A3", "outcome": 1,
   "confidence": 0.87, "recovery_s": 95, "refuted_causes": ["resource_shortage"],
-  "actions": [ { "action_id": "A3", "t0": "...", "outcome": 1, "reward": 1, "side_effect": false } ],
+  "actions": [ { "action_id": "A3", "t0": "...", "outcome": 1, "reward": 0.364, "side_effect": false } ],
   "evidence_refs": [ { "source": "log", "evidence_id": "log-ev-77", "usage": "selected", "template_id": "T0042" } ],
   "version": null, "ground_truth_cause": null,
   "symptom": "OutOfMemory 경고 증가 (전조 패턴) · 10분 안 SLO 위반 예측 (확률 0.78) · mem_mib 412MiB → 810MiB, 20분간 우상향 · …" }
 ```
 - 필수 7 = `incident_id service opened_at resolved_at cause action_id outcome`. `resolved_at` = 장애 `closed_at`.
 - `symptom`: 진단 때 `knowledge.search_cases`에 보낸 `query` 문장과 **같은 것** (증거 detail을 ` · `로 이은 것). Knowledge가 사례 검색과 평가를 같은 문장으로 잇기 위해.
-- `actions[].side_effect`: 검증 카드 `context.side_effect` 값 그대로 (목록이든 null이든). `actions[].reward`: 1차는 outcome 그대로 (보상 공식은 튜닝 주).
+- `actions[].side_effect`: 검증 카드 `context.side_effect` 값 그대로 (목록이든 null이든). `actions[].reward`: 9절 보상 공식 값 ([−1, 1], 소수 4자리).
 - `recovery_s`: 검증 카드 `decided_at_s`, 없으면 t0 → closed_at 초. `version`·`ground_truth_cause`: 1차엔 null.
+- `status` (11/19, #12): 보낼 때의 장애 status (`resolved` / `escalated` / `rolled_back`). 정정 카드(2절 revised)로 다시 보낼 때 같은 incident_id 에 바뀐 status·outcome 이 간다.
 타임아웃: 기본 5초, 상한 10초, 1회 재시도. 초과·실패 → None, "확인 불가"로 기록하고 진행.
 
 ## 4. 단계 판정 입력 (level.py)
@@ -149,3 +173,69 @@ T+1m Log 예측 카드 → L1, INC 발급 · T+2m Metric 예측 카드 → attac
 Trace detection 카드 = 위 EV-12 evidence를 담은 봉투, type `detection`, burn_rate·probability 없음 → level.py는 0을 돌려준다.
 RCA 처리: 열린 장애가 있으면 attached, 없으면 Level 0 보관(note). 단계는 올리지 않는다.
 Trace는 **이미 `data` 객체·`tr-ev-n` 지속 증가·같은 msg_id 재시도**를 쓴다 (1절 제안과 동일).
+
+## 8. 실제 적용 · 롤백 (11/17, RCA 내부 — 다른 에이전트와의 메시지는 바뀌지 않는다)
+
+환경변수 두 개 (`.env.example`):
+
+| 변수 | 기본 | 뜻 |
+|---|---|---|
+| `RCA_NAMESPACE` | `default` | RCA가 돌리는 **모든** kubectl 명령 끝에 `-n <값>`을 붙인다 (현재 한도 읽기·dry-run·실행·롤백). 카탈로그 템플릿에는 쓰지 않는다 |
+| `RCA_EXECUTE` | 없음 | `1`일 때만 실제 적용·롤백. 없으면 dry-run까지 (actions[0].executed null) |
+
+조치 한 번의 순서 (pipeline.run): 게이트 5단계 → 첫 `auto` 후보 → **`RCA_EXECUTE=1`이고 가정값이 없고 dry-run `ok`가 `True`(진짜 `--dry-run=server` 성공)일 때만** 카탈로그 `execute`를 돌린다.
+dry-run `ok`가 `None`(kubectl·클러스터 없음)이면 `RCA_EXECUTE=1`이어도 실행하지 않는다. 실행 결과는 `actions[0].executed = {ok, command, output(마지막 줄), at}`.
+실패하면 `escalated` note `실행 실패: …` 이고 `metric.start_verification`은 보내지 않는다. 성공하면 지금처럼 `start_verification` → `verifying`.
+**가정값 금지 (11/19, #12)**: `state.assumed`(replicas·cpu_limit_cores)나 `actions[0].target.assumed`(memory_limit)가 비어 있지 않으면 `RCA_EXECUTE=1`이어도 실행하지 않는다 —
+dry-run까지만, `executed = {ok: null, reason: "가정값 있음 — 실행 안 함: memory_limit"}`. limit이 없는 Deployment가 그 예 (현재 한도를 모르니 되돌릴 값도 모름).
+
+dry-run 명령: 카탈로그 `actions.<id>.dry_run`(있으면 그것, `--dry-run=server` 포함) 아니면 `execute + --dry-run=server`.
+`kubectl rollout restart`(A7)·`rollout pause`(A12)는 `--dry-run` 플래그가 없어 같은 효과의 `kubectl patch … --dry-run=server`를 `dry_run`에 둔다 (`<now>` = dry-run 시각 ISO).
+명령 문자열은 shlex로 쪼개 리스트로 subprocess에 넘긴다 — Windows에서도 `-p '{"spec":…}'`의 JSON이 그대로 간다.
+
+롤백: 카탈로그 `rollback_cmd`를 **실행 때의 target**으로 채워 `actions[0].rollback_command`에 둔다. 채울 값이 `null`이면(한도를 못 읽음) 명령을 만들지 않는다 (`null`, `--limits=memory=None` 같은 명령 없음).
+
+| 조치 | rollback_cmd | 채우는 값 |
+|---|---|---|
+| A1 scale_out | `kubectl scale deployment/<name> --replicas=<current>` | `<current>` = 실행 전 replicas: Metric 응답 → Deployment `.spec.replicas`(kubectl) → policy 가정값 `assume_replicas`(가정값 표시) |
+| A3 raise_memory_limit | `kubectl set resources deployment/<name> --limits=memory=<current_memory>` | `<current_memory>` = 실행 전에 kubectl로 읽은 한도 (예 `2Gi`) |
+| A12 pause_rollout | `kubectl rollout resume deployment/<name>` | — |
+| A11 rollback | 없음 — `rollout undo` 자체가 롤백 | −1이면 `escalated` 수동 롤백 |
+| A6 · A7 | 없음 (되돌릴 수 없음) | −1이면 `escalated` 수동 롤백 |
+
+검증 카드 outcome −1 → 2절 표. 롤백 뒤 `rolled_back`으로 닫고 점수표 갱신(reward −1 고정, 9절) + `knowledge.store_evaluation`(outcome −1)은 그대로 나간다.
+kind 확인 결과(11/17): A3 2Gi → 실행 `3072Mi`(k8s 표기 `3Gi`) → −1 → 롤백 → `2Gi`, status `rolled_back`. admin kubeconfig와 SA `rca-actuator`(deploy/) 둘 다.
+
+게이트 2·A3 입력(11/17 오후): 파이프라인 한 바퀴에 `kubectl get deployment/<service> -o json` **한 번**(`actuator.deployment_snapshot`)으로
+`{replicas, cpu_limit_cores, memory_limit}`를 읽는다. `replicas` = Metric 응답 → snapshot `.spec.replicas` → `policy.yaml assume_replicas`(가정값 표시),
+`cpu_limit_cores` = snapshot `limits.cpu`("2"·"500m" → 코어) → `policy.yaml cpu_limit_cores`(가정값 표시), A3 현재 한도 = snapshot `limits.memory` → `default_value`(가정값 표시).
+snapshot을 못 읽으면(kubectl·클러스터 없음) 전부 가정값 경로. 둘 다 Deployment에서 읽히면 게이트 2 reason에 "(가정값)"이 없다.
+
+## 9. 보상 공식 (11/17, `rca/reward.py` — 검증 카드 한 장으로 점수표에 넘길 reward 를 만든다)
+
+```
+R = w_slo·ΔSLO + w_lat·Δlat − w_res·C_res − w_dis·I_dis − w_rec·T_rec + w_pro·proactive      → [−1, 1] 로 자른다
+```
+
+| 항 | 재료 | 계산 | 없으면 |
+|---|---|---|---|
+| ΔSLO | 검증 카드 `context.before.error_rate`, `after.error_rate` | `(before − after) / max(before, ε)`, [−1, 1] | 0 |
+| Δlat | `before.p99_ms`, `after.p99_ms` | `(before − after) / before`, [−1, 1] | 0 |
+| C_res | 카탈로그 `actions.<id>.cost` (0~1) | 그대로 | 0 |
+| I_dis | 카탈로그 `disruption` (0~1) + `context.side_effect` | `disruption + len(side_effect) × side_effect_penalty`, 최대 1. side_effect 가 `false`·null 이면 더하지 않음 | disruption 만 |
+| T_rec | `context.decided_at_s`, `start_verification` 응답 `max_wait_s` | `decided_at_s / max_wait_s`, [0, 1]. `max_wait_s` 없으면 `max_wait_s_default` | 0 |
+| proactive | 장애 `opened_by`, `max_level` | 예측 카드(`type=prediction`)로 열렸고 닫힐 때까지 단계가 `proactive_level`(3) 이상으로 간 적이 없으면 1 | 0 |
+
+outcome 별: **+1** 식 그대로 · **0** 이득 항(ΔSLO·Δlat·proactive)은 0, 비용 항만 → 0 이하 · **−1** → −1 고정.
+
+1차 6종 cost / disruption (`rules/action_catalog.yaml`): A1 0.3/0.0 · A3 0.2/0.3 · A6 0.0/0.5 · A7 0.1/0.5 · A11 0.0/0.3 · A12 0.0/0.0.
+가중치·ε·`side_effect_penalty`(0.2)·`max_wait_s_default`(120)·`proactive_level`(3)은 전부 `rules/policy.yaml reward:` — 코드에 숫자 없음.
+기본 가중치 `w_slo 0.3 · w_lat 0.3 · w_res 0.1 · w_dis 0.2 · w_rec 0.1 · w_pro 0.3`.
+
+결과 `{reward, terms: {slo, lat, res, dis, rec, pro}}` — terms 는 가중치를 곱하기 전 값, 부호는 식에 들어가는 대로(res·dis·rec 는 0 이하).
+`planner.update(reward=…)`와 `store_evaluation actions[].reward`, `get_incident actions[0].reward` 에 같은 값. 로그:
+```
+[rca] INC-… 점수표 memory_leak/L2/A3 outcome=+1 reward=+0.36 (slo +0.00 lat +0.74 res -0.20 dis -0.30 rec -0.79 pro +1) → 0.528
+```
+6절 대본 값(p99 820→210, error_rate 없음, decided 95s/120, side_effect false, 예측으로 열려 L2, A3)이면 R = 0.3·0.744 − 0.1·0.2 − 0.2·0.3 − 0.1·0.792 + 0.3·1 = **0.364**.
+`policy.yaml`에 `reward:` 절이 없으면 계산하지 않고 1차 방식(reward = outcome)으로 대신하고 로그에 "보상 계산 실패"를 남긴다.

@@ -23,6 +23,20 @@ _MASKS = [
 ]
 
 
+# Spring Boot 기본 형식 "2024-01-25 15:56:22.369  INFO 1 --- [io-8080-exec-7] c.x.OrderServiceImpl : 메시지"
+# 앞머리(시각·레벨·PID·스레드)가 토큰 대부분을 차지하면 Drain3 가 서로 다른 메시지를 한 템플릿으로 묶는다 → 로거 + 메시지만 남긴다.
+_SPRING = re.compile(r"^\S+[ T]\S+\s+[A-Z]+\s+\d+\s+---\s+\[[^\]]*\]\s+(\S+)\s*:\s?(.*)$")
+
+
+MAX_TOKENS = 15  # ponytail: 앞 15토큰만 본다. 뒤에 붙는 객체 덤프(Response(...), [..])는 길이가 매번 달라 템플릿이 쪼개짐. 의미가 뒤에 있는 로그가 보이면 늘리기
+
+
+def normalize(line: str) -> str:
+    m = _SPRING.match(line)
+    text = f"{m.group(1).rsplit('.', 1)[-1]}: {m.group(2)}" if m else line
+    return " ".join(text.split()[:MAX_TOKENS])
+
+
 def level_of(line: str) -> str | None:
     m = _LEVEL.search(line)
     if not m:
@@ -47,7 +61,7 @@ class TemplateBook:
         return f"T{cluster_id:04d}"
 
     def add(self, line: str) -> str:
-        return self.template_id(self.miner.add_log_message(line)["cluster_id"])
+        return self.template_id(self.miner.add_log_message(normalize(line))["cluster_id"])
 
     def text(self, template_id: str) -> str | None:
         try:

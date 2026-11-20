@@ -80,12 +80,39 @@ async def test_get_job_type_defaults_to_service(agent):
     assert set(res["pods"].values()) == {"service"}
 
 
-async def test_verification_success_after_two_normals(agent, rca_transport):
+@pytest.mark.parametrize("method, decided_at", [("fixed", 60), ("sprt", 10)])
+async def test_verification_success(agent, rca_transport, method, decided_at):
+    agent.policy = Policy(overrides={"verification": {**Policy()["verification"], "method": method}})
     cards = await agent.verify("INC-20261109-001", SVC, "A3", "deployment/ts-order-service", {}, to_iso(T0), [SVC], 2)
     assert len(cards) == 1
     ctx = cards[0]["context"]
-    assert (ctx["outcome"], ctx["decided_at_s"], ctx["revised"], ctx["method"]) == (1, 60, False, "fixed")
+    assert (ctx["outcome"], ctx["decided_at_s"], ctx["revised"], ctx["method"]) == (1, decided_at, False, method)
     assert rca_transport.cards("report_verification")[0]["incident_id"] == "INC-20261109-001"
+
+
+async def test_sprt_waits_for_recovery_then_decides_early(agent, source):
+    """조치 직후 아직 나쁜 건 실패가 아님: 40초에 회복되면 그 뒤 몇 초 만에 +1 (120초까지 안 기다림)."""
+    source.inject(SVC, "error_spike", T0 - timedelta(minutes=5))
+    source.value = (lambda orig: lambda svc, m, at: orig(svc, m, at) if at < T0 + timedelta(seconds=40)
+                    else FakeMetricSource().value(svc, m, at))(source.value)
+    cards = await agent.verify("INC-20261109-001", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 2)
+    ctx = cards[0]["context"]
+    assert (ctx["outcome"], ctx["method"]) == (1, "sprt") and 40 < ctx["decided_at_s"] < 60
+
+
+async def test_sprt_worse_is_decided_after_streak_not_on_blip(agent, source):
+    """조치 전보다 나쁜 게 worse_streak(10)초 이어져야 -1. 5초짜리 튐은 넘기고 결국 +1."""
+    blip = FakeMetricSource()
+    blip.inject(SVC, "latency_spike", T0)
+    source.value = lambda svc, m, at: (blip.value(svc, m, at) if at < T0 + timedelta(seconds=5)
+                                       else FakeMetricSource().value(svc, m, at))
+    cards = await agent.verify("INC-20261109-001", SVC, "A7", "deployment/x", {}, to_iso(T0), [SVC], 2)
+    assert [c["context"]["outcome"] for c in cards] == [1]
+
+    source.inject(SVC, "error_spike", T0 + timedelta(seconds=10))
+    del source.value                                                  # 인스턴스에 붙인 가짜를 지우고 원래 값으로
+    cards = await agent.verify("INC-20261109-002", SVC, "A6", "pod/x", {}, to_iso(T0), [SVC], 2)
+    assert [(c["context"]["outcome"], c["context"]["decided_at_s"]) for c in cards] == [(-1, 19)]
 
 
 async def test_verification_dry_run_stays_abnormal_gives_zero(agent, source):

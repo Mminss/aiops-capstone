@@ -1,0 +1,116 @@
+"""Metric 예측 모델 (PatchTST). 학습: ml/train_metric_forecast.py, 운영: PatchTSTPredictor (METRIC_MODEL 환경 변수).
+
+torch 가 필요하다 (pip install -e ".[ml]"). 고정 확률(FixedPredictor)만 쓸 땐 import 하지 않는다.
+
+    지난 10분(10초 × 60칸) p99 → 다음 5분(30칸) 예측 → 5분 안에 정상 기준(normal.max_p99_ms)을 넘을 확률
+"""
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta
+
+import numpy as np
+import torch
+from torch import nn
+
+CTX, HOR, STEP_S, TOPK = 60, 30, 10, 3
+SD_FLOOR = 0.05   # 로그 공간 표준편차 하한 (≈5%). 평평하던 값이 튀면 정규화 값이 수천 배로 커지는 것 방지
+Z_CLIP = 10.0     # 학습 정답 상한 — 문맥이 0 근처였다가 튀는 창이 손실을 독차지하지 않게
+MODEL_VER = "patchtst-re2-v1"
+
+
+def normalize(X: np.ndarray):
+    """단위와 무관한 정규화: log(x + 문맥 평균의 1%) → 문맥 평균·표준편차.
+    ms 든 s 든, MiB 든 byte 든 같은 값이 나온다 (학습 RE2 와 운영 Prometheus 단위가 달라도 됨). → (z, (off, mu, sd))"""
+    X = np.maximum(np.asarray(X, np.float64), 0)
+    off = 0.01 * X.mean(1, keepdims=True) + 1e-9
+    lx = np.log(X + off)
+    mu, sd = lx.mean(1, keepdims=True), np.maximum(lx.std(1, keepdims=True), SD_FLOOR)
+    return ((lx - mu) / sd).astype(np.float32), (off, mu, sd)
+
+
+def to_z(Y: np.ndarray, stats) -> np.ndarray:
+    off, mu, sd = stats
+    return ((np.log(np.maximum(np.asarray(Y, np.float64), 0) + off) - mu) / sd).astype(np.float32)
+
+
+def from_z(Z: np.ndarray, stats) -> np.ndarray:
+    off, mu, sd = stats
+    return np.exp(np.asarray(Z, np.float64) * sd + mu) - off
+
+
+def fourier(x: torch.Tensor, k: int = TOPK, total: int = CTX + HOR) -> torch.Tensor:
+    """문맥 x [B, CTX]의 상위 k 주파수(직류 제외)로 0..total-1 구간을 다시 그린다 (주기 연장 = 외삽)."""
+    n = x.shape[1]
+    f = torch.fft.rfft(x, dim=1)
+    amp = f.abs()
+    amp[:, 0] = 0
+    idx = amp.topk(k, dim=1).indices
+    t = torch.arange(total, device=x.device, dtype=x.dtype)
+    coef = torch.gather(f, 1, idx) * 2 / n
+    coef = torch.where(idx * 2 == n, coef / 2, coef)              # 나이퀴스트 성분은 두 배 하지 않음
+    phase = 2 * torch.pi * (idx.to(x.dtype) / n).unsqueeze(2) * t
+    wave = (coef.real.unsqueeze(2) * torch.cos(phase) - coef.imag.unsqueeze(2) * torch.sin(phase)).sum(1)
+    return wave + x.mean(1, keepdim=True)
+
+
+class PatchTST(nn.Module):
+    """채널 독립 PatchTST (최소판): 문맥을 길이 10·간격 5 패치로 잘라 Transformer 인코더 → 평탄화 → 30칸."""
+
+    def __init__(self, patch=10, stride=5, d=64, heads=4, layers=2):
+        super().__init__()
+        self.patch, self.stride = patch, stride
+        n = (CTX - patch) // stride + 1
+        self.embed = nn.Linear(patch, d)
+        self.pos = nn.Parameter(torch.zeros(1, n, d))
+        layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.1, batch_first=True, norm_first=True)
+        self.enc = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+        self.head = nn.Sequential(nn.Flatten(), nn.Dropout(0.1), nn.Linear(n * d, HOR))
+
+    def forward(self, x):
+        p = x.unfold(1, self.patch, self.stride)                  # [B, n, patch]
+        return self.head(self.enc(self.embed(p) + self.pos))
+
+
+def breach_probability(z_pred: np.ndarray, z_thr: float, sigma: float) -> float:
+    """예측 경로 중 가장 높은 값이 기준을 넘을 확률. 잔차를 정규분포 N(0, sigma) 로 본다 (sigma = 검증셋 잔차 표준편차)."""
+    gap = (float(np.max(z_pred)) - z_thr) / max(sigma, 1e-6)
+    return 0.5 * (1 + math.erf(gap / math.sqrt(2)))
+
+
+class PatchTSTPredictor:
+    """MetricAgent.predictor 자리에 FixedPredictor 대신 넣는다. predict(service, at) → [Prediction]."""
+
+    model_ver = MODEL_VER
+
+    def __init__(self, path, source, policy):
+        ck = torch.load(path, map_location="cpu", weights_only=False)
+        self.model = PatchTST()
+        self.model.load_state_dict(ck["state"])
+        self.model.eval()
+        self.sigma = float(ck["sigma"]["latency-90"])
+        self.source, self.policy = source, policy
+
+    async def predict(self, service: str, at: datetime):
+        from .agent import Prediction                             # 순환 import 방지
+        x = await self.source.series(service, "p99_ms", at - timedelta(seconds=CTX * STEP_S), at, STEP_S)
+        x = _fill(x[-CTX:])
+        if x is None:
+            return []
+        z, stats = normalize(x[None])
+        with torch.no_grad():
+            zp = self.model(torch.from_numpy(z)).numpy()[0]
+        thr = float(self.policy["normal"]["max_p99_ms"])
+        prob = breach_probability(zp, float(to_z(np.array([[thr]]), stats)[0, 0]), self.sigma)
+        return [Prediction(HOR * STEP_S // 60, round(prob, 3), MODEL_VER)]
+
+
+def _fill(values) -> np.ndarray | None:
+    """빈칸(None)은 앞 값으로. 칸이 모자라거나 절반 넘게 비면 None (예측 안 함)."""
+    if len(values) < CTX or sum(v is None for v in values) > CTX // 2:
+        return None
+    out, last = [], next((v for v in values if v is not None), None)
+    for v in values:
+        last = v if v is not None else last
+        out.append(last)
+    return np.array(out, np.float32)

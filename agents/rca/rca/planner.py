@@ -61,6 +61,26 @@ class ActionCandidate:
         return self.spec.get("execute")
 
     @property
+    def dry_run_template(self) -> str | None:
+        """카탈로그 dry_run — 게이트 3에 돌릴 명령(--dry-run=server 포함). 없으면 execute + --dry-run=server 를 쓴다."""
+        return self.spec.get("dry_run")
+
+    @property
+    def rollback_cmd(self) -> str | None:
+        """카탈로그 rollback_cmd — 검증 outcome −1 때 돌릴 명령 템플릿. 없으면 자동 롤백 없음 (escalated)."""
+        return self.spec.get("rollback_cmd")
+
+    @property
+    def cost(self) -> float:
+        """카탈로그 cost (0~1) — 보상 공식의 C_res. 없으면 0."""
+        return float(self.spec.get("cost") or 0.0)
+
+    @property
+    def disruption(self) -> float:
+        """카탈로그 disruption (0~1) — 보상 공식의 I_dis 기본값. 없으면 0."""
+        return float(self.spec.get("disruption") or 0.0)
+
+    @property
     def parameters(self) -> dict:
         """start_verification 에 보낼 {이름: "<자리>"} 템플릿 (카탈로그 parameters). 없으면 {}."""
         return dict(self.spec.get("parameters") or {})
@@ -157,6 +177,11 @@ class Planner:
                 plan.candidates.append(ActionCandidate(action_id, score, spec))
         return plan
 
+    def candidate(self, action_id: str, score: float = 0.0) -> ActionCandidate | None:
+        """카탈로그 actions.<id> 로 ActionCandidate 하나 (보상 계산 등 점수표 밖에서 조치 속성이 필요할 때). 없으면 None."""
+        spec = self.catalog["actions"].get(action_id)
+        return ActionCandidate(action_id, score, spec) if spec is not None else None
+
     # ---- 학습 ----
     def update(self, cause: str, level: int, action_id: str, reward: float, now: datetime | None = None) -> float:
         """score = (1-α)·score + α·reward. 저장하고 이력에 한 줄. 새 점수를 돌려준다."""
@@ -193,3 +218,7 @@ def plan(cause: str, level: int) -> Plan:
 
 def update(cause: str, level: int, action_id: str, reward: float) -> float:
     return default().update(cause, level, action_id, reward)
+
+
+def candidate(action_id: str, score: float = 0.0) -> ActionCandidate | None:
+    return default().candidate(action_id, score)
