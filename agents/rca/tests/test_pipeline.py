@@ -368,7 +368,7 @@ def test_replicas_and_cpu_limit_from_deployment_without_assumption(monkeypatch, 
     a = inc.actions[0]
     assert a["state"] == "replicas 2 (deployment), cpu_cores 0.7 / (replicas 2 × limit 2.0 (deployment))"
     for d in inc.gate_decisions:
-        assert d["checks"][1]["reason"] == "대체 규칙 만족: replicas 2 ≥ 2, cpu_ratio 0.17 < 0.6"     # (가정값) 없음
+        assert d["checks"][1]["reason"] == "대체 규칙 만족: replicas 2 ≥ 1, cpu_ratio 0.17 < 0.6"     # (가정값) 없음. min_replicas 1 (policy.yaml)
     assert a["target"]["current"] == 2 and a["target"]["current_memory"] == "2Gi" and a["target"]["value"] == "3072Mi"
     gets = [x for x in ran if x[1] == "get"]
     assert len(gets) == 1 and gets[0][:5] == ["kubectl", "get", "deployment/ts-order-service", "-o", "json"]   # 바퀴당 한 번

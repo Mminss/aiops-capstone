@@ -22,6 +22,8 @@ def isolated_data_and_no_kubectl(tmp_path, monkeypatch):
     monkeypatch.delenv("RCA_EXECUTE", raising=False)
     monkeypatch.delenv("RCA_KILL_SWITCH", raising=False)
     monkeypatch.delenv("RCA_APPROVAL_MODE", raising=False)      # 승인 모드는 policy.yaml 기본(recommend). wait 는 테스트가 setenv
+    for name in ("RCA_NAMESPACE", "RCA_HOST", "RCA_PORT"):        # 공용 서버 env.sh 가 내보내는 값 — 테스트는 기본값(-n default, 127.0.0.1:8105) 가정
+        monkeypatch.delenv(name, raising=False)
     gate.reset()
 
 
