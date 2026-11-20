@@ -46,3 +46,22 @@ common/
 - `common/` 변경은 통합 담당 리뷰
 - 각자 mock 응답은 `common/mocks/<에이전트>/`에
 
+## 개발 환경
+
+```bash
+python3.11 -m venv .venv            # 3.11 이상
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/pytest -q
+```
+
+## Log · Metric 실행 (공용 서버 없이 가짜 데이터로)
+
+레포 루트에서 실행한다 (`common/envelope.py` 를 import).
+
+```bash
+(cd agents/rca && PYTHONPATH=../.. ../../.venv/bin/python -m rca.server)               # 진짜 RCA :8105 (레포 루트 venv)
+METRIC_FIXED_PREDICTION=ts-order-service:10:0.78 .venv/bin/python -m metric_agent.server   # :8101
+LOG_FIXED_PREDICTION=ts-order-service:15:0.82 .venv/bin/python -m log_agent.server         # :8102
+```
+
+실환경은 `METRIC_SOURCE=prometheus PROMETHEUS_URL=…`, `LOG_SOURCE=loki LOKI_URL=…`. 나머지 환경 변수는 각 `server.py` 맨 위 설명 참고.
