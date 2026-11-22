@@ -251,3 +251,24 @@ async def test_trace_down_or_no_ids_leaves_card_unchanged(agent, source):
     agent.trace = FakeTrace(None)
     card = await agent.detect(SVC)
     assert "trace_check" not in card["evidence"][0]["data"] and agent.trace.calls == []
+
+
+async def test_loki_source_pages_past_limit():
+    """Loki 는 한 번에 limit 줄까지만 준다 → 꽉 차면 마지막 시각 다음부터 이어 받아 전부 모은다."""
+    import httpx
+    from log_agent.source import LokiLogSource
+
+    t0 = int(T0.timestamp() * 1e9)
+    all_lines = [(t0 + i * 1_000_000, f"line {i}") for i in range(7)]
+    starts = []
+
+    def handler(req):
+        s, e, lim = int(req.url.params["start"]), int(req.url.params["end"]), int(req.url.params["limit"])
+        starts.append(s)
+        page = [(str(ts), ln) for ts, ln in all_lines if s <= ts <= e][:lim]
+        return httpx.Response(200, json={"data": {"result": [{"stream": {}, "values": page}]}})
+
+    src = LokiLogSource("http://loki", limit=3)
+    src.http = httpx.AsyncClient(base_url="http://loki", transport=httpx.MockTransport(handler))
+    got = await src.lines("ts-order-service", T0, T0 + timedelta(seconds=1))
+    assert [ln for _, ln in got] == [f"line {i}" for i in range(7)] and len(starts) == 3

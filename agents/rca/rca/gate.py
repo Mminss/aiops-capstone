@@ -14,6 +14,7 @@
             조건 키는 비교만 한다. 값은 catalog·incident·state 에서 온다. 모르는 값(stateless·schema_changed)은 state 에 없으면
             조건 불만족 → 승인 필요 쪽.
 모든 판정은 data/gate_decisions.jsonl 에 한 줄씩 (incident_id, action_id, gate, result, reason, at).
+승인 대기의 시작·승인·거절·시간 초과는 data/approvals.jsonl 에 한 줄씩 (record_approval — pipeline 이 부른다).
 """
 import json
 import re
@@ -205,3 +206,22 @@ def _record(incident_id: str, d: GateDecision, now: datetime, data_dir: Path):
             f.write(json.dumps({"incident_id": incident_id, "action_id": d.action_id, "gate": c["gate"],
                                 "gate_name": c["name"], "result": c["result"], "reason": c["reason"],
                                 "at": iso(now)}, ensure_ascii=False) + "\n")
+
+
+APPROVAL_EVENTS = ("requested", "approve", "reject", "timeout")
+
+
+def record_approval(incident_id: str, action_id: str, event: str, approver: str | None = None, note: str | None = None,
+                    gate: int | None = None, reason: str | None = None, expires_at: str | None = None,
+                    now: datetime | None = None, data_dir: Path | None = None) -> dict:
+    """승인 대기 한 사건을 data/approvals.jsonl 에 한 줄로. event ∈ requested(대기 시작) · approve · reject · timeout.
+    requested 줄에는 gate·reason·expires_at, approve·reject 줄에는 approver·note 가 들어간다 (없는 칸은 null)."""
+    if event not in APPROVAL_EVENTS:
+        raise ValueError(f"approval event must be one of {APPROVAL_EVENTS}, got {event!r}")
+    line = {"incident_id": incident_id, "action_id": action_id, "event": event, "approver": approver, "note": note,
+            "gate": gate, "reason": reason, "expires_at": expires_at, "at": iso(now or datetime.now(timezone.utc))}
+    d = Path(data_dir or DATA_DIR)
+    d.mkdir(parents=True, exist_ok=True)
+    with (d / "approvals.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    return line

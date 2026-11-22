@@ -14,8 +14,20 @@ from tests.test_actuator import fake_deployment
 from tests.test_evidence import NOW, fake_agents, incident
 
 
-def run(inc):
-    return asyncio.run(pipeline.run(inc, now=NOW))
+async def settle(inc, decision="reject"):
+    """승인 대기(A11 require_approval 이 첫 후보)에 걸리면 decision 으로 답해 끝까지. None 이면 awaiting_approval 그대로 둔다."""
+    while decision and inc.status == "awaiting_approval":
+        await pipeline.decide(inc, decision, approver="test", now=NOW)
+    return inc
+
+
+def run(inc, decision="reject"):
+    """파이프라인 한 바퀴 + settle. 기본은 reject — memory_leak 의 첫 후보 A11 은 schema_changed 를 몰라 늘 승인 대기이므로
+    거절해서 다음 후보 A3(auto) 경로를 본다. decision=None 이면 A11 승인 대기 상태에서 멈춘다."""
+    async def main():
+        await pipeline.run(inc, now=NOW)
+        return await settle(inc, decision)
+    return asyncio.run(main())
 
 
 @pytest.mark.parametrize(
@@ -167,7 +179,7 @@ def test_gate_check_does_not_block_event_loop(monkeypatch, capsys):
     async def main():
         stop = asyncio.Event()
         t = asyncio.create_task(ticker(stop))
-        inc = await pipeline.run(incident(log_prediction(), metric_prediction()), now=NOW)
+        inc = await settle(await pipeline.run(incident(log_prediction(), metric_prediction()), now=NOW))
         stop.set()
         await t
         return inc
@@ -208,7 +220,8 @@ def test_a3_at_max_value_is_blocked_at_gate_3(monkeypatch, capsys):
     d = next(d for d in inc.gate_decisions if d["action_id"] == "A3")
     assert d["result"] == "block" and d["gate"] == 3
     assert "한도 상향 아님(현재 4Gi ≥ 새 값 4096Mi)" in d["reason"]
-    assert inc.status == "escalated" and inc.actions == []                          # A11 승인 필요 · A3 block → auto 없음
+    assert inc.status == "escalated" and inc.actions == []                          # A11 승인 거절 · A3 block → 남은 후보 없음
+    assert inc.note.startswith(pipeline.NO_CANDIDATE_LEFT) and "A3 block@dry_run" in inc.note
 
 
 # ---- 실제 적용 경로: RCA_EXECUTE=1 + 게이트 auto + dry-run ok True 일 때만 actuator.execute ----
@@ -318,7 +331,7 @@ def test_rerun_cancels_escalated_close_timer(monkeypatch, capsys):
         inc = await pipeline.run(incident(metric_prediction(evidence=ev17_only)), now=NOW)
         timer = inc.escalate_timer
         inc.cards += [parse_card(log_prediction())[0], parse_card(metric_prediction(msg_id="met-2"))[0]]
-        await pipeline.run(inc, now=NOW)                                                    # 증거가 갖춰져 verifying
+        await settle(await pipeline.run(inc, now=NOW))                                     # 증거가 갖춰져 (A11 거절 뒤) verifying
         await asyncio.sleep(0.3)
         return inc, timer
 
@@ -355,7 +368,7 @@ def test_replicas_and_cpu_limit_from_deployment_without_assumption(monkeypatch, 
     a = inc.actions[0]
     assert a["state"] == "replicas 2 (deployment), cpu_cores 0.7 / (replicas 2 × limit 2.0 (deployment))"
     for d in inc.gate_decisions:
-        assert d["checks"][1]["reason"] == "대체 규칙 만족: replicas 2 ≥ 2, cpu_ratio 0.17 < 0.6"     # (가정값) 없음
+        assert d["checks"][1]["reason"] == "대체 규칙 만족: replicas 2 ≥ 1, cpu_ratio 0.17 < 0.6"     # (가정값) 없음. min_replicas 1 (policy.yaml)
     assert a["target"]["current"] == 2 and a["target"]["current_memory"] == "2Gi" and a["target"]["value"] == "3072Mi"
     gets = [x for x in ran if x[1] == "get"]
     assert len(gets) == 1 and gets[0][:5] == ["kubectl", "get", "deployment/ts-order-service", "-o", "json"]   # 바퀴당 한 번
@@ -414,3 +427,315 @@ def test_a1_rollback_uses_deployment_replicas(monkeypatch):
     assert target["current"] == 3
     assert actuator.fill(c.execute, target) == "kubectl scale deployment/ts-order-service --replicas=5"
     assert actuator.rollback_command(c, target) == "kubectl scale deployment/ts-order-service --replicas=3"
+
+
+# ---- 승인 모드 recommend(기본): require_approval 은 추천만 기록, auto 후보 즉시 실행. auto 가 없을 때만 대기 ----
+def test_recommend_mode_records_recommendation_and_runs_auto_candidate_at_once(monkeypatch, capsys):
+    """기본(recommend): A11 require_approval → pending_approval kind recommendation 으로만 남기고 다음 후보 A3(auto) 를 바로 실행.
+    승인 대기·타이머·approvals.jsonl 없음. 추천은 verifying 뒤에도 그대로 보인다."""
+    calls = fake_agents(monkeypatch)
+    inc = run(incident(log_prediction(), metric_prediction()), decision=None)
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3" and inc.note is None
+    assert [d["action_id"] + ":" + d["result"] for d in inc.gate_decisions] == ["A11:require_approval", "A3:auto"]
+    assert inc.pending_approval == {"kind": "recommendation", "action_id": "A11", "gate": 5,
+                                    "reason": inc.gate_decisions[0]["reason"], "requested_at": "2026-11-09T05:22:00.000Z",
+                                    "cards_since": 0, "last_card_at": None}
+    assert inc.approval_timer is None and inc.approval_ctx is None
+    assert [args["action_id"] for ag, t, args in calls if (ag, t) == ("metric", "start_verification")] == ["A3"]
+    assert approvals() == []
+    out = capsys.readouterr().out
+    assert "추천만 기록: A11 @5 policy" in out and "awaiting_approval" not in out
+
+
+def test_recommend_mode_waits_when_no_auto_candidate(monkeypatch, capsys):
+    """recommend 라도 auto 후보가 하나도 없으면(A3 가 max 한도라 block) 첫 require_approval 후보로 승인 대기 — kind waiting + 타이머."""
+    fake_agents(monkeypatch)
+    fake_deployment(monkeypatch, memory="4Gi")
+    inc = run(incident(log_prediction(), metric_prediction()), decision=None)
+    assert inc.status == "awaiting_approval" and inc.actions == []
+    assert [d["action_id"] + ":" + d["result"] for d in inc.gate_decisions] == ["A11:require_approval", "A3:block"]
+    p = inc.pending_approval
+    assert p["kind"] == "waiting" and p["action_id"] == "A11" and p["expires_at"] == "2026-11-09T05:32:00.000Z"
+    assert inc.approval_ctx is not None and [l["event"] for l in approvals()] == ["requested"]
+    out = capsys.readouterr().out
+    assert "추천만 기록: A11" in out and "awaiting_approval: A11" in out
+
+
+def test_approval_mode_comes_from_policy_file_and_env_wins(monkeypatch, capsys):
+    """policy.yaml approval.mode 가 wait 면 대기. 환경변수 RCA_APPROVAL_MODE 가 있으면 그것이 우선."""
+    fake_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "approval": {"mode": "wait", "wait_s": 600}})
+    inc = run(incident(log_prediction(), metric_prediction()), decision=None)
+    assert inc.status == "awaiting_approval" and inc.pending_approval["kind"] == "waiting"
+    monkeypatch.setenv("RCA_APPROVAL_MODE", "recommend")
+    inc = run(incident(log_prediction(), metric_prediction()), decision=None)
+    assert inc.status == "verifying" and inc.pending_approval["kind"] == "recommendation"
+
+
+def test_approval_settings_validates_mode_and_reads_legacy_key(monkeypatch):
+    assert pipeline.approval_settings({"approval": {"mode": "wait", "wait_s": 5}}) == ("wait", 5.0)
+    assert pipeline.approval_settings({"approval_wait_s": 42}) == ("recommend", 42.0)           # 옛 키
+    assert pipeline.approval_settings({"approval": {"mode": "wait"}, "approval_wait_s": 42}) == ("wait", 42.0)
+    monkeypatch.setenv("RCA_APPROVAL_MODE", "wait")
+    assert pipeline.approval_settings({"approval": {"mode": "recommend", "wait_s": 1}})[0] == "wait"
+    monkeypatch.setenv("RCA_APPROVAL_MODE", "maybe")
+    with pytest.raises(ValueError, match="approval mode"):
+        pipeline.approval_settings({"approval": {"mode": "recommend", "wait_s": 1}})
+    monkeypatch.delenv("RCA_APPROVAL_MODE")
+    with pytest.raises(ValueError, match="wait_s"):
+        pipeline.approval_settings({"approval": {"mode": "recommend"}})
+
+
+def test_unknown_approval_mode_fails_the_run(monkeypatch, capsys):
+    """모르는 모드는 추측하지 않고 ValueError — server 는 이것을 escalated "파이프라인 실패" 로 남긴다."""
+    fake_agents(monkeypatch)
+    monkeypatch.setenv("RCA_APPROVAL_MODE", "maybe")
+    with pytest.raises(ValueError, match="approval mode"):
+        asyncio.run(pipeline.run(incident(log_prediction(), metric_prediction()), now=NOW))
+
+
+# ---- 승인 대기(wait 모드): 첫 require_approval 에서 멈춤 → approve 실행 / reject·timeout 다음 후보 ----
+def approvals(data_dir=None):
+    import json
+    from rca import gate
+    p = (data_dir or gate.DATA_DIR) / "approvals.jsonl"
+    return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
+
+def test_first_require_approval_waits_instead_of_skipping(wait_mode, monkeypatch, capsys):
+    """A11(require_approval) 이 첫 후보 → 건너뛰지 않고 awaiting_approval. 조치는 아직 없고 pending_approval 에 무엇을 기다리는지."""
+    calls = fake_agents(monkeypatch)
+    inc = run(incident(log_prediction(), metric_prediction()), decision=None)
+    assert inc.status == "awaiting_approval" and inc.actions == [] and inc.note is None
+    assert [d["action_id"] + ":" + d["result"] for d in inc.gate_decisions] == ["A11:require_approval"]   # A3 는 아직 안 봄
+    p = inc.pending_approval
+    assert set(p) == {"kind", "action_id", "gate", "reason", "requested_at", "expires_at", "cards_since", "last_card_at"}
+    assert p["kind"] == "waiting" and p["cards_since"] == 0 and p["last_card_at"] is None
+    assert p["action_id"] == "A11" and p["gate"] == 5 and "schema_changed" in p["reason"]
+    assert p["requested_at"] == "2026-11-09T05:22:00.000Z" and p["expires_at"] == "2026-11-09T05:32:00.000Z"   # approval_wait_s 600
+    assert not any((ag, t) == ("metric", "start_verification") for ag, t, _ in calls)
+    assert inc.approval_ctx is not None
+    lines = approvals()
+    assert len(lines) == 1 and lines[0]["event"] == "requested" and lines[0]["action_id"] == "A11"
+    assert lines[0]["gate"] == 5 and lines[0]["expires_at"] == p["expires_at"] and lines[0]["approver"] is None
+    assert "awaiting_approval: A11" in capsys.readouterr().out
+
+
+def test_approve_runs_approved_candidate_through_execute_path(wait_mode, monkeypatch, capsys):
+    """approve → A11 을 기존 실행 경로로 (RCA_EXECUTE=1 + Deployment 읽힘 + dry-run ok → 실제 rollout undo) → verifying."""
+    calls = fake_agents(monkeypatch)
+    ran = fake_deployment(monkeypatch)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    inc = run(incident(log_prediction(), metric_prediction()), decision=None)
+    assert inc.status == "awaiting_approval"
+    asyncio.run(pipeline.decide(inc, "approve", approver="minhyuk", note="배포 직후라 롤백 OK", now=NOW))
+    assert inc.status == "verifying" and inc.pending_approval is None and inc.approval_ctx is None and inc.approval_timer is None
+    a = inc.actions[0]
+    assert a["action_id"] == "A11" and a["gate"] == "require_approval" and a["t0"] == "2026-11-09T05:22:00.000Z"
+    assert a["executed"]["ok"] is True
+    assert a["executed"]["command"] == "kubectl rollout undo deployment/ts-order-service -n default"
+    assert a["rollback_command"] is None                                             # A11 은 rollback_cmd 없음
+    undo_dry = "kubectl rollout undo deployment/ts-order-service --dry-run=server -n default"
+    assert kubectl_commands(ran) == [undo_dry, undo_dry, a["executed"]["command"]]   # 대기 때 dry-run · 승인 뒤 다시 dry-run · 실행. A3 dry-run 은 안 돌았다
+    assert len([x for x in ran if x[1] == "get"]) == 2                               # Deployment snapshot 도 승인 뒤 한 번 더
+    d = inc.gate_decisions[0]
+    assert d["action_id"] == "A11" and d["approved_by"] == "minhyuk" and d["approved_at"] == "2026-11-09T05:22:00.000Z"
+    assert d["rechecked_at"] and d["recheck_dry_run"]["ok"] is True and d["recheck_dry_run"]["command"] == undo_dry
+    assert a["dry_run"] is d["recheck_dry_run"]                                      # 실행에 쓴 dry-run = 승인 뒤 것
+    sv = [args for ag, t, args in calls if (ag, t) == ("metric", "start_verification")]
+    assert len(sv) == 1 and sv[0]["action_id"] == "A11" and sv[0]["parameters"] == {}
+    assert [(l["event"], l["approver"], l["note"]) for l in approvals()] == [("requested", None, None),
+                                                                            ("approve", "minhyuk", "배포 직후라 롤백 OK")]
+    assert "A11 승인 (approver=minhyuk)" in capsys.readouterr().out
+
+
+def test_approve_still_refuses_execute_with_assumed_values(wait_mode, monkeypatch, capsys):
+    """승인해도 가정값 금지·RCA_EXECUTE 규칙은 그대로: Deployment 에 replicas 가 없으면(가정값) dry-run ok 여도 실행 안 함."""
+    fake_agents(monkeypatch)
+    fake_deployment(monkeypatch, replicas=None)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    inc = run(incident(log_prediction(), metric_prediction()), decision="approve")
+    a = inc.actions[0]
+    assert inc.status == "verifying" and a["action_id"] == "A11" and a["dry_run"]["ok"] is True
+    assert a["executed"] == {"ok": None, "reason": "가정값 있음 — 실행 안 함: replicas"}
+
+
+def _recheck_flow(monkeypatch, fail_undo=True, env="1"):
+    """대기 때는 가짜 kubectl 이 다 성공, 승인 시점부터 `rollout undo` dry-run 만 실패(Forbidden)로 바꾼다."""
+    import subprocess
+    calls = fake_agents(monkeypatch)
+    ran = fake_deployment(monkeypatch)
+    monkeypatch.setenv("RCA_APPROVAL_MODE", "wait")
+    if env:
+        monkeypatch.setenv("RCA_EXECUTE", "1")
+    inc = run(incident(log_prediction(), metric_prediction()), decision=None)
+    before = len(ran)
+    real_run = actuator.subprocess.run
+
+    def run_(args, **kw):
+        if fail_undo and "undo" in args:
+            ran.append(args)
+            return subprocess.CompletedProcess(args, 1, "", 'Error from server (Forbidden): deployments.apps "ts-order-service" is forbidden')
+        return real_run(args, **kw)
+
+    monkeypatch.setattr(actuator.subprocess, "run", run_)
+    asyncio.run(pipeline.decide(inc, "approve", approver="minhyuk", now=NOW))
+    return inc, calls, ran[before:]
+
+
+def test_approve_recheck_failure_skips_execute_and_moves_to_next_candidate(monkeypatch, capsys):
+    """승인 시점의 dry-run 이 실패하면 A11 을 실행하지 않고 reject 와 같은 경로 → A3 auto. gate_decisions 항목에 재확인 결과."""
+    inc, calls, after = _recheck_flow(monkeypatch)
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3"
+    assert inc.note.startswith("승인 뒤 dry-run 실패 (A11: ") and "Forbidden" in inc.note
+    assert not any("undo" in a and "--dry-run=server" not in a for a in after)          # rollout undo 실제 실행 없음
+    assert [" ".join(a[:3]) for a in after if a[1] != "get"][:1] == ["kubectl rollout undo"]   # 승인 뒤 첫 kubectl = A11 재확인 dry-run
+    assert len([a for a in after if a[1] == "get"]) == 1                                  # snapshot 도 다시
+    d = inc.gate_decisions[0]
+    assert d["action_id"] == "A11" and d["approved_by"] == "minhyuk" and d["rechecked_at"]
+    assert d["recheck_dry_run"]["ok"] is False and "Forbidden" in d["recheck_dry_run"]["reason"]
+    assert [x["action_id"] + ":" + x["result"] for x in inc.gate_decisions] == ["A11:require_approval", "A3:auto"]
+    assert [args["action_id"] for ag, t, args in calls if (ag, t) == ("metric", "start_verification")] == ["A3"]
+    assert inc.actions[0]["executed"]["ok"] is True                                       # 다음 후보 A3 는 정상 실행
+    assert [l["event"] for l in approvals()] == ["requested", "approve"]
+    assert "승인 (approver=minhyuk) 했지만 승인 뒤 dry-run 실패" in capsys.readouterr().out
+
+
+def test_approve_recheck_failure_with_no_candidate_left_escalates(monkeypatch, capsys):
+    """재확인 실패 뒤 남은 후보도 없으면(A3 가 max 한도라 block) escalated — note 에 재확인 실패 이유가 같이 남는다."""
+    import subprocess
+    fake_agents(monkeypatch)
+    ran = fake_deployment(monkeypatch, memory="4Gi")                                      # A3 는 한도 상향 아님 → block
+    inc = run(incident(log_prediction(), metric_prediction()), decision=None)
+    real_run = actuator.subprocess.run
+    monkeypatch.setattr(actuator.subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(args, 1, "", "Error: forbidden")
+                        if "undo" in args else real_run(args, **kw))
+    asyncio.run(pipeline.decide(inc, "approve", approver="minhyuk", now=NOW))
+    assert inc.status == "escalated" and inc.actions == []
+    assert inc.note.startswith(pipeline.NO_CANDIDATE_LEFT) and "승인 뒤 dry-run 실패 (A11: " in inc.note
+
+
+def test_approve_recheck_unconfirmed_in_dry_run_mode_passes_as_warning(wait_mode, monkeypatch, capsys):
+    """RCA_EXECUTE 없음(dry-run 모드) + kubectl 없음 → 승인 뒤 dry-run ok None 은 대기 때 게이트 3 처럼 경고 통과 → A11 verifying(executed None).
+    클러스터 없는 mock 통합에서도 --approve 로 A11 경로를 보기 위해."""
+    calls = fake_agents(monkeypatch)
+    inc = run(incident(log_prediction(), metric_prediction()), decision="approve")
+    a = inc.actions[0]
+    assert inc.status == "verifying" and a["action_id"] == "A11" and a["executed"] is None and inc.note is None
+    assert a["dry_run"]["ok"] is None and inc.gate_decisions[0]["recheck_dry_run"]["ok"] is None
+    assert inc.gate_decisions[0]["approved_by"] == "test" and inc.gate_decisions[0]["rechecked_at"]
+    assert [args["action_id"] for ag, t, args in calls if (ag, t) == ("metric", "start_verification")] == ["A11"]
+    assert "승인 뒤 dry-run 확인 못 함 — dry-run 모드라 경고로 통과" in capsys.readouterr().out
+
+
+def test_approve_recheck_unconfirmed_with_execute_env_moves_to_next_candidate(wait_mode, monkeypatch, capsys):
+    """RCA_EXECUTE=1 + kubectl 없음 → 승인 뒤 dry-run ok None 은 True 가 아니므로 실행하지 않고 다음 후보 (실제 적용 모드는 True 만 인정)."""
+    fake_agents(monkeypatch)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    inc = run(incident(log_prediction(), metric_prediction()), decision="approve")
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3"
+    assert inc.note.startswith("승인 뒤 dry-run 실패 (A11: kubectl 없음")
+    assert inc.gate_decisions[0]["recheck_dry_run"]["ok"] is None
+
+
+def test_approve_recheck_false_in_dry_run_mode_moves_to_next_candidate(monkeypatch, capsys):
+    """dry-run 모드라도 ok False(진짜 실패)는 다음 후보."""
+    inc, calls, after = _recheck_flow(monkeypatch, env="")
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3" and inc.actions[0]["executed"] is None
+    assert inc.note.startswith("승인 뒤 dry-run 실패 (A11: ") and "Forbidden" in inc.note
+    assert inc.gate_decisions[0]["recheck_dry_run"]["ok"] is False
+
+
+def test_reject_moves_to_next_candidate(wait_mode, monkeypatch, capsys):
+    calls = fake_agents(monkeypatch)
+    inc = run(incident(log_prediction(), metric_prediction()), decision="reject")
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3" and inc.pending_approval is None
+    assert [d["action_id"] + ":" + d["result"] for d in inc.gate_decisions] == ["A11:require_approval", "A3:auto"]
+    assert "approved_by" not in inc.gate_decisions[0]
+    assert [l["event"] for l in approvals()] == ["requested", "reject"] and approvals()[1]["approver"] == "test"
+    assert [args["action_id"] for ag, t, args in calls if (ag, t) == ("metric", "start_verification")] == ["A3"]
+    assert "A11 승인 거절 (approver=test) — 다음 후보부터" in capsys.readouterr().out
+
+
+def test_approval_timeout_moves_to_next_candidate(wait_mode, monkeypatch, capsys):
+    fake_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "approval": {"mode": "wait", "wait_s": 0.1}})
+
+    async def main():
+        inc = await pipeline.run(incident(log_prediction(), metric_prediction()), now=NOW)
+        assert inc.status == "awaiting_approval" and inc.approval_timer is not None
+        await asyncio.sleep(0.4)
+        return inc
+
+    inc = asyncio.run(main())
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3"
+    assert inc.pending_approval is None and inc.approval_timer is None and inc.pipeline_running is False
+    assert [l["event"] for l in approvals()] == ["requested", "timeout"]
+    assert "A11 승인 시간 초과 (0.1초) — 다음 후보부터" in capsys.readouterr().out
+
+
+def test_approval_timeout_path_marks_pipeline_running_and_escalates_on_exception(wait_mode, monkeypatch, capsys):
+    """타임아웃 경로도 server._run_decision 과 같게: 이어 도는 동안 pipeline_running, decide 가 죽으면 escalated "파이프라인 실패"."""
+    fake_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "approval": {"mode": "wait", "wait_s": 0.1}})
+    seen = {}
+
+    async def boom(inc, decision, **kw):
+        seen["running"], seen["decision"] = inc.pipeline_running, decision
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(pipeline, "decide", boom)
+
+    async def main():
+        inc = await pipeline.run(incident(log_prediction(), metric_prediction()), now=NOW)
+        assert inc.status == "awaiting_approval" and inc.pipeline_running is False
+        await asyncio.sleep(0.4)
+        return inc
+
+    inc = asyncio.run(main())
+    assert seen == {"running": True, "decision": "timeout"}
+    assert inc.status == "escalated" and inc.note == "파이프라인 실패 (RuntimeError: boom)" and inc.is_open
+    assert inc.pipeline_running is False and inc.approval_timer is None
+    assert "escalated: 파이프라인 실패 (RuntimeError: boom)" in capsys.readouterr().out
+
+
+def test_second_require_approval_waits_again(wait_mode, monkeypatch, capsys):
+    """L3: A11 → A7 → A3. A11 거절 뒤 A7 도 require_approval(stateless 모름) → 다시 대기. 또 거절하면 A3 auto."""
+    fake_agents(monkeypatch)
+    inc = incident(log_prediction(), metric_prediction())
+    inc.set_level(3)
+    run(inc, decision=None)
+    assert inc.status == "awaiting_approval" and inc.pending_approval["action_id"] == "A11"
+    asyncio.run(pipeline.decide(inc, "reject", approver="test", now=NOW))
+    assert inc.status == "awaiting_approval" and inc.pending_approval["action_id"] == "A7"
+    assert "stateless" in inc.pending_approval["reason"]
+    asyncio.run(pipeline.decide(inc, "reject", approver="test", now=NOW))
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3"
+    assert [d["action_id"] + ":" + d["result"] for d in inc.gate_decisions] == ["A11:require_approval", "A7:require_approval", "A3:auto"]
+    assert [(l["action_id"], l["event"]) for l in approvals()] == [("A11", "requested"), ("A11", "reject"),
+                                                                  ("A7", "requested"), ("A7", "reject")]
+
+
+def test_earlier_auto_candidate_runs_without_waiting(monkeypatch, capsys):
+    """점수표에서 A3 가 A11 보다 앞서면 A3(auto) 를 바로 실행 — 뒤의 require_approval 은 보지도 않고 승인도 안 묻는다."""
+    from rca import planner
+    fake_agents(monkeypatch)
+    planner.update("memory_leak", 2, "A11", reward=-1.0)          # 1.0 → 0.4 < A3 0.6
+    inc = run(incident(log_prediction(), metric_prediction()), decision=None)
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3" and inc.pending_approval is None
+    assert [d["action_id"] + ":" + d["result"] for d in inc.gate_decisions] == ["A3:auto"]
+    assert approvals() == []
+
+
+def test_decide_when_not_waiting_is_ignored(wait_mode, monkeypatch, capsys):
+    fake_agents(monkeypatch)
+    inc = run(incident(log_prediction(), metric_prediction()))               # reject → A3 verifying
+    asyncio.run(pipeline.decide(inc, "approve", approver="late", now=NOW))
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3"
+    assert [l["event"] for l in approvals()] == ["requested", "reject"]      # 늦은 approve 는 기록도 안 함
+    assert "승인 대기 중이 아님" in capsys.readouterr().out
+    with pytest.raises(ValueError):
+        asyncio.run(pipeline.decide(inc, "maybe"))
