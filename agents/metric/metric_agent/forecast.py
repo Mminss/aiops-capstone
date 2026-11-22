@@ -2,7 +2,9 @@
 
 torch 가 필요하다 (pip install -e ".[ml]"). 고정 확률(FixedPredictor)만 쓸 땐 import 하지 않는다.
 
-    지난 10분(10초 × 60칸) p99 → 다음 5분(30칸) 예측 → 5분 안에 정상 기준(normal.max_p99_ms)을 넘을 확률
+    지난 60칸 → 다음 30칸 예측 → 그 안에 기준을 넘을 확률. 칸 간격은 체크포인트 step_s (없으면 10초).
+    worker01 모델 (ml/train_metric_worker01.py): 30초 × 60칸 = 30분 → 15분, p99 (서비스별 기준) + mem (limit 90%).
+    RE2 모델 (ml/train_metric_forecast.py): 10초 → 5분, p99 (normal.max_p99_ms) 만.
 """
 from __future__ import annotations
 
@@ -16,7 +18,8 @@ from torch import nn
 CTX, HOR, STEP_S, TOPK = 60, 30, 10, 3
 SD_FLOOR = 0.05   # 로그 공간 표준편차 하한 (≈5%). 평평하던 값이 튀면 정규화 값이 수천 배로 커지는 것 방지
 Z_CLIP = 10.0     # 학습 정답 상한 — 문맥이 0 근처였다가 튀는 창이 손실을 독차지하지 않게
-MODEL_VER = "patchtst-re2-v1"
+MODEL_VER = "patchtst-re2-v1"   # 체크포인트에 model_ver 가 없을 때
+MEM_LIMIT_MIB = 1024            # ponytail: worker01 대상 5개 서비스 limit 1Gi 고정. 서비스마다 다르면 KSM limit 조회로
 
 
 def normalize(X: np.ndarray):
@@ -79,30 +82,37 @@ def breach_probability(z_pred: np.ndarray, z_thr: float, sigma: float) -> float:
 
 
 class PatchTSTPredictor:
-    """MetricAgent.predictor 자리에 FixedPredictor 대신 넣는다. predict(service, at) → [Prediction]."""
-
-    model_ver = MODEL_VER
+    """MetricAgent.predictor 자리에 FixedPredictor 대신 넣는다. predict(service, at) → [Prediction] (p99, 학습했으면 mem)."""
 
     def __init__(self, path, source, policy):
         ck = torch.load(path, map_location="cpu", weights_only=False)
         self.model = PatchTST()
         self.model.load_state_dict(ck["state"])
         self.model.eval()
-        self.sigma = float(ck["sigma"]["latency-90"])
+        self.step_s = int(ck.get("step_s", STEP_S))
+        self.model_ver = ck.get("model_ver", MODEL_VER)
+        self.sigma = ck["sigma"]
+        self.p99_thr_ms = {s: v * 1000 for s, v in ck.get("p99_thr_s", {}).items()}
         self.source, self.policy = source, policy
 
     async def predict(self, service: str, at: datetime):
         from .agent import Prediction                             # 순환 import 방지
-        x = await self.source.series(service, "p99_ms", at - timedelta(seconds=CTX * STEP_S), at, STEP_S)
-        x = _fill(x[-CTX:])
-        if x is None:
-            return []
-        z, stats = normalize(x[None])
-        with torch.no_grad():
-            zp = self.model(torch.from_numpy(z)).numpy()[0]
-        thr = float(self.policy["normal"]["max_p99_ms"])
-        prob = breach_probability(zp, float(to_z(np.array([[thr]]), stats)[0, 0]), self.sigma)
-        return [Prediction(HOR * STEP_S // 60, round(prob, 3), MODEL_VER)]
+        default_p99 = float(self.policy["normal"]["max_p99_ms"])
+        targets = [("p99_ms", self.p99_thr_ms.get(service, default_p99), self.sigma.get("latency-99", self.sigma.get("latency-90")))]
+        if "mem" in self.sigma:
+            targets.append(("mem_mib", 0.9 * MEM_LIMIT_MIB, self.sigma["mem"]))
+        out = []
+        for metric, thr, sigma in targets:
+            x = await self.source.series(service, metric, at - timedelta(seconds=CTX * self.step_s), at, self.step_s)
+            x = _fill(x[-CTX:])
+            if x is None:
+                continue
+            z, stats = normalize(x[None])
+            with torch.no_grad():
+                zp = self.model(torch.from_numpy(z)).numpy()[0]
+            prob = breach_probability(zp, float(to_z(np.array([[thr]]), stats)[0, 0]), float(sigma))
+            out.append(Prediction(HOR * self.step_s // 60, round(prob, 3), self.model_ver, metric))
+        return out
 
 
 def _fill(values) -> np.ndarray | None:

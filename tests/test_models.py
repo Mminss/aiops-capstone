@@ -96,3 +96,18 @@ async def test_metric_agent_predicts_with_patchtst(tmp_path, rca, rca_transport,
     assert pred.horizon_min == HOR * 10 // 60 and pred.model_ver == "patchtst-re2-v1" and 0 <= pred.probability <= 1
     cards = await agent.predict(SVC)
     assert all(c["context"]["model_ver"] == "patchtst-re2-v1" for c in cards)
+
+
+async def test_metric_worker01_checkpoint_predicts_p99_and_mem(tmp_path, rca, clock):
+    torch.manual_seed(0)
+    path = tmp_path / "metric.pt"
+    torch.save({"state": PatchTST().state_dict(), "step_s": 30, "model_ver": "patchtst-worker01-v1",
+                "sigma": {"workload": 1.0, "latency-99": 1.0, "cpu": 1.0, "mem": 0.1}, "p99_thr_s": {SVC: 0.778}}, path)
+    source = FakeMetricSource()
+    source.inject(SVC, "memory_leak", T0 - timedelta(minutes=40))
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock)
+    pred = PatchTSTPredictor(path, source, agent.policy)
+    assert pred.p99_thr_ms[SVC] == pytest.approx(778)
+    p99, mem = await pred.predict(SVC, T0)
+    assert (p99.metric, mem.metric) == ("p99_ms", "mem_mib")
+    assert p99.horizon_min == mem.horizon_min == 15 and mem.model_ver == "patchtst-worker01-v1"
