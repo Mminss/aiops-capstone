@@ -218,3 +218,45 @@ Raw Span 전체, 조치 결과, 원인 확정, 위험 판정은 요약에 포함
 카드 생성, 재탐지, Evidence 번호 증가, RCA 전송도 수행하지 않는다.
 
 추가 테스트: python -m pytest tests/test_trace_summary.py -q
+
+
+## Tempo 조회 및 오프라인 분석 연동
+
+### 구현 범위
+
+- TraceQL 검색과 Trace ID별 전체 Trace 조회 클라이언트.
+- Tempo의 OTLP JSON 응답을 CommonSpan으로 변환.
+- 기존 요청 경로·서비스 관계·구간 지연 분석과 연결하여 EV-12 저장.
+- 조회 실패나 불완전한 수집 결과를 정상 상태로 처리하지 않음.
+
+실제 Tempo 서버 연결은 아직 검증하지 않았다.
+현재 검증은 HTTP mock과 가상 Span·개발용 baseline을 사용한다.
+
+### 로컬 재현
+
+저장소 루트의 PowerShell에서 실행한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.tempo_offline_demo
+```
+
+기본 설정에서 구간별 카드 수는 0 → 2 → 0이다.
+결과는 data/trace-tempo-offline/latest.json에 저장된다.
+
+기존 MCP 서버로 결과를 조회하려면 아래 명령을 각각 별도 터미널에서 실행한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.server --manifest data/trace-tempo-offline/latest-mcp.json --host 127.0.0.1
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.client --manifest data/trace-tempo-offline/latest-mcp.json
+```
+
+### 검증 결과 — 2026-11-22
+
+- Windows / Python 3.11.9.
+- 전체 테스트 491개 통과: 신규 Tempo 테스트 78개 포함.
+- torch 미설치로 모델 테스트 1개 제외.
+- 별도 RCA 테스트 193개 통과.
+- 실제 Tempo 응답·실환경 baseline·주기적 실행·재시작 복구는 후속 검증 및 개발 항목.
