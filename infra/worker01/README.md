@@ -207,7 +207,7 @@ kubectl delete -f ~/mins/aiops-infra/gen/smoke-load.yaml
 | `gen/chaos-mesh.values.yaml` | Chaos Mesh 2.8.7 values (controller → monitoring 노드, chaos-daemon → app 노드만, train-ticket namespace 만 주입 허용) |
 | `gen/run_experiment.py` | 실행 1회: 정상(기본 60분 = 부하 2바퀴) → 장애 서서히(20~40분) → 제거 → 수집. `--fault none` = 정상만. `--dry-run` 으로 만들 객체만 확인 |
 | `gen/collect.py` | Prometheus·Loki → `~/mins/data/<날짜-시각>_<서비스>_<장애>/` (RE2 형식) |
-| `gen/run_campaign.sh` | 정상 전용 3시간 → 여러 장애 실행을 차례로 (tmux 세션 exp) |
+| `gen/run_campaign.sh` | 정상 전용 3시간 → 여러 장애 실행을 차례로 (tmux 세션 exp). 실행마다 시작 전 `df` 로 홈 여유 공간 확인, `MIN_FREE_GB`(기본 50GB) 미만이면 로그 남기고 멈춤 |
 
 ```bash
 # (1) Chaos Mesh (우리 클러스터에만, 설치됨 2026-11-20)
@@ -228,14 +228,15 @@ tmux new -d -s exp "bash ~/mins/aiops-infra/gen/run_campaign.sh 2>&1 | tee -a ~/
 
 | 장애 | 방법 | 서서히 키우는 방식 (기본 60초마다 한 칸) |
 |---|---|---|
-| mem (메모리 누수) | StressChaos memory (memStress) | 칸마다 객체 1개 **추가** → 계단식 증가. 총량 = 시작 때 working set → limit 의 95%. 2.8.7 CRD 에 `time`(서서히) 필드 없음. 시험: 100MB 5분 동안 CPU 증가 없음(5.2m→4.9m) |
+| mem (메모리 누수) | StressChaos memory (memStress) | 칸마다 객체 1개 **추가** → 계단식 증가. 목표 = limit × 무작위 90~110% (`--leak-frac-min/max`), 총량 = 목표 − 시작 때 working set → 절반쯤 OOMKilled 로 재시작하고, 재시작돼도 끝까지 계속. 목표는 ramp.csv `target_total`·meta.json `leak_target` 에 기록. 2026-11-20 캠페인: order 94.5%·auth 107.8% 둘 다 OOM. 2.8.7 CRD 에 `time`(서서히) 필드 없음. 시험: 100MB 5분 동안 CPU 증가 없음(5.2m→4.9m) |
 | cpu (CPU 증가) | StressChaos cpu | 칸마다 worker(load=칸 크기 %) **추가** → 총 +0.8코어 |
 | traffic (트래픽 증가) | Locust `MODE=surge` Deployment | 대상 엔드포인트만 0 → 20 rps 선형 (auth 는 로그인이라 rps 를 낮게) |
 | delay (네트워크 지연) | NetworkChaos delay (나가는 방향) | 칸마다 새 값으로 **교체**, 0 → 300ms (교체 사이 1~2초 빈틈) |
 
 데이터 폴더: `simple_metrics.csv`(5초, time=unix 초; cpu=코어, mem=바이트, latency-50/90/99=초, error·workload=건/초, rate 창 30초),
-`logs.csv`(time=Loki 수집 시각 unix 초), `events.csv`(대상 서비스 K8s 이벤트, Chaos Mesh 자신의 이벤트는 정답 누설이라 제외),
-`inject_time.txt`, `inject_end.txt`(unix 초), `ramp.csv`(칸마다 time, step, intensity, unit: MB·core·ms·rps), `meta.json`(실행 설정), `collect.json`(행 수·빠진 열).
+`logs.csv`(time=Loki 수집 시각 unix 초), `events.csv`(대상 서비스 K8s 이벤트, Chaos Mesh 자신의 이벤트는 정답 누설이라 제외. 재시작은 K8s 이벤트에 안 남는 경우가 있어 kube-state-metrics `kube_pod_container_status_restarts_total` 증가를 `ContainerRestart/<마지막 종료 이유>`(예: OOMKilled) 행으로 보강),
+`inject_time.txt`, `inject_end.txt`(unix 초), `ramp.csv`(칸마다 time, step, intensity, unit: MB·core·ms·rps, target_total: 목표 총량), `meta.json`(실행 설정), `collect.json`(행 수·빠진 열).
+`simple_metrics.csv` 는 time + **297열로 고정**: 서비스 46개 × 7지표(cpu, mem, latency-50/90/99, error, workload) = 322 에서, OTel 에이전트가 없는 5개(avatar, voucher, news, ticket-office, ui-dashboard)의 cpu·mem 외 5지표 = 25열을 뺌 (로그의 `빠진 열: 25`).
 정상 전용(`_normal_none`) 폴더엔 inject_*.txt·ramp.csv·events.csv 없음.
 
 ## 정리

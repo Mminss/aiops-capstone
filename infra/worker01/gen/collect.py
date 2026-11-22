@@ -19,6 +19,7 @@
 - events.csv (--svc 를 줄 때): K8s 이벤트 중 대상 서비스 것만. Loki {job="k8s-events"} |= "<svc>".
   열: time(Loki 시각), type, reason, involved_kind, involved_name, message.
   장애 주입 도구 자신의 이벤트(involvedObject 가 chaos-mesh.org 의 StressChaos·NetworkChaos 등)는 정답 누설이라 뺀다.
+  컨테이너 재시작(OOMKilled 등)은 kube-state-metrics 재시작 수 증가로 보강 (reason=ContainerRestart/<사유>, 5초 해상도).
 전제: port-forward 세션 pf (Prometheus 127.0.0.1:19090, Loki 127.0.0.1:13100).
 """
 import argparse, csv, json, math, os, sys, urllib.parse, urllib.request
@@ -131,7 +132,30 @@ def events(start, end, svc, path):
             w.writerow([f"{ts / 1e9:.6f}", e.get("type", ""), e.get("reason", ""), io.get("kind", ""),
                         io.get("name", ""), (e.get("message") or "").replace("\n", " ")])
             n += 1
+        # 재시작은 K8s 이벤트로 안 남는 경우가 많아(OOMKilled 는 파드 상태에만) kube-state-metrics 로 보강:
+        # 재시작 수가 늘어난 5초 칸마다 한 줄, reason = 직전 종료 사유 (예: OOMKilled)
+        for t, pod, reason in restarts(start, end, svc):
+            w.writerow([t, "Warning", f"ContainerRestart/{reason}", "Pod", pod,
+                        f"container {svc} restarted (last terminated: {reason}) [kube-state-metrics]"])
+            n += 1
     return {"event_rows": n, "event_rows_hidden_chaos": hidden}
+
+
+def restarts(start, end, svc):
+    sel = f'namespace="{NS}",container="{svc}"'
+    series = prom_range(f"kube_pod_container_status_restarts_total{{{sel}}}", "pod", start - 60, end)  # 6시간씩 나눠 조회
+    reasons = {r["metric"]["pod"]: r["metric"].get("reason", "") for r in
+               get(f"{PROM}/api/v1/query_range", {"query": f"kube_pod_container_status_last_terminated_reason{{{sel}}} == 1",
+                                                  "start": start, "end": end + 600, "step": 60})["data"]["result"]}
+    out = []
+    for pod, pts in series.items():
+        prev = None
+        for t in sorted(pts):
+            v = pts[t]
+            if prev is not None and v > prev and t >= start:
+                out.append((t, pod, reasons.get(pod, "unknown")))
+            prev = v
+    return sorted(out)
 
 
 if __name__ == "__main__":

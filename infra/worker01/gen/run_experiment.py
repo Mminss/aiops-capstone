@@ -15,7 +15,9 @@
           교체 사이 1~2초 동안은 지연이 빠질 수 있음.
   none    장애 없이 정상 구간만 수집 (예: --fault none --normal-min 180). inject_*.txt·ramp.csv 없음.
 기록: inject_time.txt = 첫 칸을 넣은 시각, inject_end.txt = 장애를 걷어낸 시각 (둘 다 unix 초 정수),
-      ramp.csv = 칸마다 (time, step, intensity, unit). mem=누적 MB, cpu=누적 코어, delay=ms, traffic=목표 rps.
+      ramp.csv = 칸마다 (time, step, intensity, unit, target_total). mem=누적 MB, cpu=누적 코어, delay=ms, traffic=목표 rps.
+      mem 총량은 실행마다 무작위: 끝났을 때 limit 의 90~110% → 절반쯤 OOMKill. OOM 으로 재시작돼도 그대로 진행
+      (남은 칸은 새 컨테이너에 다시 쌓임). meta.json 의 leak_target 에 목표 총량 기록.
       memory stressor 는 2.8.7 CRD 에 '목표까지 걸리는 시간' 필드가 없어 칸마다 객체를 추가하는 방식 유지.
 안전: 모든 장애 객체에 라벨 aiops-run=<실행 ID> + duration(램프+10분) → 스크립트가 죽어도 Chaos Mesh 가 스스로 멈춤.
       Ctrl-C·오류 때도 finally 에서 라벨로 전부 지움.
@@ -139,7 +141,9 @@ def main():
     ap.add_argument("--ramp-min", type=float, default=None, help="기본: 20~40 무작위")
     ap.add_argument("--post-min", type=float, default=0, help="장애 제거 뒤 더 모을 시간")
     ap.add_argument("--step-sec", type=int, default=60)
-    ap.add_argument("--leak-mb", type=float, default=None)
+    ap.add_argument("--leak-mb", type=float, default=None, help="직접 지정 (없으면 limit 의 --leak-frac-min~max 까지)")
+    ap.add_argument("--leak-frac-min", type=float, default=0.90)
+    ap.add_argument("--leak-frac-max", type=float, default=1.10)
     ap.add_argument("--cpu-max", type=float, default=0.8, help="추가 CPU 총량(코어)")
     ap.add_argument("--delay-max-ms", type=int, default=300)
     ap.add_argument("--surge-rps", type=float, default=20)
@@ -175,9 +179,12 @@ def main():
         if a.dry_run:
             a.leak_mb = 300
         else:
+            # 목표 = 끝났을 때 working set 이 limit 의 90~110% (무작위) → 절반쯤은 OOMKill
             ws = prom(f'max(container_memory_working_set_bytes{{namespace="{NS}",container="{a.svc}"}})')
             lim = prom(f'max(kube_pod_container_resource_limits{{namespace="{NS}",container="{a.svc}",resource="memory"}})')
-            a.leak_mb = max(50, (0.95 * lim - ws) / 2**20)
+            a.target_frac = round(rnd.uniform(a.leak_frac_min, a.leak_frac_max), 3)
+            a.start_ws_mb, a.limit_mb = round(ws / 2**20), round(lim / 2**20)
+            a.leak_mb = max(50, a.target_frac * a.limit_mb - a.start_ws_mb)
     mk = plan(a, run, steps, ramp_sec)
 
     if a.dry_run:
@@ -186,7 +193,7 @@ def main():
             print(f"# 칸 {k + 1}/{steps}  지울 것: {dels}  강도: {intensity(a, k, steps, time.time() + k * a.step_sec, time.time(), ramp_sec)}")
             for o in objs:
                 print(json.dumps(o, ensure_ascii=False))
-        print(f"# run={run} ramp={ramp_min}분 steps={steps} leak_mb={a.leak_mb}")
+        print(f"# run={run} ramp={ramp_min}분 steps={steps} leak_mb={a.leak_mb}  (실제 실행 땐 limit 의 {a.leak_frac_min}~{a.leak_frac_max} 까지)")
         return
 
     preflight(a)
@@ -194,6 +201,10 @@ def main():
     os.makedirs(out, exist_ok=False)
     meta = {"run": run, "svc": a.svc, "fault": a.fault, "normal_min": a.normal_min, "ramp_min": ramp_min,
             "step_sec": a.step_sec, "steps": steps, "params": {k: v for k, v in vars(a).items() if k != "dry_run"}}
+    if a.fault == "mem":
+        total = max(1, round(a.leak_mb / steps)) * steps
+        meta["leak_target"] = {"total_mb": total, "target_frac_of_limit": getattr(a, "target_frac", None),
+                               "start_working_set_mb": getattr(a, "start_ws_mb", None), "limit_mb": getattr(a, "limit_mb", None)}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     t_start = int(time.time())
     meta["start"] = t_start
@@ -206,7 +217,8 @@ def main():
         open(f"{out}/inject_time.txt", "w").write(f"{t_inj}\n")
         with open(f"{out}/ramp.csv", "w", newline="") as rf:
             rw = csv.writer(rf)
-            rw.writerow(["time", "step", "intensity", "unit"])
+            rw.writerow(["time", "step", "intensity", "unit", "target_total"])
+            target_total = intensity(a, steps - 1, steps, t_inj + ramp_sec, t_inj, ramp_sec)[0]
             for k in range(steps):
                 objs, dels = mk(k)
                 for d in dels:
@@ -215,7 +227,7 @@ def main():
                     kubectl("apply", "-f", "-", stdin=json.dumps(o))
                 t = int(time.time())
                 val, unit = intensity(a, k, steps, t, t_inj, ramp_sec)
-                rw.writerow([t, k + 1, val, unit])
+                rw.writerow([t, k + 1, val, unit, target_total])
                 rf.flush()
                 log(f"장애 {a.fault} 칸 {k + 1}/{steps}: {val} {unit}")
                 wait_until(t_inj + (k + 1) * a.step_sec, f"칸 {k + 1}")
