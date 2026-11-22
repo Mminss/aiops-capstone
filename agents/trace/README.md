@@ -70,7 +70,7 @@ Trace의 지연 Evidence만으로는 새 장애를 열거나 품질 단계를 �
 
 ## MCP 조회 계약
 
-현재 등록된 도구는 get_evidence 한 개이다. 입력은 봉투가 아닌 평면 인자이다.
+현재 등록된 도구는 get_evidence, check_trace_ids, get_incident_summary 세 개이다. 입력은 봉투가 아닌 평면 인자이다.
 
 - 필수: service, from, to. 시간은 시간대가 있는 ISO 8601이며 밀리초 단위이다.
 - 선택: incident_id, top_n(기본 5), msg_id(응답 reply_to 연결용).
@@ -115,7 +115,7 @@ check_action_impact/report_feedback은 1차 Trace 도구로 광고하지 않는�
 고정 Mock의 reply_to=null은 입력에 따라 자동 변경되지 않으므로, 요청 연결까지
 검증하는 통합 실험에는 실제 trace_agent.server를 사용한다.
 공용 서버 호스트와 배포 주소는 팀 환경 담당자가 확정한다. 실제 Trace 조회 서버는
-공용 호스트에서 --host 0.0.0.0으로 실행하고 호출자는 --url로 해당 주소를 지정할 수 있다.
+공용 호스트에서 --host 127.0.0.1으로 실행하고 호출자는 --url로 해당 주소를 지정할 수 있다.
 
 ## 현재 한계와 팀 통합 확인 사항
 
