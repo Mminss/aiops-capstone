@@ -135,6 +135,32 @@ async def test_mcp_contract(agent):
 
 
 
+async def test_each_request_logs_received_and_sent_times(agent, caplog):
+    """통합 테스트 기록용: 요청마다 받은·보낸 시각, msg_id, 결과 한 줄."""
+    caplog.set_level("INFO", logger="knowledge.server")
+    async with Client(build_server(agent)) as client:
+        await client.call_tool("search_cases", {
+            "service": "ts-order-service", "incident_id": "INC-20261113-001",
+            "query": "memory rising OOMKilled", "msg_id": "rca-req-9",
+        })
+        await client.call_tool("store_evaluation", {
+            "incident_id": "INC-20261113-001", "service": "ts-order-service",
+            "opened_at": "2026-11-13T01:00:00.000Z", "resolved_at": "2026-11-13T01:02:00.000Z",
+            "cause": "memory_leak", "action_id": "A3", "outcome": 1, "msg_id": "rca-req-10",
+        })
+        await client.call_tool("store_evaluation", {
+            "incident_id": "INC-20261113-001", "service": "ts-order-service",
+            "opened_at": "2026-11-13T01:00:00.000Z", "resolved_at": "2026-11-13T01:02:00.000Z",
+            "cause": "oom", "action_id": "A3", "outcome": 1, "msg_id": "rca-req-11",
+        })
+    search, store, rejected = [r for r in caplog.records if r.name == "knowledge.server"]
+    text = search.getMessage()
+    assert text.startswith("[knowledge] search_cases 받음=2") and " 보냄=2" in text
+    assert "ts-order-service INC-20261113-001 msg_id=rca-req-9 → kn-" in text and "사례 3건 INC-" in text
+    assert "msg_id=rca-req-10 → - 저장 " in store.getMessage()
+    assert rejected.levelname == "WARNING" and "거절 cause: unsupported cause: oom" in rejected.getMessage()
+
+
 BASE = {
     "incident_id": "INC-20261116-001", "service": "ts-order-service",
     "opened_at": "2026-11-16T01:00:00.000Z", "resolved_at": "2026-11-16T01:02:00.000Z",

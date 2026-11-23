@@ -77,6 +77,16 @@ PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.server
 
 기본 MCP 주소는 `http://127.0.0.1:8104/mcp`다.
 
+요청마다 로그 한 줄을 남긴다 (통합 테스트 기록용). 받은·보낸 시각은 UTC, 앞머리 시각은 서버 시계다.
+
+```
+[knowledge] search_cases 받음=2026-11-25T10:00:01.174Z 보냄=2026-11-25T10:00:01.177Z (3ms) ts-auth-service INC-20261125-001 msg_id=rca-req-1 → kn-… 사례 3건 INC-…,INC-…
+[knowledge] store_evaluation 받음=… 보냄=… (2ms) ts-auth-service INC-20261125-001 msg_id=rca-req-2 → - 저장 KN-0012
+```
+
+거절은 WARNING `거절 <칸>: <이유>`로 남는다. 필수 인자 누락처럼 MCP 인자 검증에서 막힌 요청은 우리 코드까지 오지 않아 로그가 없다.
+뽑을 때: `grep "\[knowledge\] \(search_cases\|store_evaluation\)" <로그 파일>`
+
 ## 테스트
 
 ```bash
