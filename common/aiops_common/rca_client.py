@@ -108,6 +108,11 @@ class RcaClient:
             self.incidents.remember(service, res.get("incident_id"))
         elif res:
             log.error("RCA 거절 msg_id=%s: %s", card["msg_id"], res.get("error"))
+        # 통합 테스트 기록용: 보낸 카드 한 줄 (시각은 로그 앞머리)
+        log.info("카드 %s %s %s msg_id=%s horizon=%s prob=%s metric=%s burn=%s → %s",
+                 card.get("source"), card.get("type"), service, card["msg_id"], card.get("horizon_min"),
+                 card.get("probability"), (card.get("context") or {}).get("metric"), card.get("burn_rate"),
+                 "수락 " + str(res.get("incident_id")) if res and res.get("accepted") else "실패")
         return res
 
     async def report_verification(self, card: dict[str, Any]) -> dict[str, Any] | None:
