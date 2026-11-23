@@ -8,6 +8,10 @@
 경보: 서비스마다 확률 ≥ 임계값이 k번 연속이면 울림. 임계값·k 는 검증셋에서 오경보 케이스 ≤ 10% 안에서 감지 최대로.
 분할: 케이스를 주입 시각 순으로 60/20/20 (명세 "시간순").
 비교 기준: 같은 256개의 템플릿 빈도 + 로그 양 + 로지스틱 회귀.
+
+cases.csv 에 event_s(지표 사건 시각, prep_worker01_logs.py)가 있으면 지표 기준 정답:
+  t ≥ max(주입, 사건 − --lead-min) → 1, t < 주입 → 0, 주입 뒤 ~ 그 시각(최소 60초)은 뺀다.
+  사건이 없는 장애 run(기준을 안 넘음)은 주입 뒤도 0. 결과에 케이스별 "사건보다 몇 분 먼저 울렸나"를 붙인다.
 """
 import argparse
 import json
@@ -25,15 +29,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agents" / "log"
 from log_agent.model import SEQ, WIN_S, LogCNN  # noqa: E402   운영과 같은 모델 코드
 
 STEP_S, GAP_S, MIN_RATE = 10, 60, 1.0   # MIN_RATE: 초당 1줄 이상 남기는 서비스만
+NEVER = 4_000_000_000                   # prep_worker01_logs.NEVER
 
 
-def load(prep: Path):
+def label_start(c, lead_s):
+    """정답이 1이 되는 시각. 지표 사건이 없는 장애 run 은 NEVER (주입 뒤도 0)."""
+    if "event_s" not in c:
+        return c.inject_s
+    return NEVER if c.event_s >= NEVER else max(c.inject_s, c.event_s - lead_s)
+
+
+def load(prep: Path, lead_s: int):
     cases = pd.read_csv(prep / "cases.csv").sort_values("inject_s").reset_index(drop=True)
     vocab = {t: i + 1 for i, t in enumerate(pd.read_csv(prep / "templates.csv").tid)}   # 0 = 빈칸
     samples = []   # (case_idx, service, t_s, label, seq)
     for ci, c in cases.iterrows():
         d = pd.read_parquet(prep / f"{c.case}.parquet", columns=["ts_ns", "service", "tid"])
         t0, t1 = d.ts_ns.min() // 10**9, d.ts_ns.max() // 10**9
+        start = label_start(c, lead_s)
+        skip_to = c.inject_s if start >= NEVER else max(start, c.inject_s + GAP_S)
         for svc, g in d.groupby("service", observed=True):
             if len(g) / (t1 - t0) < MIN_RATE:
                 continue
@@ -41,12 +55,12 @@ def load(prep: Path):
             ids = g.tid.map(vocab).to_numpy(np.int64)
             base = max(np.searchsorted(ts, t0 + 120) / 2, 1.0)      # 케이스 앞 2분의 60초당 줄 수 (운영에선 지난 1시간)
             for t in range(t0 + 120, t1 + 1, STEP_S):
-                if c.inject_s <= t < c.inject_s + GAP_S:
+                if c.inject_s <= t < skip_to:
                     continue
                 lo, hi = np.searchsorted(ts, t - WIN_S), np.searchsorted(ts, t)
                 seq = ids[max(lo, hi - SEQ):hi]
                 rate = np.log1p((hi - np.searchsorted(ts, t - 60)) / base)
-                samples.append((ci, svc, t, int(t >= c.inject_s), np.pad(seq, (SEQ - len(seq), 0)), rate))
+                samples.append((ci, svc, t, int(t >= start), np.pad(seq, (SEQ - len(seq), 0)), rate))
     return cases, vocab, samples
 
 
@@ -95,6 +109,12 @@ def report(name, y, p, th, k, meta, cases):
            "cases": len(d), "cases_detected": len(found), "cases_false_alarm": fa,
            "median_delay_min": round(float(np.median(found)), 1) if found else None,
            "detected_by_fault": {f: f"{sum(x is not None for x in v)}/{len(v)}" for f, v in sorted(by_fault.items())}}
+    if "event_s" in cases:   # 케이스별: 주입 뒤 몇 분에 울렸나, 지표 사건보다 몇 분 먼저 (음수 = 사건 뒤)
+        res["by_case"] = {cases.case[ci]: {
+            "alarm_min_after_inject": None if v is None else round(v, 1),
+            "event_min_after_inject": None if cases.event_s[ci] >= NEVER else round((cases.event_s[ci] - cases.inject_s[ci]) / 60, 1),
+            "lead_vs_event_min": None if v is None or cases.event_s[ci] >= NEVER
+            else round((cases.event_s[ci] - cases.inject_s[ci]) / 60 - v, 1)} for ci, v in d.items()}
     print(json.dumps(res, ensure_ascii=False), flush=True)
     return res
 
@@ -104,9 +124,10 @@ def main():
     ap.add_argument("prep", type=Path)
     ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--lead-min", type=int, default=10, help="지표 기준 정답: 사건 몇 분 전부터 1 (event_s 있을 때만)")
     a = ap.parse_args()
     torch.manual_seed(0)
-    cases, vocab, samples = load(a.prep)
+    cases, vocab, samples = load(a.prep, a.lead_min * 60)
     meta = pd.DataFrame([(s[0], s[1], s[2], s[3]) for s in samples], columns=["case_idx", "service", "t", "y"])
     X = np.stack([s[4] for s in samples])
     R = np.array([s[5] for s in samples], np.float32)

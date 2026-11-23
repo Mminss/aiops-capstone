@@ -42,6 +42,7 @@ class Prediction:
     horizon_min: int
     probability: float
     model_ver: str = "fixed-v0"
+    metric: str = "p99_ms"          # 기준을 넘을 것으로 본 지표 (p99_ms · mem_mib)
 
 
 class FixedPredictor:
@@ -172,7 +173,7 @@ class MetricAgent:
         for p in preds:
             card = make_card(
                 msg_id=self.ids.msg_id(service, at), type="prediction", source="metric", service=service,
-                observed_at=at, basis="pattern", burn_rate=burn, context={"model_ver": p.model_ver},
+                observed_at=at, basis="pattern", burn_rate=burn, context={"model_ver": p.model_ver, "metric": p.metric},
                 evidence=ev, horizon_min=p.horizon_min, probability=p.probability,
             )
             await self.rca.report_evidence(card)
