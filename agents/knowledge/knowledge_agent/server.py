@@ -15,6 +15,8 @@
   LOG_MCP_URL · METRIC_MCP_URL · TRACE_MCP_URL
                     장애 종료 후 정리 자료를 가져올 주소 (기본 127.0.0.1:8102 · 8101 · 8103 /mcp)
   KNOWLEDGE_PEER_TIMEOUT_S  위 호출 타임아웃 (기본 5, 상한 10)
+  KNOWLEDGE_RETRIEVAL  auto(기본) · hybrid · structured. 하이브리드 검색 사용 여부 (hybrid.py)
+  KNOWLEDGE_EMBED_MODEL · KNOWLEDGE_EMBED_CACHE  임베딩 모델과 모델 파일 위치 (embedding.py)
 
 MCP 도구
   search_cases      RCA가 원인을 추론할 때 과거 유사 사례를 최대 3건 검색
@@ -36,6 +38,7 @@ from aiops_common.envelope import IdGen
 from mcp.server.fastmcp import FastMCP
 
 from .agent import KnowledgeAgent, Rejected
+from .hybrid import build_retriever
 from .peers import Collector, McpPeers
 from .store import DEFAULT_DB, KnowledgeStore
 
@@ -86,7 +89,8 @@ def build_agent() -> KnowledgeAgent:
     data_dir = Path(os.environ.get("DATA_DIR", Path(DEFAULT_DB).parent))
     store = KnowledgeStore(database_url)
     store.seed()
-    return KnowledgeAgent(store, IdGen("knowledge", data_dir / "knowledge_ids.json"))
+    # 하이브리드 검색 (KNOWLEDGE_RETRIEVAL, hybrid.py). 모델을 못 쓰면 None → 구조화 검색만
+    return KnowledgeAgent(store, IdGen("knowledge", data_dir / "knowledge_ids.json"), build_retriever(store))
 
 
 async def main() -> None:
