@@ -63,6 +63,15 @@ async def test_prediction_only_above_floor(agent, source, rca_transport):
     assert rca_transport.cards()[0]["basis"] == "pattern"
 
 
+async def test_prediction_logs_every_probability(agent, source, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="metric_agent.agent")
+    source.inject(SVC, "memory_leak", T0 - timedelta(minutes=20))
+    await agent.predict(SVC)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("예측")]
+    assert len(lines) == 2 and any("확률 0.200" in x for x in lines)   # 하한 0.3 아래인 0.2 도 남음
+
+
 async def test_get_series_shape_and_limits(agent):
     res = await agent.get_series(SVC, ["mem_mib", "cpu_cores"], to_iso(T0), to_iso(T0 + timedelta(minutes=1)), 5, "rca-req-1")
     assert res["reply_to"] == "rca-req-1"
