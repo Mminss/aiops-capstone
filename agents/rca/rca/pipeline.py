@@ -5,6 +5,8 @@
 
 상태 전이: received → diagnosing → planned(후보 있음) → executing(dry-run · 실제 적용) → verifying(start_verification 보냄)
            원인 불명 · 후보 없음 · auto 후보 없음 · 실행 실패 · Metric 확인 불가 → escalated (incident.note 에 이유)
+           단, L1(WAIT_LEVEL 이하)에서 원인 불명이거나 단계 때문에 후보가 없으면 escalated 대신 diagnosing 으로 두고 다음 카드(L2 탐지)를 기다린다
+           — action_plan(제외 사유)·cause·confidence 는 그대로 남아 get_incident 에 보인다. 단계가 오르면 server 가 다시 돌린다.
 승인 모드 (policy.yaml approval.mode, 환경변수 RCA_APPROVAL_MODE 가 우선 — approval_settings):
   recommend(기본): 후보 순회에서 require_approval 을 만나면 pending_approval = {kind: "recommendation", action_id, gate, reason, requested_at}
            으로 기록만 하고 다음 후보를 계속 본다. auto 후보가 나오면 즉시 실행(승인 대기·타이머 없음, 추천은 그대로 남아 get_incident 에 보임).
@@ -50,10 +52,11 @@ from rca.cause import CauseResult
 from rca.evidence import EvidenceSet
 from rca.gate import GateDecision, State
 from rca.incidents import Incident, iso
+from rca.logline import say
 from rca.planner import ActionCandidate, load_policy
 
 FINAL = {"verifying", "escalated", "resolved", "rolled_back"}
-WAIT_LEVEL = 1          # 이 단계 이하에서 원인 불명이면 escalated 대신 diagnosing 유지 (L2 이상은 escalated)
+WAIT_LEVEL = 1          # 이 단계 이하에서 원인 불명·단계 때문에 후보 없음이면 escalated 대신 diagnosing 유지 (L2 이상은 escalated)
 DECISIONS = ("approve", "reject", "timeout")
 NO_CANDIDATE_LEFT = "승인 거절/시간 초과 — 남은 후보 없음"
 APPROVAL_MODES = ("recommend", "wait")
@@ -190,7 +193,7 @@ def assumed_values(state: State, target: dict) -> list[str]:
 def escalate(inc: Incident, note: str, pol: dict | None = None) -> Incident:
     """escalated 로 두고(닫지는 않음) policy.yaml escalated_close_s 뒤에 닫는 타이머를 건다. server 의 파이프라인 실패 경로도 쓴다."""
     inc.status, inc.note = "escalated", note
-    print(f"[rca] {inc.incident_id} escalated: {note}", flush=True)
+    say(f"{inc.incident_id} escalated: {note}")
     close_s = (pol or load_policy()).get("escalated_close_s")
     if close_s is not None:
         _start_escalate_timer(inc, float(close_s))
@@ -202,7 +205,7 @@ async def _verification_timeout(inc: Incident, timeout_s: float):
     if inc.status == "verifying" and inc.is_open:
         inc.verification_timer = None
         inc.close("escalated", "검증 응답 없음")
-        print(f"[rca] {inc.incident_id} escalated: 검증 응답 없음 ({timeout_s}초)", flush=True)
+        say(f"{inc.incident_id} escalated: 검증 응답 없음 ({timeout_s}초)")
 
 
 async def _escalated_close(inc: Incident, close_s: float):
@@ -211,7 +214,7 @@ async def _escalated_close(inc: Incident, close_s: float):
     inc.escalate_timer = None
     if inc.status == "escalated" and inc.is_open:
         inc.close("escalated", inc.note)
-        print(f"[rca] {inc.incident_id} escalated 닫음 ({close_s:g}초 경과): {inc.note}", flush=True)
+        say(f"{inc.incident_id} escalated 닫음 ({close_s:g}초 경과): {inc.note}")
 
 
 def _start_timer(inc: Incident, timeout_s: float):
@@ -281,18 +284,22 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     inc.cause, inc.confidence, inc.cause_reason = result.cause, result.confidence, result.reason
     inc.refuted_causes, inc.silent_agents = result.rejected, es.silent_agents
     inc.symptom, inc.evidence_refs = es.query, _evidence_refs(es)
-    print(f"[rca] {inc.incident_id} 진단: cause={result.cause} confidence={result.confidence} "
-          f"reason={result.reason} silent={es.silent_agents} uncoded={len(es.uncoded)}", flush=True)
+    say(f"{inc.incident_id} 진단: cause={result.cause} confidence={result.confidence} "
+        f"reason={result.reason} silent={es.silent_agents} uncoded={len(es.uncoded)}")
     if result.cause is None:
         if inc.level <= WAIT_LEVEL:          # L1(예측 한 장)에서 원인이 안 나오면 사람에게 넘기지 않고 다음 카드를 기다린다
             inc.status, inc.note = "diagnosing", "원인 불명 — 추가 증거 대기"
-            print(f"[rca] {inc.incident_id} diagnosing 유지: {inc.note} ({result.reason})", flush=True)
+            say(f"{inc.incident_id} diagnosing 유지: {inc.note} ({result.reason})")
             return inc
         return escalate(inc, f"원인 없음 ({result.reason})", pol)
 
     plan = planner.plan(result.cause, inc.level)
     inc.action_plan = [c.view() for c in plan.candidates] + [{**e, "excluded": True} for e in plan.excluded]
     if not plan.candidates:
+        if inc.level <= WAIT_LEVEL:          # L1 예측 카드 — memory_leak 조치(A11·A3·A7)는 전부 levels ≥ 2 라 여기서 끝난다
+            inc.status, inc.note = "diagnosing", f"조치 가능 단계 대기 — 단계 {inc.level}에서 낼 수 있는 조치 없음 (원인 {result.cause})"
+            say(f"{inc.incident_id} diagnosing 유지: {inc.note}")
+            return inc
         return escalate(inc, f"단계 {inc.level}에서 낼 수 있는 조치 후보 없음", pol)
     inc.status = "planned"
 
@@ -314,7 +321,7 @@ async def _gate_from(inc: Incident, ctx: _Ctx, start: int, now: datetime) -> Inc
         # kubectl dry-run 은 subprocess 라 스레드에서 — 그동안 서버는 다른 카드를 받는다
         d = await asyncio.to_thread(gate.check, inc, ctx.result, cand, ctx.state, now=now, target=target, policy=ctx.pol)
         inc.gate_decisions.append(d.view())
-        print(f"[rca] {inc.incident_id} gate {cand.action_id}: {d.result} @{d.gate} {d.gate_name} — {d.reason}", flush=True)
+        say(f"{inc.incident_id} gate {cand.action_id}: {d.result} @{d.gate} {d.gate_name} — {d.reason}")
         if d.result == "auto":
             return await _act(inc, ctx, cand, d, target, now)
         if d.result == "require_approval":
@@ -340,7 +347,7 @@ def _pending(kind: str, cand: ActionCandidate, d: GateDecision, now: datetime) -
 def _recommend(inc: Incident, cand: ActionCandidate, d: GateDecision, now: datetime):
     """recommend 모드: require_approval 후보를 추천으로만 남기고(대기·타이머 없음) 다음 후보를 계속 본다."""
     inc.pending_approval = _pending("recommendation", cand, d, now)
-    print(f"[rca] {inc.incident_id} 추천만 기록: {cand.action_id} @{d.gate} {d.gate_name} — {d.reason} (승인 대기 없음, 다음 후보)", flush=True)
+    say(f"{inc.incident_id} 추천만 기록: {cand.action_id} @{d.gate} {d.gate_name} — {d.reason} (승인 대기 없음, 다음 후보)")
 
 
 def _await_approval(inc: Incident, ctx: _Ctx, index: int, cand: ActionCandidate, d: GateDecision, target: dict,
@@ -353,8 +360,8 @@ def _await_approval(inc: Incident, ctx: _Ctx, index: int, cand: ActionCandidate,
     inc.pending_approval = _pending("waiting", cand, d, now) | {"expires_at": iso(now + timedelta(seconds=wait_s))}
     gate.record_approval(inc.incident_id, cand.action_id, "requested", gate=d.gate, reason=d.reason,
                          expires_at=inc.pending_approval["expires_at"], now=now)
-    print(f"[rca] {inc.incident_id} awaiting_approval: {cand.action_id} @{d.gate} {d.gate_name} — {d.reason} "
-          f"({wait_s:g}초 안에 approve_action, 넘기면 다음 후보)", flush=True)
+    say(f"{inc.incident_id} awaiting_approval: {cand.action_id} @{d.gate} {d.gate_name} — {d.reason} "
+        f"({wait_s:g}초 안에 approve_action, 넘기면 다음 후보)")
     _start_approval_timer(inc, wait_s)
     return inc
 
@@ -367,7 +374,7 @@ async def decide(inc: Incident, decision: str, approver: str | None = None, note
         raise ValueError(f"decision must be one of {DECISIONS}, got {decision!r}")
     ctx, pending = inc.approval_ctx, inc.pending_approval
     if ctx is None or ctx.chosen is None or pending is None:
-        print(f"[rca] {inc.incident_id} {decision}: 승인 대기 중이 아님 (status {inc.status}) — 무시", flush=True)
+        say(f"{inc.incident_id} {decision}: 승인 대기 중이 아님 (status {inc.status}) — 무시")
         return inc
     now = now or datetime.now(timezone.utc)
     _cancel_approval_timer(inc)
@@ -391,18 +398,18 @@ async def decide(inc: Incident, decision: str, approver: str | None = None, note
         #   — 클러스터 없는 mock 통합에서도 --approve 로 A11 경로를 볼 수 있어야 하므로
         failed = dry.get("ok") is not True if execute_enabled() else dry.get("ok") is False
         if not failed and dry.get("ok") is None:
-            print(f"[rca] {inc.incident_id} {cand.action_id} 승인 뒤 dry-run 확인 못 함 — dry-run 모드라 경고로 통과 ({dry.get('reason')})", flush=True)
+            say(f"{inc.incident_id} {cand.action_id} 승인 뒤 dry-run 확인 못 함 — dry-run 모드라 경고로 통과 ({dry.get('reason')})")
         if failed:
             why = dry.get("reason") or dry.get("output") or "결과 없음"
             inc.note = f"승인 뒤 dry-run 실패 ({cand.action_id}: {why}) — 다음 후보"
-            print(f"[rca] {inc.incident_id} {cand.action_id} 승인 (approver={approver}) 했지만 {inc.note}", flush=True)
+            say(f"{inc.incident_id} {cand.action_id} 승인 (approver={approver}) 했지만 {inc.note}")
             inc.status = "planned"
             return await _gate_from(inc, ctx, ctx.index + 1, now)
         d = GateDecision(d.action_id, d.result, d.gate, d.gate_name, d.reason, d.checks, dry)   # 새 dry-run 으로 실행
-        print(f"[rca] {inc.incident_id} {cand.action_id} 승인 (approver={approver}) · 승인 뒤 dry-run ok → 실행 경로", flush=True)
+        say(f"{inc.incident_id} {cand.action_id} 승인 (approver={approver}) · 승인 뒤 dry-run ok → 실행 경로")
         return await _act(inc, ctx, cand, d, target, now)
     why = f"승인 거절 (approver={approver})" if decision == "reject" else f"승인 시간 초과 ({approval_settings(ctx.pol)[1]:g}초)"
-    print(f"[rca] {inc.incident_id} {cand.action_id} {why} — 다음 후보부터 다시 게이트", flush=True)
+    say(f"{inc.incident_id} {cand.action_id} {why} — 다음 후보부터 다시 게이트")
     inc.status = "planned"
     return await _gate_from(inc, ctx, ctx.index + 1, now)
 
@@ -424,17 +431,17 @@ async def _act(inc: Incident, ctx: _Ctx, cand: ActionCandidate, d: GateDecision,
         if assumed := assumed_values(state, target):
             reason = f"가정값 있음 — 실행 안 함: {', '.join(assumed)}"
             action["executed"] = {"ok": None, "reason": reason}
-            print(f"[rca] {inc.incident_id} execute {cand.action_id} 건너뜀 — {reason}", flush=True)
+            say(f"{inc.incident_id} execute {cand.action_id} 건너뜀 — {reason}")
         elif d.dry_run and d.dry_run.get("ok") is True:
             ex = await asyncio.to_thread(actuator.execute, cand, target)
             action["executed"] = execution_view(ex, datetime.now(timezone.utc))
-            print(f"[rca] {inc.incident_id} execute {cand.action_id}: ok={ex['ok']} {ex['command']} → {action['executed']['output']}",
-                  flush=True)
+            say(f"{inc.incident_id} execute {cand.action_id}: ok={ex['ok']} {ex['command']} → {action['executed']['output']}")
             if ex["ok"] is not True:
                 return escalate(inc, f"실행 실패: {ex.get('reason') or action['executed']['output']}", pol)
         else:
             why = (d.dry_run or {}).get("reason", "dry-run 결과 없음")
-            print(f"[rca] {inc.incident_id} execute {cand.action_id} 건너뜀 — dry-run 확인 못 함 ({why})", flush=True)
+            say(f"{inc.incident_id} execute {cand.action_id} 건너뜀 — dry-run 확인 못 함 ({why})")
+    say(f"{inc.incident_id} start_verification 보냄 action={cand.action_id} t0={t0}")
     res = await clients.acall("metric", "start_verification", incident_id=inc.incident_id, service=inc.service,
                               action_id=cand.action_id, target=f"deployment/{inc.service}", parameters=parameters,
                               t0=t0, affected_services=_affected_services(inc, es), level=inc.level)
@@ -443,8 +450,8 @@ async def _act(inc: Incident, ctx: _Ctx, cand: ActionCandidate, d: GateDecision,
         inc.status = "verifying"
         timeout_s = pol["verification_timeout_s"]
         _start_timer(inc, timeout_s)
-        print(f"[rca] {inc.incident_id} verifying: {cand.action_id} t0={t0} max_wait_s={res.get('max_wait_s')} "
-              f"(검증 카드 {timeout_s}초 대기)", flush=True)
+        say(f"{inc.incident_id} verifying: {cand.action_id} t0={t0} max_wait_s={res.get('max_wait_s')} "
+            f"(검증 카드 {timeout_s}초 대기)")
     else:
         escalate(inc, f"metric.start_verification 확인 불가 ({cand.action_id} dry-run 뒤)", pol)
     return inc

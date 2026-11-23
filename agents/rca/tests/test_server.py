@@ -222,6 +222,45 @@ def test_log_prediction_alone_stays_diagnosing(monkeypatch, capsys):
     assert calls.count(("metric", "start_verification")) == 0
 
 
+def test_l1_no_candidate_waits_then_l2_card_reruns_to_verifying(monkeypatch, capsys):
+    """Metric 예측 카드가 horizon 15분(L1)으로 오면 원인 memory_leak 은 나오지만 조치가 전부 levels ≥ 2 → diagnosing 으로 기다린다.
+    그 뒤 horizon 10분(L2) 카드가 붙어 단계가 오르면 "단계 오르면 다시 돈다" 경로로 run 이 다시 돌아 verifying."""
+    from common.mocks.mock_server import MockServer
+    from rca import clients
+    calls = []
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        calls.append((agent, tool))
+        await asyncio.sleep(0)
+        return await MockServer(agent, 0).call_tool(tool, args)
+
+    monkeypatch.setattr(clients, "acall", acall)
+    l1 = metric_prediction(msg_id="met-l1-h15", horizon_min=15)
+    l2 = metric_prediction(msg_id="met-l2-h10", horizon_min=10)
+
+    async def main():
+        first = server.report_evidence(l1)
+        await drain()
+        inc = server.store.incidents[first["incident_id"]]
+        assert first["level"] == 1 and first["attached"] is False
+        assert inc.status == "diagnosing" and inc.cause == "memory_leak" and inc.actions == []
+        assert inc.note.startswith("조치 가능 단계 대기") and all(a.get("excluded") for a in inc.action_plan)
+        assert calls.count(("knowledge", "search_cases")) == 1 and calls.count(("metric", "start_verification")) == 0
+        second = server.report_evidence(l2)
+        assert second["attached"] is True and second["level"] == 2 and inc.pipeline_running is True
+        await drain()
+        return first, inc
+
+    first, inc = asyncio.run(main())
+    assert inc.level == 2 and inc.status == "verifying" and inc.actions[0]["action_id"] == "A3"
+    assert inc.note is None and [a["action_id"] for a in inc.action_plan if "score" in a] == ["A11", "A3"]
+    assert calls.count(("knowledge", "search_cases")) == 2 and calls.count(("metric", "start_verification")) == 1
+    out = capsys.readouterr().out
+    assert f"{first['incident_id']} 카드 수신 metric prediction ts-order-service msg_id=met-l1-h15 level=1 status=received new" in out
+    assert f"{first['incident_id']} 카드 수신 metric prediction ts-order-service msg_id=met-l2-h10 level=2 status=diagnosing attached" in out
+    assert f"{first['incident_id']} start_verification 보냄 action=A3 t0=" in out
+
+
 def test_attach_without_level_rise_does_not_rerun(monkeypatch, capsys):
     res, calls = _run_cards(monkeypatch, metric_prediction(), trace_detection())
     assert res[1]["attached"] is True
