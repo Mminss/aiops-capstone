@@ -13,7 +13,7 @@ from sqlalchemy import create_engine, inspect
 from knowledge_agent.documents import Section, load_sections
 from knowledge_agent.embedding import HashEmbedder, build_embedder
 from knowledge_agent.store import KnowledgeStore
-from knowledge_agent.vectors import DocIndex
+from knowledge_agent.vectors import DocIndex, chunk_ids
 
 
 @pytest.fixture
@@ -64,7 +64,7 @@ def test_metadata_only_change_updates_row_without_reembedding(tmp_path):
     assert index.sync(changed) == {"added": 0, "updated": 1, "removed": 0, "kept": len(sections) - 1}
     assert embedder.documents == 0
     hit = index.search(sections[leak].text, k=1, causes=["config_error"])[0]
-    assert hit.chunk_id == "RB-CAUSE-memory_leak#1" and hit.causes == ["config_error"]
+    assert hit.chunk_id == "RB-CAUSE-memory_leak#증상 (Symptoms)" and hit.causes == ["config_error"]
     assert hit.services == ["ts-order-service"]
     assert index.sync(changed)["kept"] == len(sections)
 
@@ -97,6 +97,24 @@ def test_pgvector_filter_finds_matching_chunk_beyond_nearest_candidates():
     engine = create_engine(os.environ["KNOWLEDGE_TEST_PG_URL"])
     check_filter_reaches_far_chunks(DocIndex(engine, HashEmbedder()))
     DocIndex(engine, HashEmbedder()).sync()  # 다른 테스트가 쓰는 시드 문서 상태로 되돌린다
+
+
+def test_chunk_ids_stay_stable_when_a_section_is_inserted():
+    """절 순번이 아니라 제목으로 만든다: 앞에 절을 넣어도 뒤 절 ID 가 바뀌지 않는다. 같은 제목은 ~2."""
+    meta = {"doc_type": "policy", "title": "t", "causes": [], "actions": [], "ev_codes": [], "services": []}
+    a, b = (Section("RB-X", name, name, {**meta, "doc_id": "RB-X", "section": name}) for name in ("증상", "조치"))
+    new = Section("RB-X", "확인", "확인", {**meta, "doc_id": "RB-X", "section": "확인"})
+    assert chunk_ids([a, b]) == ["RB-X#증상", "RB-X#조치"]
+    assert chunk_ids([a, new, b]) == ["RB-X#증상", "RB-X#확인", "RB-X#조치"]
+    assert chunk_ids([a, a]) == ["RB-X#증상", "RB-X#증상~2"]
+    assert len(set(chunk_ids(load_sections()))) == len(load_sections())
+
+
+def test_search_rejects_non_positive_k(index):
+    index.sync()
+    for k in (0, -1):
+        with pytest.raises(ValueError, match="k must be at least 1"):
+            index.search("메모리", k=k)
 
 
 def test_model_change_reembeds_everything(tmp_path):

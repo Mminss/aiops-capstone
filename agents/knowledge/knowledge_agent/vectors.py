@@ -2,7 +2,9 @@
 
 - 청크 = documents.py 의 ## 절 하나. 기본 모델(MiniLM)은 입력을 128토큰 근처에서 자르므로
   명세의 500~800토큰으로 이어 붙이면 뒷부분이 버려진다. 절 크기(평균 150자)가 이 모델에 맞다.
-- 저장: KnowledgeStore 와 같은 DB 의 doc_chunk 테이블.
+- 저장: KnowledgeStore 와 같은 DB 의 doc_chunk 테이블. vector 열은 차원을 고정하지 않아 모델을 바꿔도
+  테이블을 다시 만들 필요가 없다. 대신 pgvector 인덱스(HNSW 등)를 붙일 수 없어 전부 비교한다 — 조각 100개 수준이면 충분,
+  수천 개가 되면 모델을 고정하고 vector(차원) + 인덱스로 바꾼다.
   PostgreSQL 이면 pgvector `vector` 열 + `<=>`(코사인 거리)로 DB 안에서 정렬,
   SQLite(테스트·CI)면 JSON 으로 두고 파이썬에서 코사인 계산 (조각 100개 수준이라 충분).
 - sync: 본문이 바뀐 조각만 다시 임베딩, front matter(원인·조치·서비스 등)만 바뀐 조각은 임베딩 없이 그 칸만 고친다.
@@ -57,7 +59,7 @@ class VectorBase(DeclarativeBase):
 class DocChunk(VectorBase):
     __tablename__ = "doc_chunk"
 
-    chunk_id: Mapped[str] = mapped_column(String(160), primary_key=True)  # <doc_id>#<절 번호>
+    chunk_id: Mapped[str] = mapped_column(String(160), primary_key=True)  # <doc_id>#<절 제목>
     doc_id: Mapped[str] = mapped_column(String(128), index=True)
     doc_type: Mapped[str] = mapped_column(String(32), index=True)
     title: Mapped[str] = mapped_column(Text)
@@ -88,11 +90,16 @@ class Hit:
 
 
 def chunk_ids(sections: list[Section]) -> list[str]:
-    counts: dict[str, int] = {}
+    """<doc_id>#<절 제목>. 절을 중간에 넣거나 빼도 다른 절 ID 는 그대로다 (RCA 증거 참조로 나갈 ID).
+
+    같은 문서에 같은 제목이 또 나오면 ~2, ~3 을 붙인다.
+    """
+    seen: dict[str, int] = {}
     ids = []
     for section in sections:
-        counts[section.doc_id] = counts.get(section.doc_id, 0) + 1
-        ids.append(f"{section.doc_id}#{counts[section.doc_id]}")
+        base = f"{section.doc_id}#{section.section}"[:150]
+        seen[base] = seen.get(base, 0) + 1
+        ids.append(base if seen[base] == 1 else f"{base}~{seen[base]}")
     return ids
 
 
@@ -157,6 +164,8 @@ class DocIndex:
                 return False
             return not (services and row.services and not set(row.services) & set(services))
 
+        if k < 1:
+            raise ValueError("k must be at least 1")
         filtered = bool(causes or services)
         vector = self.embedder.embed_query(query)
         hits: list[Hit] = []
@@ -167,7 +176,8 @@ class DocIndex:
             if self.postgres:
                 # <=> = 코사인 거리 (0 이 같음). 유사도 = 1 - 거리
                 dist = DocChunk.embedding.op("<=>", return_type=Float)(literal(vector, PgVector())).label("dist")
-                ordered = stmt.add_columns(dist).order_by(dist, DocChunk.chunk_id)
+                # 동점은 chunk_id 문자 코드 순 (파이썬 정렬과 같게. 기본 로캘 정렬은 한글 순서가 다르다)
+                ordered = stmt.add_columns(dist).order_by(dist, DocChunk.chunk_id.collate("C"))
                 rows = session.execute(ordered.execution_options(yield_per=SCAN_BATCH) if filtered else ordered.limit(k))
                 scored = ((row, 1 - float(d)) for row, d in rows)
             else:
