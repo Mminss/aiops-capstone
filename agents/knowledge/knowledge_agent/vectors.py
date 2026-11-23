@@ -5,7 +5,9 @@
 - 저장: KnowledgeStore 와 같은 DB 의 doc_chunk 테이블.
   PostgreSQL 이면 pgvector `vector` 열 + `<=>`(코사인 거리)로 DB 안에서 정렬,
   SQLite(테스트·CI)면 JSON 으로 두고 파이썬에서 코사인 계산 (조각 100개 수준이라 충분).
-- sync: 문서가 바뀐 조각만 다시 임베딩. 모델을 바꾸면 전부 다시 만든다.
+- sync: 본문이 바뀐 조각만 다시 임베딩, front matter(원인·조치·서비스 등)만 바뀐 조각은 임베딩 없이 그 칸만 고친다.
+  모델을 바꾸면 전부 다시 만든다.
+- search: 조건 필터(causes·services)는 거리 순으로 읽으면서 k개가 찰 때까지 적용한다 (앞 N개만 보고 거르지 않음).
 
 수동 확인 (레포 루트):
   PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.vectors sync
@@ -26,7 +28,8 @@ from sqlalchemy.types import UserDefinedType
 from .documents import Section, load_sections
 from .embedding import Embedder
 
-SEARCH_POOL = 30  # 조건 필터 전에 가까운 순으로 먼저 가져올 수
+META = ("doc_id", "doc_type", "title", "section", "causes", "actions", "ev_codes", "services")
+SCAN_BATCH = 100  # 조건 필터가 있을 때 거리 순으로 한 번에 읽을 수
 
 
 class PgVector(UserDefinedType):
@@ -60,7 +63,7 @@ class DocChunk(VectorBase):
     title: Mapped[str] = mapped_column(Text)
     section: Mapped[str] = mapped_column(Text)
     text: Mapped[str] = mapped_column(Text)
-    text_hash: Mapped[str] = mapped_column(String(64))  # 본문 + 모델 이름. 바뀐 것만 다시 임베딩
+    text_hash: Mapped[str] = mapped_column(String(64))  # 본문 + 모델 이름. 바뀌면 다시 임베딩 (메타데이터는 따로 비교)
     model: Mapped[str] = mapped_column(String(128))
     causes: Mapped[list[str]] = mapped_column(JSON, default=list)
     actions: Mapped[list[str]] = mapped_column(JSON, default=list)
@@ -93,6 +96,11 @@ def chunk_ids(sections: list[Section]) -> list[str]:
     return ids
 
 
+def chunk_meta(section: Section) -> dict[str, Any]:
+    """검색·필터에 쓰는 칸. 이 중 하나라도 바뀌면 sync 가 DB 를 고친다."""
+    return {key: section.metadata[key] for key in META}
+
+
 def cosine(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b))  # 둘 다 정규화돼 있다
 
@@ -108,36 +116,50 @@ class DocIndex:
         VectorBase.metadata.create_all(engine)
 
     def sync(self, sections: list[Section] | None = None) -> dict[str, int]:
-        """문서 조각을 DB 에 맞춘다. 반환: 새로 넣음·다시 임베딩·지움·그대로 개수."""
+        """문서 조각을 DB 에 맞춘다. 반환: 새로 넣음·고침(다시 임베딩 또는 메타데이터만)·지움·그대로 개수."""
         sections = load_sections() if sections is None else sections
         wanted = dict(zip(chunk_ids(sections), sections))
         hashes = {
             cid: hashlib.sha256(f"{self.embedder.name}\n{s.text}".encode()).hexdigest() for cid, s in wanted.items()
         }
+        meta = {cid: chunk_meta(s) for cid, s in wanted.items()}
         with Session(self.engine) as session:
             existing = {row.chunk_id: row for row in session.scalars(select(DocChunk))}
             stale = [cid for cid in wanted if cid not in existing or existing[cid].text_hash != hashes[cid]]
+            relabel = [cid for cid in wanted if cid not in stale
+                       and any(getattr(existing[cid], key) != value for key, value in meta[cid].items())]
             vectors = self.embedder.embed_documents([wanted[cid].text for cid in stale]) if stale else []
             for cid, vector in zip(stale, vectors):
-                s = wanted[cid]
                 session.merge(DocChunk(
-                    chunk_id=cid, doc_id=s.doc_id, doc_type=s.metadata["doc_type"], title=s.metadata["title"],
-                    section=s.section, text=s.text, text_hash=hashes[cid], model=self.embedder.name,
-                    causes=s.metadata["causes"], actions=s.metadata["actions"], ev_codes=s.metadata["ev_codes"],
-                    services=s.metadata["services"], embedding=vector,
+                    chunk_id=cid, text=wanted[cid].text, text_hash=hashes[cid], model=self.embedder.name,
+                    embedding=vector, **meta[cid],
                 ))
+            for cid in relabel:  # 본문이 같으면 벡터도 같다: 임베딩 없이 메타데이터만
+                for key, value in meta[cid].items():
+                    setattr(existing[cid], key, value)
             removed = [cid for cid in existing if cid not in wanted]
             if removed:
                 session.execute(delete(DocChunk).where(DocChunk.chunk_id.in_(removed)))
             session.commit()
         added = sum(cid not in existing for cid in stale)
-        return {"added": added, "updated": len(stale) - added, "removed": len(removed),
-                "kept": len(wanted) - len(stale)}
+        updated = len(stale) - added + len(relabel)
+        return {"added": added, "updated": updated, "removed": len(removed), "kept": len(wanted) - added - updated}
 
     def search(self, query: str, k: int = 5, *, doc_types: list[str] | None = None,
                causes: list[str] | None = None, services: list[str] | None = None) -> list[Hit]:
-        """query 와 가까운 조각 k개. causes·services 는 걸러내기 (문서에 값이 없으면 공통 문서로 보고 남긴다)."""
+        """query 와 가까운 조각 k개. causes·services 는 걸러내기 (문서에 값이 없으면 공통 문서로 보고 남긴다).
+
+        필터는 거리 순으로 읽으면서 적용하고 k개가 차면 멈춘다. 그래서 조건에 맞는 조각이 전체에서
+        멀리 있어도 빠지지 않는다. 필터가 없으면 DB 에서 바로 k개만 가져온다.
+        """
+        def keep(row: DocChunk) -> bool:
+            if causes and row.causes and not set(row.causes) & set(causes):
+                return False
+            return not (services and row.services and not set(row.services) & set(services))
+
+        filtered = bool(causes or services)
         vector = self.embedder.embed_query(query)
+        hits: list[Hit] = []
         with Session(self.engine) as session:
             stmt = select(DocChunk).where(DocChunk.model == self.embedder.name)
             if doc_types:
@@ -145,24 +167,22 @@ class DocIndex:
             if self.postgres:
                 # <=> = 코사인 거리 (0 이 같음). 유사도 = 1 - 거리
                 dist = DocChunk.embedding.op("<=>", return_type=Float)(literal(vector, PgVector())).label("dist")
-                scored = [
-                    (row, 1 - float(d))
-                    for row, d in session.execute(stmt.add_columns(dist).order_by(dist).limit(SEARCH_POOL)).all()
-                ]
+                ordered = stmt.add_columns(dist).order_by(dist, DocChunk.chunk_id)
+                rows = session.execute(ordered.execution_options(yield_per=SCAN_BATCH) if filtered else ordered.limit(k))
+                scored = ((row, 1 - float(d)) for row, d in rows)
             else:
-                scored = sorted(
+                scored = iter(sorted(
                     ((row, cosine(vector, row.embedding)) for row in session.scalars(stmt)),
-                    key=lambda item: item[1], reverse=True,
-                )[:SEARCH_POOL]
-        hits = []
-        for row, score in scored:
-            if causes and row.causes and not set(row.causes) & set(causes):
-                continue
-            if services and row.services and not set(row.services) & set(services):
-                continue
-            hits.append(Hit(row.chunk_id, row.doc_id, row.doc_type, row.title, row.section, row.text,
-                            round(score, 4), row.causes, row.actions, row.ev_codes, row.services))
-        return hits[:k]
+                    key=lambda item: (-item[1], item[0].chunk_id),
+                ))
+            for row, score in scored:
+                if not keep(row):
+                    continue
+                hits.append(Hit(row.chunk_id, row.doc_id, row.doc_type, row.title, row.section, row.text,
+                                round(score, 4), row.causes, row.actions, row.ev_codes, row.services))
+                if len(hits) == k:
+                    break
+        return hits
 
 
 def main() -> None:

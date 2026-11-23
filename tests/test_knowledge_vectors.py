@@ -10,7 +10,7 @@ import os
 import pytest
 from sqlalchemy import create_engine, inspect
 
-from knowledge_agent.documents import load_sections
+from knowledge_agent.documents import Section, load_sections
 from knowledge_agent.embedding import HashEmbedder, build_embedder
 from knowledge_agent.store import KnowledgeStore
 from knowledge_agent.vectors import DocIndex
@@ -35,6 +35,68 @@ def test_sync_embeds_only_changed_chunks(index):
     changed = [sections[0].__class__(s.doc_id, s.section, s.text + " 추가", s.metadata) if i == 0 else s
                for i, s in enumerate(sections)]
     assert index.sync(changed[:-1]) == {"added": 0, "updated": 1, "removed": 1, "kept": len(sections) - 2}
+
+
+class CountingEmbedder(HashEmbedder):
+    def __init__(self):
+        super().__init__()
+        self.documents = 0
+
+    def embed_documents(self, texts):
+        self.documents += len(texts)
+        return super().embed_documents(texts)
+
+
+def relabel(section, **changes):
+    return Section(section.doc_id, section.section, section.text, {**section.metadata, **changes})
+
+
+def test_metadata_only_change_updates_row_without_reembedding(tmp_path):
+    """리뷰 1: front matter(원인·서비스 등)만 바꿔도 DB 와 필터 결과에 반영된다. 본문이 같으면 다시 임베딩하지 않는다."""
+    embedder = CountingEmbedder()
+    index = DocIndex(create_engine(f"sqlite:///{tmp_path / 'v.db'}"), embedder)
+    sections = load_sections()
+    index.sync(sections)
+    embedder.documents = 0
+    leak = next(i for i, s in enumerate(sections) if s.doc_id == "RB-CAUSE-memory_leak")
+    changed = list(sections)
+    changed[leak] = relabel(sections[leak], causes=["config_error"], services=["ts-order-service"])
+    assert index.sync(changed) == {"added": 0, "updated": 1, "removed": 0, "kept": len(sections) - 1}
+    assert embedder.documents == 0
+    hit = index.search(sections[leak].text, k=1, causes=["config_error"])[0]
+    assert hit.chunk_id == "RB-CAUSE-memory_leak#1" and hit.causes == ["config_error"]
+    assert hit.services == ["ts-order-service"]
+    assert index.sync(changed)["kept"] == len(sections)
+
+
+def crowd(n: int) -> list[Section]:
+    """query 와 아주 가까운 조각 n개 (resource_shortage) + 먼 조각 1개 (config_error)."""
+    base = {"doc_type": "runbook_cause", "title": "t", "actions": [], "ev_codes": [], "services": []}
+    near = [Section(f"RB-NEAR-{i}", "증상", f"메모리 누수 OOMKilled 재시작 {i}",
+                    {**base, "doc_id": f"RB-NEAR-{i}", "section": "증상", "causes": ["resource_shortage"]})
+            for i in range(n)]
+    far = Section("RB-FAR", "증상", "설정 파일 오류로 기동 실패",
+                  {**base, "doc_id": "RB-FAR", "section": "증상", "causes": ["config_error"]})
+    return near + [far]
+
+
+def check_filter_reaches_far_chunks(index: DocIndex) -> None:
+    index.sync(crowd(150))
+    hits = index.search("메모리 누수 OOMKilled 재시작", k=3, causes=["config_error"])
+    assert [h.doc_id for h in hits] == ["RB-FAR"]
+    assert len(index.search("메모리 누수 OOMKilled 재시작", k=3)) == 3
+
+
+def test_filter_finds_matching_chunk_beyond_nearest_candidates(tmp_path):
+    """리뷰 2: 조건에 맞는 조각이 가까운 순 앞쪽(예전 30개) 밖에 있어도 찾는다."""
+    check_filter_reaches_far_chunks(DocIndex(create_engine(f"sqlite:///{tmp_path / 'v.db'}"), HashEmbedder()))
+
+
+@pytest.mark.skipif(not os.environ.get("KNOWLEDGE_TEST_PG_URL"), reason="KNOWLEDGE_TEST_PG_URL 없음")
+def test_pgvector_filter_finds_matching_chunk_beyond_nearest_candidates():
+    engine = create_engine(os.environ["KNOWLEDGE_TEST_PG_URL"])
+    check_filter_reaches_far_chunks(DocIndex(engine, HashEmbedder()))
+    DocIndex(engine, HashEmbedder()).sync()  # 다른 테스트가 쓰는 시드 문서 상태로 되돌린다
 
 
 def test_model_change_reembeds_everything(tmp_path):
