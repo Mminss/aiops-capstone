@@ -1,0 +1,39 @@
+# 상시 주기 부하 (Locust headless, MODE=base). namespace load, role=monitoring 노드.
+# locustfile 은 ConfigMap 으로:
+#   kubectl create ns load --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl -n load create configmap locustfile --from-file=locustfile.py=$HOME/mins/aiops-infra/gen/locustfile.py \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl apply -f ~/mins/aiops-infra/gen/load-base.yaml
+#   kubectl -n load logs deploy/locust-base             # 오류만 보임 (rps 는 Prometheus 로)
+# 끄기: kubectl -n load delete deploy locust-base
+# 평소 rps(BASE_RPS) 는 첫 짧은 실행에서 보고 정한다. 지금 값 10 = smoke-load 의 약 2배.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: locust-base
+  namespace: load
+  labels: {app: locust-base}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: locust-base}}
+  template:
+    metadata:
+      labels: {app: locust-base}
+    spec:
+      nodeSelector: {role: monitoring}
+      containers:
+        - name: locust
+          image: locustio/locust:2.31.8
+          args: ["-f", "/mnt/locust/locustfile.py", "--headless", "--host", "http://ts-gateway-service.train-ticket.svc.cluster.local:18888",
+                 "--users", "30", "--spawn-rate", "30", "--only-summary"]   # 주기 통계 출력 끔 (몇 시간 돌리면 로그가 큼). 실제 rps 는 Prometheus workload 로 확인
+          env:
+            - {name: MODE, value: base}
+            - {name: USERS, value: "30"}          # --users 와 같게
+            - {name: BASE_RPS, value: "10"}
+            - {name: AMP, value: "0.5"}           # 0.5~1.5배
+            - {name: PERIOD_SEC, value: "1800"}   # 30분 주기
+          resources: {requests: {cpu: 200m, memory: 128Mi}, limits: {cpu: "1", memory: 512Mi}}
+          volumeMounts: [{name: locustfile, mountPath: /mnt/locust}]
+      volumes:
+        - name: locustfile
+          configMap: {name: locustfile}

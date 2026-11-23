@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: train-ticket
+---
+# 네임스페이스 전체 상한 (앱 노드 44g 보다 작게)
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: tt-quota
+  namespace: train-ticket
+spec:
+  hard:
+    limits.memory: 42Gi
+    requests.memory: 42Gi
+---
+# limit 을 안 적은 컨테이너에 붙는 기본값 (5단계에서 서비스별로 조정 가능)
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: tt-defaults
+  namespace: train-ticket
+spec:
+  limits:
+    - type: Container
+      default:        {memory: 768Mi}
+      defaultRequest: {memory: 384Mi}
+      max:            {memory: 4Gi}

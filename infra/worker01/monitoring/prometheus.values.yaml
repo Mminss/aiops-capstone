@@ -1,0 +1,22 @@
+# prometheus-community/prometheus 29.43.0 (Prometheus v3.16.0)
+alertmanager: {enabled: false}
+prometheus-pushgateway: {enabled: false}
+prometheus-node-exporter: {enabled: false}
+kube-state-metrics:
+  enabled: true
+  nodeSelector: {role: monitoring}
+  resources: {requests: {memory: 64Mi}, limits: {memory: 256Mi}}
+  metricLabelsAllowlist: ["pods=[app,job_type]"]
+configmapReload:
+  prometheus:
+    resources: {requests: {memory: 16Mi}, limits: {memory: 64Mi}}
+server:
+  nodeSelector: {role: monitoring}
+  global:
+    scrape_interval: 5s
+    scrape_timeout: 4s
+    evaluation_interval: 5s
+  retention: 7d
+  persistentVolume: {enabled: true, size: 30Gi}
+  resources: {requests: {cpu: 500m, memory: 2Gi}, limits: {memory: 6Gi}}
+  service: {type: ClusterIP}

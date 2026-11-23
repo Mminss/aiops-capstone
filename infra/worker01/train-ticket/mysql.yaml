@@ -1,0 +1,107 @@
+# Train-Ticket 용 MySQL 5.7 단일 인스턴스 2개 (nacosdb: Nacos 설정 DB, tsdb: 서비스 DB)
+# 레포 내장 radondb(percona+xenon) 차트는 replica 1 로는 xenon 이 리더가 못 돼 뜨지 않아서 대체.
+# Service 이름(*-mysql-leader)은 원본과 같게 유지 → Nacos 차트·서비스 Secret 수정 없이 연결됨.
+#
+# 비밀번호는 이 파일에 없음. 먼저 Secret 을 만든다 (README 3-1):
+#   kubectl -n train-ticket create secret generic nacosdb-mysql-auth \
+#     --from-literal=MYSQL_ROOT_PASSWORD="$(openssl rand -hex 12)" --from-literal=MYSQL_PASSWORD="$NACOS_DB_PASSWORD"
+#   kubectl -n train-ticket create secret generic tsdb-mysql-auth \
+#     --from-literal=MYSQL_ROOT_PASSWORD="$(openssl rand -hex 12)" --from-literal=MYSQL_PASSWORD="$TT_MYSQL_PASSWORD"
+# 장애 주입 대상 아님 (죽으면 전체가 같이 죽음).
+apiVersion: v1
+kind: Service
+metadata:
+  name: nacosdb-mysql-leader
+  labels: {app: nacosdb-mysql}
+spec:
+  type: ClusterIP
+  selector: {app: nacosdb-mysql}
+  ports: [{name: mysql, port: 3306, targetPort: 3306}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nacosdb-mysql
+  labels: {app: nacosdb-mysql}
+spec:
+  serviceName: nacosdb-mysql-leader
+  replicas: 1
+  selector: {matchLabels: {app: nacosdb-mysql}}
+  template:
+    metadata:
+      labels: {app: nacosdb-mysql}
+    spec:
+      nodeSelector: {role: app}
+      containers:
+        - name: mysql
+          image: mysql:5.7.44
+          # 원본 차트(node.cnf)와 같게: 문자셋은 기본값(latin1). utf8mb4 로 바꾸면 MyISAM 테이블(config 등) 키가 1000바이트를 넘어 생성 실패
+          args: ["--max-connections=500", "--default-storage-engine=InnoDB"]
+          env:
+            - {name: MYSQL_DATABASE, value: nacos}
+            - {name: MYSQL_USER, value: nacos}
+            - name: MYSQL_PASSWORD
+              valueFrom: {secretKeyRef: {name: nacosdb-mysql-auth, key: MYSQL_PASSWORD}}
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom: {secretKeyRef: {name: nacosdb-mysql-auth, key: MYSQL_ROOT_PASSWORD}}
+          ports: [{name: mysql, containerPort: 3306}]
+          resources: {requests: {cpu: 100m, memory: 512Mi}, limits: {memory: 1Gi}}
+          readinessProbe:
+            exec: {command: ["sh", "-c", "mysqladmin ping -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent"]}
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          volumeMounts: [{name: data, mountPath: /var/lib/mysql}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 2Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tsdb-mysql-leader
+  labels: {app: tsdb-mysql}
+spec:
+  type: ClusterIP
+  selector: {app: tsdb-mysql}
+  ports: [{name: mysql, port: 3306, targetPort: 3306}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: tsdb-mysql
+  labels: {app: tsdb-mysql}
+spec:
+  serviceName: tsdb-mysql-leader
+  replicas: 1
+  selector: {matchLabels: {app: tsdb-mysql}}
+  template:
+    metadata:
+      labels: {app: tsdb-mysql}
+    spec:
+      nodeSelector: {role: app}
+      containers:
+        - name: mysql
+          image: mysql:5.7.44
+          # 원본 차트(node.cnf)와 같게: 문자셋 기본값(latin1). 서비스 40여 개가 커넥션 풀을 열어 기본 151 로는 부족
+          args: ["--max-connections=1000", "--default-storage-engine=InnoDB"]
+          env:
+            - {name: MYSQL_DATABASE, value: ts}
+            - {name: MYSQL_USER, value: ts}
+            - name: MYSQL_PASSWORD
+              valueFrom: {secretKeyRef: {name: tsdb-mysql-auth, key: MYSQL_PASSWORD}}
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom: {secretKeyRef: {name: tsdb-mysql-auth, key: MYSQL_ROOT_PASSWORD}}
+          ports: [{name: mysql, containerPort: 3306}]
+          resources: {requests: {cpu: 200m, memory: 512Mi}, limits: {memory: 1Gi}}
+          readinessProbe:
+            exec: {command: ["sh", "-c", "mysqladmin ping -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent"]}
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          volumeMounts: [{name: data, mountPath: /var/lib/mysql}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 2Gi}}
