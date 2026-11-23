@@ -111,3 +111,16 @@ async def test_metric_worker01_checkpoint_predicts_p99_and_mem(tmp_path, rca, cl
     p99, mem = await pred.predict(SVC, T0)
     assert (p99.metric, mem.metric) == ("p99_ms", "mem_mib")
     assert p99.horizon_min == mem.horizon_min == 15 and mem.model_ver == "patchtst-worker01-v1"
+
+
+def test_metric_fourier_checkpoint_adds_fourier_extrapolation(tmp_path):
+    from metric_agent.forecast import fourier
+    torch.manual_seed(0)
+    net = PatchTST().eval()
+    path = tmp_path / "metric.pt"
+    torch.save({"state": net.state_dict(), "step_s": 30, "fourier": True, "sigma": {"latency-99": 1.0}}, path)
+    pred = PatchTSTPredictor(path, FakeMetricSource(), {})
+    z = torch.randn(2, CTX)
+    fit = fourier(z)
+    with torch.no_grad():
+        assert torch.allclose(pred.forward(z), fit[:, CTX:] + net(z - fit[:, :CTX]))

@@ -93,6 +93,7 @@ class PatchTSTPredictor:
         self.model_ver = ck.get("model_ver", MODEL_VER)
         self.sigma = ck["sigma"]
         self.p99_thr_ms = {s: v * 1000 for s, v in ck.get("p99_thr_s", {}).items()}
+        self.fourier = bool(ck.get("fourier", False))   # 학습 때처럼 푸리에 외삽 + PatchTST(잔차)
         self.source, self.policy = source, policy
 
     async def predict(self, service: str, at: datetime):
@@ -108,11 +109,19 @@ class PatchTSTPredictor:
             if x is None:
                 continue
             z, stats = normalize(x[None])
-            with torch.no_grad():
-                zp = self.model(torch.from_numpy(z)).numpy()[0]
+            zp = self.forward(torch.from_numpy(z)).numpy()[0]
             prob = breach_probability(zp, float(to_z(np.array([[thr]]), stats)[0, 0]), float(sigma))
             out.append(Prediction(HOR * self.step_s // 60, round(prob, 3), self.model_ver, metric))
         return out
+
+
+    @torch.no_grad()
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        """학습(ml/train_metric_worker01.make_fwd)과 같은 계산. [B, CTX] → [B, HOR]"""
+        if not self.fourier:
+            return self.model(z)
+        fit = fourier(z)
+        return fit[:, CTX:] + self.model(z - fit[:, :CTX])
 
 
 def _fill(values) -> np.ndarray | None:
