@@ -70,7 +70,7 @@ export KNOWLEDGE_DB_URL='postgresql+psycopg://user:password@host:5432/knowledge'
 ## 문서 벡터 검색 (구현 6·7단계)
 
 런북·정책 문서(`docs/runbooks/`)를 `##` 절 단위 조각으로 임베딩해 `doc_chunk` 테이블에 저장하고, query와 가까운 조각을 찾는다.
-아직 `search_cases` 응답에는 넣지 않았다 (8단계 하이브리드에서 RCA와 응답 모양을 정한 뒤 연결).
+`search_cases` 연결은 아래 하이브리드 검색(8단계)에서 한다.
 
 | 파일 | 역할 |
 |---|---|
@@ -82,7 +82,7 @@ export KNOWLEDGE_DB_URL='postgresql+psycopg://user:password@host:5432/knowledge'
   `hash`는 모델 없이 단어 해시로 만든 벡터로, 테스트·CI용이다.
 - **청크 = `##` 절 하나**: MiniLM은 입력을 128토큰 근처에서 잘라서, 명세 시작값(500~800토큰)으로 이어 붙이면 뒷부분이 버려진다.
 - **저장**: `KNOWLEDGE_DB_URL`과 같은 DB. PostgreSQL이면 pgvector `vector` 열과 `<=>`(코사인 거리), SQLite면 파이썬 계산.
-- **약한 점**: "롤백해도 되는 조건"처럼 조치 이름만 있는 짧은 query는 벡터만으로 잘 못 찾는다 → 8단계에서 단어 일치·메타데이터 점수로 보완.
+- **약한 점**: "롤백해도 되는 조건"처럼 조치 이름만 있는 짧은 query는 벡터만으로 잘 못 찾는다 → 하이브리드에서 단어 일치·조치 가점으로 보완.
 
 ```bash
 pip install -e ".[rag]"                       # fastembed (처음 실행 때 모델 내려받음)
@@ -92,6 +92,33 @@ PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.vectors search
 ```
 
 pgvector는 서버에서 Docker로 `127.0.0.1:15432`에 띄운다 (서버 기존 PostgreSQL이 5432). 데이터는 `~/mins` 아래.
+
+## 하이브리드 검색 (구현 8단계)
+
+`search_cases`가 구조화 조건 검색에 벡터 유사도를 더한다 (`hybrid.py`).
+
+1. **사례**: 과거 사례 문장(증상 · 원인 · 정리 자료)도 `doc_chunk`에 `doc_type: case`로 임베딩한다.
+   기존 점수(단어 · 원인 · 서비스 · validated · 버전)에 `8 × 의미 유사도`를 더하고, 유사도 0.5 이상이면 단어가 안 겹쳐도 후보에 넣는다.
+   사례가 저장 · 정정되거나 정리 자료가 붙으면 다음 검색 때 바뀐 사례만 다시 임베딩된다.
+2. **런북 조각 (최대 2개, 문서마다 하나)**: 벡터로 50개를 먼저 가져와 다시 매긴다.
+   점수 = 벡터 유사도 + 0.5 × 단어 일치 비율 + 원인 가점 0.15(query 원인 · 1위 validated 사례 원인) + 조치 가점 0.2(query가 말한 조치, 예: "롤백" → A11). 0.45 미만은 내지 않는다.
+
+런북 조각은 사례 뒤에 붙는 evidence 항목이다. 사례(EV-15) 응답 모양은 그대로다.
+
+```json
+{ "id": "knowledge-ev-12", "ev_code": null,
+  "detail": "런북 메모리 누수 (memory_leak) 대응 런북 > 증상 (Symptoms): 트래픽이 늘지 않았는데 …",
+  "data": { "kind": "runbook", "chunk_id": "RB-CAUSE-memory_leak#증상 (Symptoms)", "doc_id": "RB-CAUSE-memory_leak",
+            "doc_type": "runbook_cause", "title": "…", "section": "증상 (Symptoms)", "text": "…",
+            "causes": ["memory_leak"], "actions": ["A11", "A7", "A3"], "score": 1.29, "similarity": 0.81, "keyword": 0.67 } }
+```
+
+- `ev_code: null`: 런북용 EV 코드가 없다. `validation_status`도 없어서 RCA(validated 사례만 EV-15로 원인 판단)에는 섞이지 않는다.
+  RCA가 쓰려면 `data.kind == "runbook"`으로 고른다.
+- `context.retrieval`: `hybrid` 또는 `structured`. `context.matched`는 사례 수, `context.runbooks`는 런북 조각 수.
+- `KNOWLEDGE_RETRIEVAL`: `auto`(기본, 모델을 못 쓰면 구조화 검색만) · `hybrid`(못 쓰면 시작 실패) · `structured`(끔).
+  검색 중 벡터 쪽이 실패해도 그 요청은 구조화 검색으로 답한다.
+- 시간 (노트북, MiniLM): 서버 시작 때 모델 로딩 + 런북 · 사례 임베딩 약 6초, `search_cases` 한 번 약 27ms.
 
 ## 실행
 
