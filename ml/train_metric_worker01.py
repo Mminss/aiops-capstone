@@ -2,7 +2,7 @@
 
     python ml/train_metric_worker01.py <worker01 데이터 폴더> [--epochs 15] [--out 모델 폴더]
 
-데이터: run 폴더마다 simple_metrics.csv (5초) — 정상 전용 1개 + 장애 run (inject_time.txt 있음). 1508 같은 시험 run 은 --skip.
+데이터: run 폴더마다 simple_metrics.csv (5초) — 정상 전용 1개 + 장애 run (inject_time.txt 있음). v2 = 11-20·11-23 캠페인 장애 run 12개. 1508 같은 시험 run 은 --skip.
 변수: 서비스별 workload · latency-99 · cpu · mem. 정규화는 운영과 같은 metric_agent.forecast.normalize.
 평가 (장애 run 하나씩 빼기): 뺀 run 은 학습에 안 쓰고,
   - 대상 서비스의 p99 / mem 이 기준을 넘는 첫 시각(사건)을 예측 경보가 얼마나 먼저 울렸나 (앞선 분)
@@ -208,7 +208,7 @@ def main():
             model, sigma, _ = train(X, Y, V, use_fourier, a.epochs, dev)
             torch.save({"state": {k: v.cpu() for k, v in model.state_dict().items()}, "ctx": CTX, "hor": HOR,
                         "step_s": STEP_S, "fourier": use_fourier, "topk": TOPK, "vars": VARS, "sigma": sigma,
-                        "p99_thr_s": p99_thr, "model_ver": f"{name}-worker01-v1"}, a.out / f"metric_worker01_{name}.pt")
+                        "p99_thr_s": p99_thr, "model_ver": f"{name}-worker01-v2"}, a.out / f"metric_worker01_{name}.pt")
             print(f"saved {name} sigma {sigma}", flush=True)
 
 
