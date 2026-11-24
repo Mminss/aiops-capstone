@@ -46,7 +46,7 @@ def _number(value):
 def _evidence_summary(record, service):
     item = record["evidence"]
     data = item["data"]
-    if item["ev_code"] != "EV-12" or data["caller"] != service:
+    if item["ev_code"] != "EV-12" or service not in {data["caller"], data["callee"]}:
         raise ValueError("Expected service-scoped EV-12 records")
     baseline = _number(data["baseline"]["p95_ms"])
     if baseline == 0:
@@ -63,7 +63,7 @@ def _evidence_summary(record, service):
     return {
         "evidence_id": item["id"], "ev_code": "EV-12", "msg_id": record["msg_id"],
         "bound_incident_id": record["bound_incident_id"],
-        "caller": service, "callee": data["callee"],
+        "caller": data["caller"], "callee": data["callee"],
         "p95_ms": _number(data["p95_ms"]), "baseline_p95_ms": baseline,
         "sample_count": sample, "error_span_count": errors,
         "window": {"from": to_iso(start), "to": to_iso(end)},

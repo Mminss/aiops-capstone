@@ -81,7 +81,7 @@ async def test_permanent_search_http_errors_are_not_empty_results_or_retried(sta
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("payload", [{}, {"traces": None}, {"traces": [None]},
-                                    {"traces": [{"traceID": "bad"}]}, {"metrics": []}, []])
+                                    {"traces": [{"traceID": "not-a-trace"}]}, {"metrics": []}, []])
 async def test_bad_search_response_is_unavailable_instead_of_empty(payload):
     with pytest.raises(TempoQueryError):
         await client(lambda _: httpx.Response(200, json=payload)).search("{}", START, END)
@@ -192,3 +192,29 @@ async def test_timezone_offsets_map_to_same_query_seconds():
     await client(handler).search("{}", datetime.fromisoformat(START).astimezone(offset),
                                  datetime.fromisoformat(END).astimezone(offset))
     assert seen[0] == seen[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["cc36f685e6dd75141e1ace9257fe69", "f", "1234567890abcdef"])
+async def test_tempo_unpadded_search_ids_are_canonicalized_for_full_trace_fetch(raw):
+    seen = []
+    canonical = raw.zfill(32)
+    def handler(request):
+        seen.append(request.url.path)
+        if request.url.path.endswith("/api/search"):
+            return httpx.Response(200, json={"traces": [{"traceID": raw}, {"traceID": canonical}]})
+        return httpx.Response(200, json={"resourceSpans": []})
+    connection = client(handler)
+    found = await connection.search("{}", START, END, limit=3)
+    assert found.trace_ids == (canonical,)
+    await connection.get_trace(raw)
+    assert seen[-1] == "/proxy/api/traces/" + canonical
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["", "0", "0" * 32, "a" * 33, "../trace", "xyz"])
+async def test_invalid_or_zero_trace_ids_never_make_http_calls(raw):
+    def forbidden(_):
+        raise AssertionError("Invalid ID must fail before any network request")
+    with pytest.raises(ValueError):
+        await client(forbidden).get_trace(raw)

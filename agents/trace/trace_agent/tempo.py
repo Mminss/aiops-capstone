@@ -17,7 +17,7 @@ import httpx
 
 MAX_TOTAL_S = 10.0
 MAX_LIMIT = 1000
-TRACE_ID = re.compile(r"(?:[0-9a-fA-F]{16}|[0-9a-fA-F]{32})\Z")
+TRACE_ID = re.compile(r"[0-9a-fA-F]{1,32}\Z")
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -66,9 +66,11 @@ def _window(start, end):
 
 
 def _id(value):
-    if not isinstance(value, str) or TRACE_ID.fullmatch(value) is None:
-        raise ValueError("Trace ID must contain 16 or 32 hexadecimal characters")
-    return value.lower()
+    if (not isinstance(value, str) or TRACE_ID.fullmatch(value) is None
+            or not int(value, 16)):
+        raise ValueError("Trace ID must be a nonzero hexadecimal value up to 128 bits")
+    # Tempo search can omit leading zeroes; OTLP Span IDs retain all16 bytes.
+    return value.lower().zfill(32)
 
 
 class TempoQueryClient:
@@ -103,7 +105,7 @@ class TempoQueryClient:
             async with asyncio.timeout(MAX_TOTAL_S):
                 async with httpx.AsyncClient(
                     base_url=self.base_url, headers=self.headers, timeout=self.timeout_s,
-                    transport=self.transport, follow_redirects=False,
+                    transport=self.transport, follow_redirects=False, trust_env=False,
                 ) as http:
                     for attempts in (1, 2):
                         try:
@@ -150,6 +152,8 @@ class TempoQueryClient:
         rows = raw.get("traces", [])
         if not isinstance(rows, list) or not isinstance(raw.get("metrics", {}), dict):
             raise TempoQueryError("Invalid Tempo search response shape")
+        if raw.get("partial") is True or raw.get("status") == "PARTIAL":
+            raise TempoQueryError("Tempo search returned partial results")
         ids = []
         for row in rows:
             try:
