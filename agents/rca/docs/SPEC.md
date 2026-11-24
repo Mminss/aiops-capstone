@@ -139,7 +139,7 @@ memory_leak의 첫 후보 A11은 `schema_changed`를 몰라 늘 `require_approva
 ```json
 { "found": true, "incident_id": "INC-20261109-001", "previous_incident_id": null, "service": "ts-order-service", "status": "diagnosing",
   "level": 2, "cause": null, "confidence": null, "actions": [], "opened_at": "...", "closed_at": null,
-  "symptom": null, "outcome": null, "evaluation": null, "pending_approval": null }
+  "symptom": null, "outcome": null, "evaluation": null, "pending_approval": null, "llm": null, "report": null }
 ```
 status 값: `received diagnosing planned awaiting_approval executing verifying resolved rolled_back escalated expired`
 (11/26 `expired`: L1 `diagnosing`이 `diagnosing_close_s` 안에 조치 단계로 못 감 · `previous_incident_id`: 같은 서비스의 직전 장애가 `relink_s` 안에 닫힌 뒤 열렸으면 그 id, 아니면 null)
@@ -152,6 +152,9 @@ recommend 모드에서 추천만 남았으면 `{kind: "recommendation", …(expi
 11/17 추가(실행 주): `actions[].executed`(실제 적용 결과 `{ok, command, output, at}`, dry-run까지만이면 null) · `actions[].rollback_command`(실행 때 채운 롤백 명령, 없으면 null)
 · `actions[].rolled_back`(outcome −1 롤백 결과, 같은 모양. 안 돌렸으면 null). 8절.
 11/17 추가(보상): `max_level`(열린 뒤 가장 높았던 단계) · `opened_by`(장애를 연 카드의 type) · `actions[].reward`(`{reward, terms}`, 검증 뒤 채움, 그 전엔 없음). 9절.
+11/24 추가(LLM, 10절): `llm`(`{provider, model, picked?, reason?, cause_reason?, action_reason?}` — LLM 이 후보 안에서 골랐으면 `picked`·`reason`과 `cause_reason`이
+`"LLM 선택: …"`, 게이트 뒤 설명이 붙으면 `cause_reason`·`action_reason`) · `report`(장애가 닫힌 뒤 LLM 이 쓴 markdown 보고서 문자열). 키가 없으면(`RCA_LLM_PROVIDER` none) 둘 다 null.
+`report`는 get_incident 에만 — `store_evaluation` payload 에는 넣지 않는다 (Knowledge 봉투가 모르는 필드를 거절할 수 있음).
 service로 조회하면 열린 장애, 없으면 가장 최근 것.
 
 ### 거절 응답 (네 도구 공통)
@@ -302,3 +305,20 @@ outcome 별: **+1** 식 그대로 · **0** 이득 항(ΔSLO·Δlat·proactive)�
 ```
 6절 대본 값(p99 820→210, error_rate 없음, decided 95s/120, side_effect false, 예측으로 열려 L2, A3)이면 R = 0.3·0.744 − 0.1·0.2 − 0.2·0.3 − 0.1·0.792 + 0.3·1 = **0.364**.
 `policy.yaml`에 `reward:` 절이 없으면 계산하지 않고 1차 방식(reward = outcome)으로 대신하고 로그에 "보상 계산 실패"를 남긴다.
+
+## 10. LLM 역할 (11/24, `rca/llm.py` — 다른 에이전트와의 메시지는 바뀌지 않는다)
+
+**규칙이 결정하고 LLM 은 보조만 한다.** 원인은 `cause_rules.yaml`(cause.py), 조치 순서는 점수표(planner.py), 실행 여부는 게이트 5단계(gate.py)가 정하고
+LLM 은 그 결정을 바꾸지 못한다. 하는 일은 세 가지:
+
+| 기능 | 언제 | 입력 | 결과 | 실패하면 |
+|---|---|---|---|---|
+| `pick_cause` | `cause.infer` 가 1·2위 동점(`tie_margin`)으로 "원인 불명"을 남기고 후보가 2개 이상일 때 | 후보 `[{cause, confidence, matched, missing}]` + 증거 `[{source, ev_code, detail}]` + 증거 코드 한글 설명 | 후보 **안의** 이름 하나 + 이유. 고른 후보의 confidence 가 `min_to_act` 이상일 때만 cause 로 쓴다 (`cause_reason: "LLM 선택: …"`, `llm.picked`) | 규칙 결과 그대로 (escalated "원인 없음 (원인 불명)") |
+| `explain` | 게이트 뒤 (조치가 나가기 전·승인 대기 시작) — `asyncio.create_task` 로 뒤에서, 파이프라인 시간에 붙지 않음 | `get_incident` 응답 그대로 | `llm.cause_reason`(어떤 증거가 결정적이었는지) · `llm.action_reason`(조치 순서·게이트 판정 이유), 각 2~3문장 한국어 | `llm` 에 설명 없음 |
+| `report` | 장애가 닫힌 뒤 (`store_evaluation` 다음) | `get_incident` 응답 그대로 | `report`: markdown 500자 안팎 — 요약 / 타임라인 / 원인과 증거 / 조치와 게이트 판정 / 결과 / 다음에 할 것 | `report` null |
+
+- 후보 밖 이름·JSON 아님·빈 응답은 전부 "확인 불가"(None) 로 보고 규칙만으로 간다. 로그 `[rca] llm 확인 불가 (이유)` 한 줄.
+- 설정은 환경변수만: `RCA_LLM_PROVIDER`(anthropic | openai | none, 기본 none) · `RCA_LLM_API_KEY` · `RCA_LLM_MODEL`(기본 anthropic `claude-sonnet-4-5`, openai `gpt-4o-mini`) · `RCA_LLM_TIMEOUT_S`(기본 15).
+  provider none 이거나 키가 없으면 **호출 자체가 없다** — `llm`·`report` 는 null 이고 나머지 동작은 LLM 이 없을 때와 같다.
+- 호출은 httpx 로 messages API 직접 (anthropic `/v1/messages`, openai `/v1/chat/completions`). 프롬프트는 `rca/prompts/*.md`.
+- Knowledge 로 가는 `store_evaluation` 에는 `llm`·`report` 를 넣지 않는다 (3절 입력 그대로).

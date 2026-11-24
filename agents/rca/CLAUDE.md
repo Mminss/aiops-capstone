@@ -32,6 +32,10 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
   pipeline.py    collect → infer → plan → gate → dry-run → (RCA_EXECUTE=1 + dry-run ok True 면 execute) → metric.start_verification, incident 에 기록
                  검증 outcome −1 이면 server 가 actions[0].rollback_command 를 돌려 rolled_back (SPEC 8절)
                  타이머: escalated 닫기(마지막 카드 + escalated_close_s) · L1 diagnosing 만료(opened_at + diagnosing_close_s → expired) · 검증 대기 · 승인 대기
+  llm.py         LLM 자리 (httpx 직접 호출, 새 라이브러리 없음). 환경변수 RCA_LLM_PROVIDER anthropic|openai|none(기본) · RCA_LLM_API_KEY · RCA_LLM_MODEL · RCA_LLM_TIMEOUT_S(15)
+                 ask() 위에 pick_cause(규칙 동점 후보 안에서만, 밖이면 None) · explain(원인·조치 설명, pipeline 이 create_task 로 뒤에서) · report(닫힌 뒤 markdown, get_incident.report 만)
+                 실패·타임아웃·키 없음 → None + "llm 확인 불가" 한 줄, 예외는 밖으로 안 나감. incident.llm {provider, model, picked, reason, cause_reason, action_reason}
+  prompts/       pick_cause.md explain.md report.md — `## system` · `## user` 절, string.Template ($glossary = cause_rules.yaml ev_codes·causes 한글 설명)
 rules/
   cause_rules.yaml  원인 8종 required/supporting/refuting + confidence(strong_prediction: EV-17 확률 ≥ 0.7 이면 0.2)   action_catalog.yaml  조치 속성   action_policy.yaml  자동/승인
   policy.yaml       α·cooldown·approval(mode·wait_s), 타이머(verification_timeout_s·escalated_close_s·rediagnose_s·diagnosing_close_s·relink_s),
@@ -56,7 +60,9 @@ tests/           pytest. 서버를 띄우지 않고 도구 함수를 직접 호�
 - 다른 에이전트 호출은 5초 타임아웃, 실패하면 `None`을 돌려주고 "확인 불가"로 로그만 남기고 진행한다.
   RCA는 상대 서버가 없어도 죽지 않는다.
 - `observed_at` 형식 검증은 아직 하지 않는다(문자열이면 통과). 통합 뒤에 엄격하게.
-- LLM 호출 없음. 이번 주말 범위 밖.
+- LLM 은 `rca/llm.py` 자리에서만 (11/24). 규칙이 결정하고 LLM 은 (a) 규칙이 동점으로 못 가른 후보 **안에서** 하나 고르기 (b) 원인·조치 설명 (c) 닫힌 뒤 사람용 보고서.
+  `RCA_LLM_PROVIDER` 가 none(기본)이거나 키가 없으면 호출 자체가 없고 동작은 규칙만일 때와 100% 같다. 실패·타임아웃이면 규칙 결과 그대로.
+  cause.py·gate.py·actuator.py 판단에 LLM 을 넣지 않는다. 새 라이브러리 없이 httpx 로 직접. 프롬프트는 `rca/prompts/*.md` (코드에 긴 문자열 금지).
 - 상태는 메모리(dict)에만. DB는 다음 주.
 - 커밋 메시지는 한국어로, "무엇을 왜"가 한 줄에 보이게.
 

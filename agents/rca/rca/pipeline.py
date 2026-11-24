@@ -50,13 +50,17 @@ status "expired", note "예측 뒤 추가 증거 없음 (N초)" 로 닫는다 (i
 원인이 없는 채 열려 있는 장애의 재진단(policy rediagnose_s)은 server 가 돌린다 — run 은 시작할 때 incident.rediagnose_timer 를 취소하고 last_run_at 을 남긴다.
 
 gate.check 는 안에서 kubectl dry-run(subprocess, 최대 15초)을 돌리므로 asyncio.to_thread 로 — 이벤트 루프(다른 카드 수신)를 막지 않는다.
+LLM 자리 (rca/llm.py, 11/24): 규칙이 결정하고 LLM 은 보조만. ① cause.infer 가 동점 "원인 불명" 이고 후보 2개 이상이면 llm.pick_cause 로
+           후보 안에서 하나 (고른 후보 confidence ≥ min_to_act 일 때만 cause 로, cause_reason "LLM 선택: …", incident.llm 기록)
+           ② 게이트 뒤(_act·_await_approval) llm.explain 을 create_task 로 뒤에서 → incident.llm cause_reason·action_reason.
+           RCA_LLM_PROVIDER 가 none(기본)이거나 키가 없으면 둘 다 호출 자체가 없다 — 지금 동작과 같다. 실패해도 규칙 결과 그대로.
 """
 import asyncio
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
-from rca import actuator, cause, clients, evidence, gate, planner
+from rca import actuator, cause, clients, evidence, gate, llm, planner
 from rca.cause import CauseResult
 from rca.evidence import EvidenceSet
 from rca.gate import GateDecision, State
@@ -70,6 +74,7 @@ DECISIONS = ("approve", "reject", "timeout")
 NO_CANDIDATE_LEFT = "승인 거절/시간 초과 — 남은 후보 없음"
 APPROVAL_MODES = ("recommend", "wait")
 APPROVAL_MODE_ENV = "RCA_APPROVAL_MODE"
+_bg: set[asyncio.Task] = set()      # 뒤에서 도는 llm.explain (GC 방지용 참조). 테스트는 gather(*pipeline._bg) 로 기다린다
 
 
 def approval_settings(pol: dict) -> tuple[str, float]:
@@ -199,6 +204,52 @@ def assumed_values(state: State, target: dict) -> list[str]:
     return out
 
 
+# ---- LLM 자리 (rca/llm.py). 키 없으면(provider none) 둘 다 아무것도 하지 않는다 — 규칙만일 때와 100% 같다 ----
+async def _llm_pick(inc: Incident, result: CauseResult, es: EvidenceSet) -> CauseResult:
+    """규칙이 동점으로 '원인 불명' 을 남기고 후보가 2개 이상일 때만 llm.pick_cause 로 후보 안에서 하나 고른다.
+    고른 후보의 confidence 가 cause_rules min_to_act 이상이면 그것을 cause 로 (reason "LLM 선택: …"), 아니면 규칙 결과 그대로."""
+    if not (result.cause is None and result.reason == "원인 불명" and len(result.candidates) >= 2 and llm.enabled()):
+        return result
+    rules = cause.load_rules()
+    cands = [{"cause": c.cause, "confidence": c.confidence, "matched": list(c.supporting),
+              "missing": [code for code in rules["causes"][c.cause]["supporting"] if code not in c.supporting]}
+             for c in result.candidates]
+    ev = [{"source": i.source, "ev_code": i.ev_code, "detail": i.detail} for i in es.items]
+    picked = await llm.pick_cause(cands, ev, inc.service)
+    if picked is None:
+        return result
+    chosen = next(c for c in result.candidates if c.cause == picked["cause"])
+    min_to_act = rules["confidence"]["min_to_act"]
+    if chosen.confidence < min_to_act:
+        say(f"{inc.incident_id} LLM 선택 {chosen.cause} 는 신뢰도 {chosen.confidence} < min_to_act {min_to_act} — 쓰지 않음 "
+            f"({picked['reason']})")
+        return result
+    inc.llm = {**llm.settings().view(), "picked": chosen.cause, "reason": picked["reason"]}
+    say(f"{inc.incident_id} LLM 선택: {chosen.cause} (confidence {chosen.confidence}, 후보 {[c.cause for c in result.candidates]}) "
+        f"— {picked['reason']}")
+    return replace(result, cause=chosen.cause, confidence=chosen.confidence, reason=f"LLM 선택: {picked['reason']}")
+
+
+def _explain_later(inc: Incident):
+    """게이트 뒤 llm.explain 을 뒤에서 돌린다 — 파이프라인 시간에 붙이지 않는다. 결과만 inc.llm 에 (cause_reason·action_reason)."""
+    if not llm.enabled():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(_explain(inc))
+    _bg.add(task)
+    task.add_done_callback(_bg.discard)
+
+
+async def _explain(inc: Incident):
+    out = await llm.explain(inc.view())
+    if out:
+        inc.llm = {**llm.settings().view(), **(inc.llm or {}), **out}
+        say(f"{inc.incident_id} LLM 설명 붙임 (cause_reason·action_reason) — get_incident.llm")
+
+
 def escalate(inc: Incident, note: str, pol: dict | None = None, now: datetime | None = None) -> Incident:
     """escalated 로 두고(닫지는 않음) 마지막 카드(last_card_at)에서 policy.yaml escalated_close_s 가 지나는 시점에 닫는 타이머를 건다.
     마지막 카드가 이미 그만큼 전이면(재진단이 다시 escalated 로 끝남) 바로 닫힌다. server 의 파이프라인 실패 경로도 쓴다."""
@@ -320,9 +371,10 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     inc.pending_approval, inc.approval_ctx = None, None
     inc.status, inc.note = "diagnosing", None
     inc.actions, inc.action_plan, inc.gate_decisions = [], [], []
+    inc.llm = None
 
     es = await evidence.collect(inc, now=now, reuse_s=pol.get("evidence_reuse_s"))
-    result = cause.infer(es, inc)
+    result = await _llm_pick(inc, cause.infer(es, inc), es)
     inc.cause, inc.confidence, inc.cause_reason = result.cause, result.confidence, result.reason
     inc.refuted_causes, inc.silent_agents = result.rejected, es.silent_agents
     inc.symptom, inc.evidence_refs = es.query, _evidence_refs(es)
@@ -410,6 +462,7 @@ def _await_approval(inc: Incident, ctx: _Ctx, index: int, cand: ActionCandidate,
     say(f"{inc.incident_id} awaiting_approval: {cand.action_id} @{d.gate} {d.gate_name} — {d.reason} "
         f"({wait_s:g}초 안에 approve_action, 넘기면 다음 후보)")
     _start_approval_timer(inc, wait_s)
+    _explain_later(inc)                  # 사람이 승인을 보는 자리 — 원인·조치 설명을 뒤에서 붙인다
     return inc
 
 
@@ -472,6 +525,7 @@ async def _act(inc: Incident, ctx: _Ctx, cand: ActionCandidate, d: GateDecision,
               "target": target, "parameters": parameters, "executed": None,
               "rollback_command": actuator.rollback_command(cand, target), "rolled_back": None, "verification": None}
     inc.actions = [action]
+    _explain_later(inc)                  # 게이트 뒤 — 설명은 뒤에서, 실행·검증은 기다리지 않는다
 
     # 실제 적용 — RCA_EXECUTE=1 + 게이트 auto(또는 승인) + 가정값 없음 + dry-run 이 진짜로 통과(ok True)했을 때만
     if execute_enabled():

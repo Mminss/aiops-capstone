@@ -683,6 +683,58 @@ outcome 0이면 이득 항 0, −1이면 −1 고정. `store_evaluation actions[
 - `rules/action_catalog.yaml` 의 levels 는 그대로 — A3(levels [2,3])를 L1 에서도 낼지는 팀 결정 대기.
 - `[card]`·`[approve]` 줄에도 시각을 붙일지(지금은 새 `[rca]` 줄이 대신한다).
 
+## 2026-11-24 (화) — LLM 자리 (브랜치 rca/llm) — 규칙이 결정, LLM 은 후보 안 선택·설명·보고서
+
+### 시킨 것
+RCA 에 LLM 자리를 넣되 **키 없으면 지금과 100% 같은 동작**. 새 라이브러리 없이 httpx 로 messages API 직접 호출.
+1. `rca/llm.py`: 환경변수 `RCA_LLM_PROVIDER`(anthropic | openai | none, 기본 none) · `RCA_LLM_API_KEY` · `RCA_LLM_MODEL`(기본 claude-sonnet-4-5 / gpt-4o-mini) · `RCA_LLM_TIMEOUT_S`(15).
+   `ask(system, user) → str | None` 위에 `pick_cause`(후보 안에서만, 밖이면 None) · `explain`(cause_reason·action_reason 각 2~3문장) · `report`(markdown 500자 안팎).
+   실패·타임아웃·provider none → None + `say("llm 확인 불가 (이유)")` 한 줄, 예외는 밖으로 안 나감. 프롬프트는 `rca/prompts/*.md`.
+2. 연결: `pipeline.run` 에서 `cause.infer` 가 "원인 불명"(동점) + 후보 2개 이상일 때만 `pick_cause`, 고른 후보 confidence ≥ `min_to_act` 면 cause 로 (`cause_reason "LLM 선택: …"`, `inc.llm`).
+   게이트 뒤 `explain` 은 `asyncio.create_task` 로 뒤에서. 서버 `_finish` 뒤 `report → inc.report` (store_evaluation payload 엔 안 넣음). `get_incident` 에 `llm`·`report`.
+3. 테스트 `httpx.MockTransport`, conftest 에 `RCA_LLM_*` 지우기. 4. SPEC "LLM 역할" 절 · DEVLOG · README 환경변수 표 · CLAUDE.md "LLM 호출 없음" 줄.
+하지 말 것: cause.py·gate.py·actuator.py·level.py·카탈로그 로직 변경. 줄끝 유지.
+
+### 결과
+- pytest **244개 통과** (이 브랜치 기준 222 → +22, 전부 `tests/test_llm.py`). 기존 222개는 손대지 않았다 — provider none 이면 `llm.enabled()` 가 False 라 파이프라인·서버 어디서도 LLM 코드가 호출되지 않는다.
+- mock 4개 + `python tests/run_scenario.py --inproc` (provider none, kind 꺼짐 → dry-run 경고 통과) — 11/20 과 같은 recommend 결과, exit 0, 28초:
+```
+   cause   = memory_leak (0.9)  OK · actions = ['A3']  OK · status = resolved (기대 resolved)  OK
+   gate    = A11→require_approval, A3→auto · approval= 승인 대기 없음 — A11 추천만 (recommend 모드)
+   store_evaluation = {'accepted': True, 'knowledge_id': 'KN-0032'}  OK
+```
+  출력에 `llm` 로그 줄 0개 — 키가 없으니 호출 자체가 없다. `get_incident` 응답에 `llm: null`, `report: null` 만 늘었다.
+- 테스트가 보는 LLM 경로 (MockTransport, 네트워크 없음):
+  | 경우 | 결과 |
+  |---|---|
+  | 동점 카드(EV-05·EV-14·EV-16·EV-09 → memory_leak 0.8 = deploy_regression 0.8) + 규칙만 | escalated "원인 없음 (원인 불명)", transport 0회 |
+  | 같은 카드 + anthropic 이 `{"cause": "memory_leak"}` | cause memory_leak · `cause_reason "LLM 선택: …"` · `llm {provider, model, picked, reason, cause_reason, action_reason}` · verifying(A3). 요청 순서 pick_cause → explain |
+  | 후보 밖 `node_issue` 를 골라옴 | 무시 → escalated 그대로, `llm` None, 로그 "후보 밖 'node_issue'" |
+  | ReadTimeout | None → escalated 그대로, 로그 "llm 확인 불가 (anthropic 15초 타임아웃)" |
+  | trace 확인 불가로 둘 다 0.7 동점 | LLM 이 골라도 min_to_act 아래 → 안 씀, 로그 "쓰지 않음" |
+  | 규칙만으로 memory_leak 이 나오는 기본 대본 | pick_cause 안 부름(explain 만) · wait 모드면 승인 대기 시작 때 explain |
+  | 검증 +1 → `_finish` | `get_incident.report` 에 markdown, `store_evaluation` 인자에 report·llm 없음 |
+  | openai | `Authorization: Bearer`, messages[0] system, `RCA_LLM_MODEL` 우선 |
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| llm.py | `settings()` 가 환경변수를 `Settings(provider, api_key, model, timeout_s)` 로. `enabled` = provider ∈ {anthropic, openai} and 키 있음. `ask` 는 `httpx.AsyncClient(timeout, transport=_transport)` 로 한 번 POST — anthropic `x-api-key`+`anthropic-version`, `{model, max_tokens, system, messages}` / openai `Bearer`, `{model, max_completion_tokens, messages[system, user]}`. `TimeoutException`·`HTTPStatusError`·그 외 전부 잡아 `say` 한 줄 + None. `_transport` 는 테스트가 `httpx.MockTransport` 로 바꿈 (conftest 가 매 테스트 None 으로) |
+| 프롬프트 | `rca/prompts/<기능>.md` 를 `## system` · `## user` 절로 쪼개 `string.Template.safe_substitute` (JSON 의 `{}` 와 안 겹치게 `$이름`). `$glossary` 는 `cause_rules.yaml` 의 `ev_codes`·`causes` 한글 설명을 `rules_glossary()` 로 만든 것 — 두 절 모두에서 치환. 응답 JSON 은 `parse_json` 이 ```json 울타리·앞뒤 말을 걷어낸다 |
+| pick_cause | `pipeline._llm_pick(inc, result, es)`: 조건(`cause None` · `reason "원인 불명"` · 후보 ≥ 2 · enabled) 아니면 result 그대로. 후보는 `{cause, confidence, matched: supporting, missing: 규칙 supporting − matched}`, 증거는 `es.items` 의 `{source, ev_code, detail}`. 고른 이름이 후보 밖이면 llm.py 에서 None. confidence < `min_to_act` 면 로그만. 채택하면 `dataclasses.replace(result, cause, confidence, reason="LLM 선택: …")` 로 새 CauseResult — cause.py 는 그대로, 뒤의 `inc.cause = result.cause` 줄이 그대로 받는다 |
+| explain | `pipeline._explain_later(inc)`: enabled 이고 루프 안이면 `create_task(_explain)` 을 `pipeline._bg` 에 (GC 방지). `_act`(조치 기록 직후) 와 `_await_approval`(승인 대기 시작) 두 자리. 결과는 `inc.llm = {provider, model, **기존, cause_reason, action_reason}`. 테스트는 `gather(*pipeline._bg)` 로 기다린다 |
+| report | `server._finish` 끝에 `if llm.enabled(): rep = await llm.report(inc.view()); if rep: inc.report = rep`. `evaluation_payload` 는 손대지 않음 |
+| incident | `Incident.llm: dict | None` · `report: str | None`, `view()` 에 둘 추가. `run()` 시작에서 `inc.llm = None` (다른 상태들과 같이 리셋). `report` 는 닫힐 때만 쓰니 리셋 안 함 |
+| 서버 로그 | `python -m rca.server` 시작 줄에 `[rca] LLM: anthropic claude-sonnet-4-5 …` 또는 `[rca] LLM: 없음 (… 규칙만)` 한 줄 |
+| 테스트 | `tests/test_llm.py` 22개. `Fake(provider, answers, fail)` 가 요청을 기록하고 user 메시지 끝 문장으로 기능(pick_cause / explain / report)을 알아내 답한다. 동점은 `quiet_agents`(에이전트가 응답은 하되 증거 없음 — silent 감점 없이 카드 증거만, get_series 는 fixture 시계열로 게이트 2 통과) + `tie_card()` |
+
+### 남은 것
+- 실제 키로 한 번 돌려 보는 것은 안 했다 (MockTransport 만). 돌릴 때는 `RCA_LLM_PROVIDER=anthropic RCA_LLM_API_KEY=… python -m rca.server` 뒤 대본 → `get_incident.llm`·`report` 확인.
+- `claude-sonnet-4-5` 는 시킨 기본값. 더 새 모델을 쓰려면 `RCA_LLM_MODEL` 로.
+- 이 브랜치의 `say` 는 llm.py 안의 `print("[rca] …")` — `rca/integration-prep` 의 `logline.say`(시각 접두) 가 합쳐지면 그것으로 바꾼다.
+- explain 은 wait 모드에서 승인 대기 시작·실행 두 번 불린다 (뒤에 것이 덮어씀). 비용이 걸리면 한 번으로.
+- `report` 는 `get_incident` 에만. Knowledge 가 받을지(봉투 필드 추가)는 팀 합의 뒤.
+
 ## 2026-11-26 (목) — 11/25 실환경 통합 테스트에서 나온 문제 수정 (브랜치 rca/fix-integ-1125)
 
 ### 시킨 것
