@@ -1,9 +1,16 @@
-"""검색 평가: 구조화·벡터·하이브리드를 같은 질문·정답(eval/questions.json)으로 잰다.
+"""검색 평가: 구조화·벡터·하이브리드를 같은 질문·정답으로 잰다.
 
-  개발셋에서 가중치 탐색 (test 는 보지 않는다):
-    PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.evaluate --split dev --tune
-  고른 가중치를 고정해 테스트셋 한 번:
+질문셋 두 개 (둘 다 dev / test):
+  eval/questions.json     사람이 쓴 짧은 질문 32개 (증상 · 로그 · 상황 · 조치 · 헷갈리는 질문)
+  eval/rca_queries.json   RCA 가 실제로 보내는 모양 34개 (증거 detail 을 " · " 로 이어 붙임, 원인 8종 · 증거 섞임)
+
+  두 질문셋의 dev 를 합쳐 가중치 탐색 (test 는 보지 않는다):
+    PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.evaluate --split dev --tune \
+        --questions agents/knowledge/eval/questions.json agents/knowledge/eval/rca_queries.json
+  고른 가중치를 고정해 질문셋마다 테스트셋 한 번:
     PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.evaluate --split test --weights agents/knowledge/eval/weights.json
+    PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.evaluate --split test --weights agents/knowledge/eval/weights.json \
+        --questions agents/knowledge/eval/rca_queries.json
 
 비교 대상은 작업마다 따로 둔다 (구조화 검색은 런북을 내지 않으므로 하나의 숫자로 섞지 않는다).
   사례 검색  구조화  vs 하이브리드   Top-1 원인 정확도, Recall@3 (상위 3건 안에 정답 원인)
@@ -14,7 +21,7 @@
   - 사례 가중치와 런북 가중치는 따로 찾는다 (사례 먼저 고정 → 그 사례 1위 원인으로 런북 원인 가점).
   - 사례: Top-1 → Recall@3 순으로 높은 것. 런북: Recall@1 → MRR 순으로 높은 것.
   - 그래도 같으면 시작값(weights.INITIAL, 탐색 전에 손으로 정한 값)에 가까운 조합 → 가중치 합이 작은 조합.
-  - 항목마다 후보 3~4개 (16문항에 촘촘히 찾으면 과적합).
+  - 항목마다 후보 3~4개 (dev 34문항에 촘촘히 찾으면 과적합).
 """
 from __future__ import annotations
 
@@ -28,20 +35,23 @@ from pathlib import Path
 from typing import Any
 
 
-from .agent import KnowledgeAgent, query_causes, tokens
+from .agent import KnowledgeAgent
 from .documents import load_sections
 from .embedding import Embedder, build_embedder
 from .hybrid import RUNBOOK_POOL, RUNBOOK_TYPES, Candidate, HybridRetriever
 from .store import KnowledgeStore
 from .vectors import DocIndex
+from .query import ParsedQuery, parse
 from .weights import INITIAL, Weights
 
 EVAL_DIR = Path(__file__).resolve().parents[1] / "eval"
 QUESTIONS = EVAL_DIR / "questions.json"
+RCA_QUESTIONS = EVAL_DIR / "rca_queries.json"   # RCA 가 실제로 보내는 모양 (증거 detail 이어 붙임)
 WEIGHTS_FILE = EVAL_DIR / "weights.json"
-CASE_GRID = {"case_similarity": [4.0, 6.0, 8.0, 10.0], "case_min": [0.4, 0.5, 0.6]}
+CASE_GRID = {"cause": [6.0, 9.0, 12.0], "service": [2.0, 3.5, 5.0],
+             "case_similarity": [4.0, 6.0, 8.0, 10.0], "case_min": [0.4, 0.5, 0.6]}
 RUNBOOK_GRID = {
-    "keyword": [0.25, 0.5, 0.75, 1.0], "cause_boost": [0.1, 0.15, 0.25],
+    "keyword": [0.25, 0.5, 0.75, 1.0], "cause_boost": [0.15, 0.3, 0.5, 0.75, 1.0],
     "action_boost": [0.1, 0.2, 0.3], "runbook_min": [0.35, 0.45, 0.55],
 }
 REQUIRED = ("id", "split", "service", "query", "expected_causes", "expected_doc_ids", "expected_actions")
@@ -106,8 +116,7 @@ def runbook_metrics(results: dict[str, list[tuple[str, list[str]]]], questions: 
 @dataclass
 class Prepared:
     question: dict[str, Any]
-    words: set[str]
-    causes: set[str]
+    parsed: ParsedQuery                         # 원인 비중 · 검색어 (query.py)
     similarity: dict[str, float]
     candidates: list[Candidate]                 # 하이브리드 런북 재료
     vector_docs: list[tuple[str, list[str]]]    # 벡터만: 가까운 순 문서 (문서마다 첫 조각)
@@ -127,23 +136,23 @@ class Evaluator:
     def prepare(self, questions: list[dict]) -> list[Prepared]:
         prepared = []
         for q in questions:
-            vector = self.retriever.embed_query(q["query"])
-            words = tokens(q["query"])
+            parsed = parse(q["query"], q["service"])
+            vector = self.retriever.embed_query(parsed)
             hits = self.retriever.index.search(q["query"], k=RUNBOOK_POOL, doc_types=sorted(RUNBOOK_TYPES), vector=vector)
             vector_docs: list[tuple[str, list[str]]] = []
             for hit in hits:
                 if hit.doc_id not in {doc for doc, _ in vector_docs}:
                     vector_docs.append((hit.doc_id, hit.actions))
             prepared.append(Prepared(
-                q, words, query_causes(q["query"]), self.retriever.case_similarity(self.store, vector),
-                self.retriever.candidates(q["query"], vector, words), vector_docs,
+                q, parsed, self.retriever.case_similarity(self.store, vector),
+                self.retriever.candidates(q["query"], vector, set(parsed.words)), vector_docs,
             ))
         return prepared
 
     def case_ranking(self, p: Prepared, weights: Weights | None) -> list[tuple[str, str]]:
         """[(원인, validation_status)] 순위. weights 가 None 이면 구조화 검색만."""
         q = p.question
-        ranked = self.agent.rank_cases(q["service"], p.words, p.causes, q.get("version"), q.get("config_version"),
+        ranked = self.agent.rank_cases(q["service"], p.parsed, q.get("version"), q.get("config_version"),
                                        p.similarity if weights else None, weights or Weights())
         return [(incident.cause, record.validation_status) for _, incident, record in ranked]
 
@@ -151,11 +160,12 @@ class Evaluator:
         return {p.question["id"]: [cause for cause, _ in self.case_ranking(p, weights)] for p in prepared}
 
     def runbooks(self, prepared: list[Prepared], weights: Weights) -> dict[str, list[tuple[str, list[str]]]]:
-        """하이브리드: 서비스 응답과 같은 원인 가점(query 원인 + 1위 validated 사례 원인)으로 다시 매긴 문서 순위."""
+        """하이브리드: 서비스 응답과 같은 원인 가점(query 원인 비중, 없으면 1위 validated 사례 원인)으로 다시 매긴 문서 순위."""
         out = {}
         for p in prepared:
             top = next((cause for cause, status in self.case_ranking(p, weights) if status == "validated"), None)
-            ranked = HybridRetriever.rank(p.candidates, p.causes | ({top} if top else set()), weights, k=None)
+            target = dict(p.parsed.causes) or ({top: 1.0} if top else {})   # agent.runbook_context 와 같은 규칙
+            ranked = HybridRetriever.rank(p.candidates, target, weights, k=None)
             out[p.question["id"]] = [(item.hit.doc_id, item.hit.actions) for item in ranked]
         return out
 
@@ -298,7 +308,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--split", choices=["dev", "test"], required=True)
     parser.add_argument("--tune", action="store_true", help="dev 에서 가중치 탐색 후 --out-weights 에 저장")
     parser.add_argument("--weights", type=Path, help="고정 가중치 파일 (없으면 Weights() 기본값)")
-    parser.add_argument("--questions", type=Path, default=QUESTIONS)
+    parser.add_argument("--questions", type=Path, nargs="+", default=[QUESTIONS],
+                        help="질문셋 파일 (여러 개면 합쳐서 잰다. 탐색은 두 질문셋 dev 를 합쳐서)")
     parser.add_argument("--out-weights", type=Path, default=WEIGHTS_FILE)
     parser.add_argument("--out-dir", type=Path, default=EVAL_DIR)
     parser.add_argument("--embed", help="임베딩 모델 (기본 KNOWLEDGE_EMBED_MODEL 또는 MiniLM, 테스트용 hash)")
@@ -310,7 +321,7 @@ def main(argv: list[str] | None = None) -> None:
 
     embedder = build_embedder(args.embed)
     ev = Evaluator(embedder)
-    prepared = ev.prepare(load_questions(args.questions, args.split))
+    prepared = ev.prepare([q for path in args.questions for q in load_questions(path, args.split)])
     weights = load_weights(args.weights) if args.weights else Weights()
     why = None
     if args.tune:
@@ -325,11 +336,13 @@ def main(argv: list[str] | None = None) -> None:
         print(f"가중치 저장: {args.out_weights}")
     result = report(ev, prepared, weights)
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    (args.out_dir / f"results_{args.split}.json").write_text(
+    stems = [path.stem for path in args.questions]
+    prefix = "results" if stems == [QUESTIONS.stem] else "results_" + "+".join(stems)
+    (args.out_dir / f"{prefix}_{args.split}.json").write_text(
         json.dumps({"split": args.split, "model": embedder.name, "weights": asdict(weights), **jsonable(result)},
                    ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     markdown = to_markdown(args.split, result, weights, embedder.name)
-    (args.out_dir / f"results_{args.split}.md").write_text(markdown, encoding="utf-8")
+    (args.out_dir / f"{prefix}_{args.split}.md").write_text(markdown, encoding="utf-8")
     print(markdown)
 
 
