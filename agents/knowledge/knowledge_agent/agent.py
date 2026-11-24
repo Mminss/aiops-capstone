@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from typing import Any
 from aiops_common.envelope import IdGen, evidence, make_card, now_utc
 
 from .models import Incident, KnowledgeRecord
+from .query import ParsedQuery, parse
 from .store import KnowledgeStore, record_search_text
 from .weights import Weights
 
@@ -20,18 +22,7 @@ CAUSES = {
     "connection_pool_exhaustion", "node_issue", "abnormal_traffic", "config_error",
 }
 INCIDENT_ID = re.compile(r"^INC-\d{8}-\d{3}$")
-TOKEN = re.compile(r"\w+")  # 유니코드: RCA query는 증거 detail(한국어)을 이어 붙인 문장
-# query에 이 말이 들어 있으면 해당 원인 사례에 가점. 한국어 query로 영어 symptom 사례도 찾게 한다.
-CAUSE_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "connection_pool_exhaustion": ("커넥션", "연결 풀", "풀 고갈", "connection pool", "pool exhaust", "hikari"),
-    "memory_leak": ("메모리", "누수", "oom", "memory", "leak"),
-    "resource_shortage": ("cpu", "자원 부족", "리소스 부족", "스로틀", "throttl"),
-    "deploy_regression": ("배포", "롤아웃", "deploy", "rollout"),
-    "downstream_dependency": ("하위", "의존", "downstream", "dependency"),
-    "node_issue": ("노드", "node", "notready"),
-    "abnormal_traffic": ("트래픽", "요청 급증", "traffic"),
-    "config_error": ("설정", "configmap", "config"),
-}
+FRAGMENT_WORD_CAP = 3        # 사례 단어 겹침은 증거 조각마다 이만큼까지만 센다 (한 조각이 점수를 몰아가지 않게)
 RUNBOOK_MAX = 2              # context.runbooks 런북 조각 수 (evidence 사례 3건과 별도)
 
 
@@ -58,14 +49,16 @@ def check_outcome(value: Any, field: str) -> None:
         raise Rejected("invalid_value", field, f"{field} must be -1, 0, or 1")
 
 
-def tokens(text: str) -> set[str]:
-    """2글자 이상 단어. 한국어는 '고갈' '지연'처럼 2글자 핵심어가 많아 3글자 기준이면 다 빠진다."""
-    return {word for word in TOKEN.findall(text.lower()) if len(word) >= 2}
-
-
-def query_causes(query: str) -> set[str]:
-    text = query.lower()
-    return {cause for cause, words in CAUSE_KEYWORDS.items() if any(word in text for word in words)}
+def word_weights(words: frozenset[str] | set[str], texts: list[str]) -> dict[str, float]:
+    """단어 → 무게 log(1 + N/df) / log(1 + N). 사례 하나에만 나오면 1.0, 많이 나올수록 작다 (안 나오면 0)."""
+    n = len(texts)
+    if not n:
+        return {word: 0.0 for word in words}
+    out = {}
+    for word in words:
+        df = sum(word in text for text in texts)
+        out[word] = math.log(1 + n / df) / math.log(1 + n) if df else 0.0
+    return out
 
 
 class KnowledgeAgent:
@@ -77,19 +70,29 @@ class KnowledgeAgent:
         self.retriever = retriever
         self.weights = weights or Weights()
 
-    def rank_cases(self, service: str, words: set[str], causes: set[str], version: str | None = None,
+    def rank_cases(self, service: str, query: ParsedQuery, version: str | None = None,
                    config_version: str | None = None, similarity: dict[str, float] | None = None,
                    weights: Weights | None = None) -> list[tuple[float, Incident, KnowledgeRecord]]:
-        """사례 점수 순위. similarity 가 없으면 구조화 검색만 (평가 스크립트도 이 함수를 쓴다)."""
+        """사례 점수 순위. similarity 가 없으면 구조화 검색만 (평가 스크립트도 이 함수를 쓴다).
+
+        점수 = 3 × 단어 겹침 + cause × 원인 비중(query.py) + service(같은 서비스) + validated 2
+               + 버전 1.5 + 설정 버전 0.5 + case_similarity × 의미 유사도
+        단어 겹침: 조각마다 겹친 단어의 무게(IDF) 합, 조각마다 최대 FRAGMENT_WORD_CAP.
+          무게 = log(1 + N/df) / log(1 + N) — 사례 하나에만 나오는 말 1.0, 모든 사례에 나오는 말(증가 · 지연) 약 0.3.
+        """
         similarity, weights = similarity or {}, weights or self.weights
+        cases = [(incident, record, f"{incident.symptom} {incident.cause} {record_search_text(record.content)}".lower())
+                 for incident, record in self.store.list_cases()]
+        idf = word_weights(query.words, [text for _, _, text in cases])
         ranked: list[tuple[float, Incident, KnowledgeRecord]] = []
-        for incident, record in self.store.list_cases():
+        for incident, record, text in cases:
             # 증상 + 원인 + 정리 자료(템플릿·전조 원문, Trace 호출 관계): 로그 문장으로 온 query도 과거 사례에 닿게
-            text = f"{incident.symptom} {incident.cause} {record_search_text(record.content)}".lower()
-            overlap = sum(word in text for word in words)
-            cause_hit = incident.cause in causes
-            score = overlap * 3 + (6 if cause_hit else 0)
-            score += 5 if incident.service_id == service else 0
+            overlap = sum(min(sum(idf[word] for word in words if word in text), FRAGMENT_WORD_CAP)
+                          for words in query.fragment_words)
+            share = query.share(incident.cause)
+            cause_hit = share > 0
+            score = overlap * 3 + weights.cause * share
+            score += weights.service if incident.service_id == service else 0
             score += 2 if record.validation_status == "validated" else 0
             score += 1.5 if version and incident.version == version else 0
             score += 0.5 if config_version and incident.config_version == config_version else 0
@@ -106,17 +109,16 @@ class KnowledgeAgent:
         started = time.perf_counter()
         if incident_id is not None and not INCIDENT_ID.fullmatch(incident_id):
             raise Rejected("invalid_value", "incident_id", "incident_id must match INC-YYYYMMDD-NNN")
-        words = tokens(query)
-        causes = query_causes(query)
+        parsed = parse(query, service)
         vector, similarity = None, {}
         if self.retriever is not None:
             try:
-                vector = self.retriever.embed_query(query)
+                vector = self.retriever.embed_query(parsed)
                 similarity = self.retriever.case_similarity(self.store, vector)
             except Exception as error:  # 벡터 쪽이 실패해도 구조화 검색으로 답한다
                 log.warning("[knowledge] 벡터 검색 실패, 구조화 검색만: %r", error)
                 vector, similarity = None, {}
-        ranked = self.rank_cases(service, words, causes, version, config_version, similarity)
+        ranked = self.rank_cases(service, parsed, version, config_version, similarity)
 
         items = []
         for _, past, record in ranked[:3]:
@@ -144,7 +146,7 @@ class KnowledgeAgent:
                 "EV-15",
             ))
 
-        runbooks = self.runbook_context(query, vector, words, causes, ranked) if vector is not None else []
+        runbooks = self.runbook_context(parsed, vector, ranked) if vector is not None else []
         return make_card(
             msg_id=self.ids.msg_id(service), reply_to=msg_id, type="none", source="knowledge",
             incident_id=incident_id, service=service, observed_at=now_utc(), basis="case",
@@ -157,7 +159,7 @@ class KnowledgeAgent:
             evidence=items,
         )
 
-    def runbook_context(self, query: str, vector: list[float], words: set[str], causes: set[str],
+    def runbook_context(self, query: ParsedQuery, vector: list[float],
                         ranked: list[tuple[float, Incident, KnowledgeRecord]]) -> list[dict[str, Any]]:
         """context.runbooks 에 넣을 런북 조각 (최대 RUNBOOK_MAX, 문서마다 하나).
 
@@ -166,9 +168,11 @@ class KnowledgeAgent:
         Knowledge 설명 생성(9·10단계)도 이걸 재료로 쓴다.
         """
         top = next((incident for _, incident, record in ranked if record.validation_status == "validated"), None)
-        target = causes | ({top.cause} if top else set())  # query 원인 + 1위 validated 사례 원인
+        # 원인 가점: query 원인 비중. query 에서 원인을 못 알아봤을 때만 1위 validated 사례 원인 (사례가 틀리면 런북까지 틀리지 않게)
+        target = dict(query.causes) or ({top.cause: 1.0} if top else {})
         try:
-            hits = self.retriever.runbooks(query, vector, words, target, k=RUNBOOK_MAX, weights=self.weights)
+            hits = self.retriever.runbooks(query.text, vector, set(query.words), target, k=RUNBOOK_MAX,
+                                           weights=self.weights)
         except Exception as error:
             log.warning("[knowledge] 런북 검색 실패: %r", error)
             return []
