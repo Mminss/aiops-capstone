@@ -200,6 +200,49 @@ PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.evaluate --spl
     --questions agents/knowledge/eval/rca_queries.json
 ```
 
+## Context Builder (구현 9단계)
+
+`context_builder.build_context(card, query, version=, config_version=)`가 `search_cases` 응답과 현재 장애를 LLM 입력으로 정리한다.
+LLM은 부르지 않고, 같은 입력이면 항상 같은 결과를 낸다. 10단계 LLM 요약이 이것을 입력으로 쓴다. `search_cases` 응답 모양은 바꾸지 않았다.
+
+걸러내기(서비스 · 버전 · validated · 중복 · 유사도 기준값)는 `search_cases`(8단계)가 이미 한다. 여기서 하는 일은 다음과 같다.
+
+1. **같은 결론 합치기**: 원인 · 조치 · 결과 · 검증 상태가 같은 사례는 한 줄로 합친다("INC-a 외 1건", 회복 시간은 범위로).
+2. **순서**: validated 사례가 먼저, 미검증 사례는 뒤로 보내고 상태를 표시한다. 그 사이에 런북을 번갈아 넣는다(사례1, 런북1, 사례2, …). 최대 5개다.
+3. **토큰 예산**: 기본 3,000토큰(구현 계획 초기값 3~4k의 아래쪽)이다. 앞에서부터 넣고, 하나라도 넘치면 그 뒤는 모두 뺀다.
+   낮은 순위가 높은 순위를 제치고 들어가는 일은 없다. 뺀 항목은 이유(`budget` · `max_items`)와 함께 `dropped`에 남는다.
+   토큰 수는 어림값(한글 음절 1개 = 1토큰)이고, 10단계에서 실제 토크나이저를 `counter`로 넘긴다.
+4. **출처 라벨**: `[사례1]`, `[런북1]`을 붙이고 라벨 → 원본 ID(`past_incident_id`, `chunk_id`)를 `sources`로 돌려준다.
+   10단계에서 LLM 답에 없는 라벨이 나오면 `unknown_labels()`로 잡는다. 원문 안의 대괄호는 `()`로 바꿔 라벨을 흉내 내지 못하게 한다.
+5. **근거 분포**: 사례 원인별 건수와 런북이 다루는 원인을 한 줄로 앞에 둔다. 근거끼리 엇갈리는지 바로 보인다.
+
+```text
+[현재 장애]
+장애 ID: INC-20261125-001
+서비스: ts-order-service
+버전 v1.2.0
+증상: 메모리 사용량 우상향 · OOMKilled 재시작 증가
+
+[참고 자료] 과거 사례 3건 · 런북 조각 2개
+근거 분포: 사례 원인 memory_leak 2건, deploy_regression 1건 | 런북 원인 memory_leak
+[사례1] INC-20261020-002 · validated · 원인 memory_leak (기각 resource_shortage) · 조치 A3 성공 · 회복 95초
+[런북1] 메모리 누수 (memory_leak) 대응 런북 > 증상 (Symptoms) · 원인 memory_leak · 조치 A11, A7, A3: 트래픽이 늘지 않았는데 …
+[사례2] INC-20261024-001 · validated · 원인 memory_leak (기각 resource_shortage) · 조치 A7 성공 · 회복 200초
+[런북2] A3 메모리 limit 상향 (raise_memory_limit) 실행 런북 > 효과와 확인 · 원인 memory_leak · 조치 A3: 롤링 교체에 30~300초. …
+[사례3] INC-20261022-001 · validated · 원인 deploy_regression (기각 config_error) · 조치 A11 성공 · 회복 75초
+```
+
+평가셋으로 잰 결과(`eval/results_*.md`의 Context Builder 절):
+
+| test | 짧은 질문 16문항 | RCA 모양 16문항 |
+|---|---|---|
+| 정답 원인 사례 포함 (검색 응답 → LLM 입력) | 16/16 → 16/16 | 15/16 → 15/16 |
+| 정답 런북 문서 포함 (검색 응답 → LLM 입력) | 14/16 → 14/16 | 13/16 → 13/16 |
+| 토큰 평균 · 최대 (어림값) | 409 · 500 | 439 · 499 |
+
+- 정리하면서 잃은 정답은 없다.
+- 지금은 5개 상한이 먼저 걸려서 예산(3,000)에 닿는 문항이 없다. 예산은 런북 조각이 길어지거나 상한을 늘릴 때를 위한 안전장치다.
+
 ## 실행
 
 레포 루트에서:
