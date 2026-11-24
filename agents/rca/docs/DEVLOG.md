@@ -760,8 +760,15 @@ mock 4개 + `run_scenario.py --inproc`, anthropic claude-sonnet-5-5. 시나리�
 | 2·3 (`RCA_LLM_TIMEOUT_S=45`) | 7.9초, 453자 | 12.5초 / ~13초, 1432자 / 1486자 | 보고서 "원인과 증거" 절에 `cause_reason(llm): …` 이 들어옴 — 설명 뒤에 쓴 게 확인됨 |
 `get_incident.llm` 예: cause_reason "mem_mib 412→810MiB의 20분 우상향(EV-05)에 OOMKilled(EV-06), 전조 패턴(EV-16), SLO 위반 예측 0.78(EV-17)이 겹쳐 memory_leak(신뢰도 0.9)로 판정했다. …", action_reason "rollback(A11, 0.5319)은 점수가 가장 높지만 schema_changed를 알 수 없어 require_approval … A3 … auto …".
 
+### 마무리 2개 (같은 날)
+- report 가 1400자 안팎·12~15초로 길어져 기본 타임아웃 15초에 걸리던 것 →
+  `prompts/report.md` 에 "**전체 700자 이내.** 절마다 1~3줄, 타임라인은 한 줄에 하나" (제목·규칙 줄에도). report max_tokens 2048 은 잘림 방지용으로 그대로.
+  `DEFAULT_TIMEOUT_S` 15 → **30** (`.env.example`·README·SPEC 10절·CLAUDE.md·테스트 3곳의 15 도 30 으로). 테스트 +1 (254).
+- 실제 키로 다시 (mock 4개, `RCA_LLM_TIMEOUT_S` 지워 기본 30초): exit 0, explain 3.7초 451자 → `llm.cause_reason·action_reason` 채워짐, report **8.4초 806자** (전보다 절반, 잘림 없음).
+  보고서 "원인과 증거" 에 explain 과 같은 EV 코드가 들어옴 — 설명 뒤에 쓴 것.
+
 ### 남은 것
-- **report 가 길어졌다**: max_tokens 1024→2048 뒤 보고서가 1400자 안팎(SPEC "500자 안팎" 의 3배), 12~15초. 기본 `RCA_LLM_TIMEOUT_S` 15초로는 절반쯤 타임아웃. 고르기: (a) `prompts/report.md` 에 글자 수 상한을 박음 (b) report 만 max_tokens 1024 로 되돌림 (c) 기본 타임아웃을 30초로. 이번엔 손대지 않고 env 로만 돌렸다.
+- report 806자는 프롬프트의 700자 상한을 조금 넘는다 — 모델이 상한을 대략만 지킨다. 더 줄여야 하면 "600자" 로 적거나 절을 5개로.
 - explain 은 wait 모드에서 두 번 불린다(승인 대기 시작·실행) — `llm_task` 는 뒤의 것으로 덮인다. 보고서는 뒤의 것을 기다리니 문제 없음.
 
 ## 2026-11-26 (목) — 11/25 실환경 통합 테스트에서 나온 문제 수정 (브랜치 rca/fix-integ-1125)

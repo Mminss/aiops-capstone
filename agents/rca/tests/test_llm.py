@@ -136,7 +136,7 @@ def run(inc, decision="reject"):
 # ---- 설정·ask ----
 def test_default_settings_are_none_and_disabled():
     s = llm.settings()
-    assert s.provider == "none" and s.api_key is None and s.model == "" and s.timeout_s == 15.0 and not s.enabled
+    assert s.provider == "none" and s.api_key is None and s.model == "" and s.timeout_s == 30.0 and not s.enabled
     assert not llm.enabled()
 
 
@@ -149,7 +149,7 @@ def test_settings_defaults_per_provider(monkeypatch):
     assert llm.settings().model == "gpt-4o-mini" and llm.settings().timeout_s == 3.5
     monkeypatch.setenv("RCA_LLM_MODEL", "gpt-4o")
     monkeypatch.setenv("RCA_LLM_TIMEOUT_S", "abc")
-    assert llm.settings().model == "gpt-4o" and llm.settings().timeout_s == 15.0
+    assert llm.settings().model == "gpt-4o" and llm.settings().timeout_s == 30.0
 
 
 def test_ask_without_provider_or_key_returns_none_without_calling(monkeypatch, capsys):
@@ -261,7 +261,7 @@ def test_pick_cause_timeout_keeps_rules_result(monkeypatch, capsys):
     inc = run(incident(tie_card()))
     assert inc.status == "escalated" and inc.cause is None and inc.note == "원인 없음 (원인 불명)" and inc.llm is None
     assert len(fake.requests) == 1
-    assert "llm 확인 불가 (anthropic 15초 타임아웃)" in capsys.readouterr().out
+    assert "llm 확인 불가 (anthropic 30초 타임아웃)" in capsys.readouterr().out
 
 
 def test_pick_cause_below_min_to_act_is_not_used(monkeypatch, capsys):
@@ -359,6 +359,12 @@ def test_max_tokens_per_feature(monkeypatch):
 def test_explain_prompt_limits_length():
     system, _ = llm.load_prompt("explain")
     assert "400자 이내" in system.template
+
+
+def test_report_prompt_limits_length():
+    system, _ = llm.load_prompt("report")
+    assert "700자 이내" in system.template and "타임라인은 한 줄에 하나" in system.template
+    assert llm.MAX_TOKENS["report"] == 2048                                  # 상한은 잘림 방지용으로 그대로
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openai"])

@@ -5,7 +5,7 @@
       RCA_LLM_PROVIDER   anthropic | openai | none (기본 none)
       RCA_LLM_API_KEY    키. 없으면 provider 가 있어도 "확인 불가"
       RCA_LLM_MODEL      기본 anthropic=claude-sonnet-5-5, openai=gpt-4o-mini
-      RCA_LLM_TIMEOUT_S  기본 15
+      RCA_LLM_TIMEOUT_S  기본 30 (report 가 12~15초 걸린 적 있어 15 에서 올림)
 
     text = await llm.ask(system, user)                      # str | None. 새 라이브러리 없이 httpx 로 messages API 직접 호출
                                                             #   (max_tokens= 로 상한, 기본 DEFAULT_MAX_TOKENS. 기능 셋은 MAX_TOKENS[기능])
@@ -31,7 +31,7 @@ from rca.logline import say
 
 PROVIDERS = ("anthropic", "openai", "none")
 DEFAULT_MODEL = {"anthropic": "claude-sonnet-5-5", "openai": "gpt-4o-mini"}
-DEFAULT_TIMEOUT_S = 15.0
+DEFAULT_TIMEOUT_S = 30.0
 MAX_TOKENS = {"pick_cause": 512, "explain": 2048, "report": 2048}     # 기능별 응답 상한 (explain 이 1024 에서 잘린 적 있음)
 DEFAULT_MAX_TOKENS = 1024                                                 # ask 를 직접 부를 때
 TAIL = 40                                                                 # 잘림 로그에 남기는 끝 글자 수

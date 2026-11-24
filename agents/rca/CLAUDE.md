@@ -32,7 +32,7 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
   pipeline.py    collect → infer → plan → gate → dry-run → (RCA_EXECUTE=1 + dry-run ok True 면 execute) → metric.start_verification, incident 에 기록
                  검증 outcome −1 이면 server 가 actions[0].rollback_command 를 돌려 rolled_back (SPEC 8절)
                  타이머: escalated 닫기(마지막 카드 + escalated_close_s) · L1 diagnosing 만료(opened_at + diagnosing_close_s → expired) · 검증 대기 · 승인 대기
-  llm.py         LLM 자리 (httpx 직접 호출, 새 라이브러리 없음). 환경변수 RCA_LLM_PROVIDER anthropic|openai|none(기본) · RCA_LLM_API_KEY · RCA_LLM_MODEL · RCA_LLM_TIMEOUT_S(15)
+  llm.py         LLM 자리 (httpx 직접 호출, 새 라이브러리 없음). 환경변수 RCA_LLM_PROVIDER anthropic|openai|none(기본) · RCA_LLM_API_KEY · RCA_LLM_MODEL · RCA_LLM_TIMEOUT_S(30)
                  ask() 위에 pick_cause(규칙 동점 후보 안에서만, 밖이면 None) · explain(원인·조치 설명, pipeline 이 create_task 로 뒤에서, task 는 incident.llm_task) · report(닫힌 뒤 markdown, get_incident.report 만 — server._finish 가 explain 을 최대 REPORT_WAIT_EXPLAIN_S=20초 기다린 뒤)
                  max_tokens 는 기능별 MAX_TOKENS {pick_cause 512, explain 2048, report 2048}. 잘리면(stop_reason max_tokens) "llm 응답 잘림" 로그 + JSON 기능은 None
                  실패·타임아웃·키 없음 → None + "llm 확인 불가" 한 줄, 예외는 밖으로 안 나감. incident.llm {provider, model, picked, reason, cause_reason, action_reason}
