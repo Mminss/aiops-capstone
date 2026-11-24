@@ -65,3 +65,8 @@ LOG_FIXED_PREDICTION=ts-order-service:15:0.82 .venv/bin/python -m log_agent.serv
 ```
 
 실환경은 `METRIC_SOURCE=prometheus PROMETHEUS_URL=…`, `LOG_SOURCE=loki LOKI_URL=…`. 나머지 환경 변수는 각 `server.py` 맨 위 설명 참고.
+
+실환경 예측:
+- Metric 은 `METRIC_MODEL=<경로>/metric_worker01_patchtst.pt` (모델 파일은 저장소에 없음), `METRIC_FIXED_PREDICTION` 은 쓰지 않는다.
+- Log 는 `LOG_MODEL` · `LOG_FIXED_PREDICTION` 둘 다 비워 예측 카드를 끈다 (탐지 카드·조회 도구만).
+  CNN 은 worker01 데이터에서 장애 전 신호를 못 찾아 (정답 기준 2가지 모두 PR-AUC ≈ 양성 비율, 정상 run 오경보) 운영에 넣지 않는다. 재현: `ml/train_log_cnn.py`.

@@ -1,0 +1,25 @@
+# Chaos Mesh 2.8.7 (chart chaos-mesh/chaos-mesh 2.8.7) — 우리 kind 클러스터(aiops-mins) 에만 설치. 아직 설치 안 함 (확인 후).
+#   helm repo add chaos-mesh https://charts.chaos-mesh.org
+#   helm upgrade --install chaos-mesh chaos-mesh/chaos-mesh --version 2.8.7 -n chaos-mesh --create-namespace \
+#     --kube-context kind-aiops-mins -f ~/mins/aiops-infra/gen/chaos-mesh.values.yaml
+#   kubectl annotate ns train-ticket chaos-mesh.org/inject=enabled   # 이 표시가 있는 namespace 에서만 장애 주입 가능
+#
+# 주의: chaos-daemon 은 privileged 컨테이너이고, kind 노드 컨테이너(aiops-mins-worker) 안의 /run, /sys, /lib/modules 를 마운트한다.
+# kind 노드 자체가 privileged docker 컨테이너라서 이론상 호스트까지 닿을 수 있는 권한이다. 그래서
+#   - chaos-daemon 은 앱 노드(role=app) 1개에만,
+#   - 주입 대상 namespace 는 train-ticket 만(enableFilterNamespace),
+#   - dashboard·DNS 서버는 끔.
+timezone: "Asia/Seoul"
+controllerManager:
+  replicaCount: 1
+  nodeSelector: {role: monitoring}
+  enableFilterNamespace: true
+  leaderElection: {enabled: false}
+chaosDaemon:
+  runtime: containerd
+  socketPath: /run/containerd/containerd.sock
+  nodeSelector: {role: app}
+dashboard:
+  create: false
+dnsServer:
+  create: false

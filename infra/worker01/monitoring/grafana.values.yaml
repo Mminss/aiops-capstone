@@ -1,0 +1,13 @@
+# grafana/grafana 10.5.15 (Grafana 12.3.1) - 눈으로 확인용, 대시보드 없음
+nodeSelector: {role: monitoring}
+service: {type: ClusterIP}
+persistence: {enabled: false}
+resources: {requests: {memory: 128Mi}, limits: {memory: 512Mi}}
+testFramework: {enabled: false}
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      - {name: Prometheus, type: prometheus, uid: prom, access: proxy, url: "http://prometheus-server.monitoring.svc.cluster.local", isDefault: true}
+      - {name: Loki, type: loki, uid: loki, access: proxy, url: "http://loki.monitoring.svc.cluster.local:3100"}
+      - {name: Tempo, type: tempo, uid: tempo, access: proxy, url: "http://tempo.monitoring.svc.cluster.local:3200"}

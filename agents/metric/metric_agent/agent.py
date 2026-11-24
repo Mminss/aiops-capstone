@@ -42,6 +42,7 @@ class Prediction:
     horizon_min: int
     probability: float
     model_ver: str = "fixed-v0"
+    metric: str = "p99_ms"          # 기준을 넘을 것으로 본 지표 (p99_ms · mem_mib)
 
 
 class FixedPredictor:
@@ -164,7 +165,12 @@ class MetricAgent:
         at = self.clock()
         floor = self.policy["send_floor"]["metric_prediction"]
         cards = []
-        preds = [p for p in await self.predictor.predict(service, at) if p.probability >= floor]
+        preds = []
+        for p in await self.predictor.predict(service, at):
+            # 하한 아래도 남긴다: 평소 모델이 도는지 로그로 확인 (서비스·지표마다 1분에 한 줄)
+            log.info("예측 %s %s %d분 확률 %.3f (하한 %.2f) %s", service, p.metric, p.horizon_min, p.probability, floor, p.model_ver)
+            if p.probability >= floor:
+                preds.append(p)
         if not preds:
             return cards
         burn = await self.burn_rate(service, at)
@@ -172,7 +178,7 @@ class MetricAgent:
         for p in preds:
             card = make_card(
                 msg_id=self.ids.msg_id(service, at), type="prediction", source="metric", service=service,
-                observed_at=at, basis="pattern", burn_rate=burn, context={"model_ver": p.model_ver},
+                observed_at=at, basis="pattern", burn_rate=burn, context={"model_ver": p.model_ver, "metric": p.metric},
                 evidence=ev, horizon_min=p.horizon_min, probability=p.probability,
             )
             await self.rca.report_evidence(card)

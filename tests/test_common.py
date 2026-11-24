@@ -89,3 +89,13 @@ def test_tool_timeout_is_capped_at_10s():
     from aiops_common.rca_client import RcaClient
     assert RcaClient(None).timeouts_s["report_evidence"] == 1
     assert RcaClient(None, timeouts_s={"report_evidence": 30}).timeouts_s["report_evidence"] == 30  # 실제 호출은 10초로 자름
+
+
+async def test_report_evidence_logs_one_line_per_card(rca, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="aiops_common.rca_client")
+    card = make_card(msg_id="met-x", type="prediction", source="metric", service="ts-order-service",
+                     observed_at=T0, basis="pattern", horizon_min=15, probability=0.7, context={"metric": "mem_mib"})
+    await rca.report_evidence(card)
+    (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("카드")]
+    assert "metric prediction ts-order-service msg_id=met-x horizon=15 prob=0.7 metric=mem_mib" in line

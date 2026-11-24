@@ -1,0 +1,5 @@
+# grafana/promtail 6.17.1 (Promtail 3.5.1) - DaemonSet (앱·모니터링 노드)
+config:
+  clients:
+    - url: http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push
+resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}

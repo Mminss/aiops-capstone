@@ -1,0 +1,59 @@
+# open-telemetry/opentelemetry-collector 0.178.2
+mode: deployment
+replicaCount: 1
+image:
+  repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
+nodeSelector: {role: monitoring}
+resources: {requests: {cpu: 200m, memory: 256Mi}, limits: {memory: 1Gi}}
+service:
+  type: ClusterIP
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8889"
+ports:
+  jaeger-compact: {enabled: false}
+  jaeger-thrift: {enabled: false}
+  jaeger-grpc: {enabled: false}
+  zipkin: {enabled: false}
+  prom-export:
+    enabled: true
+    containerPort: 8889
+    servicePort: 8889
+    protocol: TCP
+config:
+  receivers:
+    jaeger: null
+    zipkin: null
+    prometheus: null
+    otlp:
+      protocols:
+        grpc: {endpoint: "0.0.0.0:4317"}
+        http: {endpoint: "0.0.0.0:4318"}
+  processors:
+    memory_limiter: {check_interval: 1s, limit_percentage: 80, spike_limit_percentage: 25}
+    batch: {}
+    # 지표 라벨 폭발 방지: 리소스 속성은 서비스·파드·네임스페이스만 남김
+    transform/keep:
+      metric_statements:
+        - context: resource
+          statements:
+            - keep_keys(attributes, ["service.name", "k8s.pod.name", "k8s.namespace.name"])
+  exporters:
+    debug: null
+    prometheus:
+      endpoint: "0.0.0.0:8889"
+      resource_to_telemetry_conversion: {enabled: true}
+    otlp/tempo:
+      endpoint: "tempo.monitoring.svc.cluster.local:4317"
+      tls: {insecure: true}
+  service:
+    pipelines:
+      logs: null
+      traces:
+        receivers: [otlp]
+        processors: [memory_limiter, batch]
+        exporters: [otlp/tempo]
+      metrics:
+        receivers: [otlp]
+        processors: [memory_limiter, transform/keep, batch]
+        exporters: [prometheus]
