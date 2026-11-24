@@ -318,7 +318,7 @@ LLM 은 그 결정을 바꾸지 못한다. 하는 일은 세 가지:
 | `report` | 장애가 닫힌 뒤 (`store_evaluation` 다음) | `get_incident` 응답 그대로 | `report`: markdown 500자 안팎 — 요약 / 타임라인 / 원인과 증거 / 조치와 게이트 판정 / 결과 / 다음에 할 것 | `report` null |
 
 - 후보 밖 이름·JSON 아님·빈 응답은 전부 "확인 불가"(None) 로 보고 규칙만으로 간다. 로그 `[rca] llm 확인 불가 (이유)` 한 줄.
-- 설정은 환경변수만: `RCA_LLM_PROVIDER`(anthropic | openai | none, 기본 none) · `RCA_LLM_API_KEY` · `RCA_LLM_MODEL`(기본 anthropic `claude-sonnet-4-5`, openai `gpt-4o-mini`) · `RCA_LLM_TIMEOUT_S`(기본 15).
+- 설정은 환경변수만: `RCA_LLM_PROVIDER`(anthropic | openai | none, 기본 none) · `RCA_LLM_API_KEY` · `RCA_LLM_MODEL`(기본 anthropic `claude-sonnet-5-5`, openai `gpt-4o-mini`) · `RCA_LLM_TIMEOUT_S`(기본 15).
   provider none 이거나 키가 없으면 **호출 자체가 없다** — `llm`·`report` 는 null 이고 나머지 동작은 LLM 이 없을 때와 같다.
 - 호출은 httpx 로 messages API 직접 (anthropic `/v1/messages`, openai `/v1/chat/completions`). 프롬프트는 `rca/prompts/*.md`.
 - Knowledge 로 가는 `store_evaluation` 에는 `llm`·`report` 를 넣지 않는다 (3절 입력 그대로).

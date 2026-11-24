@@ -32,7 +32,7 @@ pytest                               # 서버 없이 도구 함수 직접 검증
 | `RCA_APPROVAL_MODE` | policy.yaml `approval.mode` (recommend) | `recommend` 추천만 기록 + auto 즉시 · `wait` 첫 require_approval 에서 승인 대기 |
 | `RCA_LLM_PROVIDER` | `none` | `anthropic` · `openai` · `none`. none 이면 LLM 호출 자체가 없다 (규칙만, 지금과 같은 동작) |
 | `RCA_LLM_API_KEY` | 없음 | provider 의 키. 없으면 provider 가 있어도 "llm 확인 불가" |
-| `RCA_LLM_MODEL` | anthropic `claude-sonnet-4-5` · openai `gpt-4o-mini` | 모델 이름 |
+| `RCA_LLM_MODEL` | anthropic `claude-sonnet-5-5` · openai `gpt-4o-mini` | 모델 이름 |
 | `RCA_LLM_TIMEOUT_S` | `15` | LLM 호출 하나의 타임아웃 (초) |
 
 LLM 은 규칙의 보조만 한다 (SPEC 10절): 규칙이 동점으로 못 가른 원인 후보 **안에서** 하나 고르기(`cause_reason: "LLM 선택: …"`) · 게이트 뒤 원인·조치 설명(뒤에서,

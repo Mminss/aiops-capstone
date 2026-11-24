@@ -132,7 +132,7 @@ def test_default_settings_are_none_and_disabled():
 def test_settings_defaults_per_provider(monkeypatch):
     monkeypatch.setenv("RCA_LLM_PROVIDER", "anthropic")
     monkeypatch.setenv("RCA_LLM_API_KEY", "k")
-    assert llm.settings().model == "claude-sonnet-4-5" and llm.settings().enabled
+    assert llm.settings().model == "claude-sonnet-5-5" and llm.settings().enabled
     monkeypatch.setenv("RCA_LLM_PROVIDER", "openai")
     monkeypatch.setenv("RCA_LLM_TIMEOUT_S", "3.5")
     assert llm.settings().model == "gpt-4o-mini" and llm.settings().timeout_s == 3.5
@@ -160,7 +160,7 @@ def test_ask_anthropic_request_shape(monkeypatch):
     assert json.loads(text) == PICK
     req, body = fake.requests[0]
     assert str(req.url) == llm.ANTHROPIC_URL and req.headers["x-api-key"] == "test-key" and req.headers["anthropic-version"]
-    assert body == {"model": "claude-sonnet-4-5", "max_tokens": llm.MAX_TOKENS, "system": "SYS",
+    assert body == {"model": "claude-sonnet-5-5", "max_tokens": llm.MAX_TOKENS, "system": "SYS",
                     "messages": [{"role": "user", "content": "후보 중 하나를 골라"}]}
 
 
@@ -220,7 +220,7 @@ def test_pick_cause_fills_cause_and_llm_record(monkeypatch, capsys):
     inc = run(incident(tie_card()))
     assert inc.cause == "memory_leak" and inc.confidence == 0.8 and inc.cause_reason == f"LLM 선택: {PICK['reason']}"
     assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3"
-    assert inc.llm == {"provider": "anthropic", "model": "claude-sonnet-4-5", "picked": "memory_leak", "reason": PICK["reason"],
+    assert inc.llm == {"provider": "anthropic", "model": "claude-sonnet-5-5", "picked": "memory_leak", "reason": PICK["reason"],
                        **EXPLAIN}
     assert fake.features() == ["pick_cause", "explain"]
     _, body = fake.requests[0]
@@ -266,7 +266,7 @@ def test_pick_cause_not_called_when_rules_decide(monkeypatch):
     fake_agents(monkeypatch)
     inc = run(incident(log_prediction(), metric_prediction()))           # 규칙만으로 memory_leak
     assert inc.cause == "memory_leak" and inc.cause_reason is None
-    assert fake.features() == ["explain"] and inc.llm == {"provider": "anthropic", "model": "claude-sonnet-4-5", **EXPLAIN}
+    assert fake.features() == ["explain"] and inc.llm == {"provider": "anthropic", "model": "claude-sonnet-5-5", **EXPLAIN}
 
 
 def test_explain_in_wait_mode_runs_at_approval_and_after(monkeypatch, wait_mode):

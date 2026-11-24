@@ -4,7 +4,7 @@
     설정 (환경변수, .env.example):
       RCA_LLM_PROVIDER   anthropic | openai | none (기본 none)
       RCA_LLM_API_KEY    키. 없으면 provider 가 있어도 "확인 불가"
-      RCA_LLM_MODEL      기본 anthropic=claude-sonnet-4-5, openai=gpt-4o-mini
+      RCA_LLM_MODEL      기본 anthropic=claude-sonnet-5-5, openai=gpt-4o-mini
       RCA_LLM_TIMEOUT_S  기본 15
 
     text = await llm.ask(system, user)                      # str | None. 새 라이브러리 없이 httpx 로 messages API 직접 호출
@@ -29,7 +29,7 @@ from rca.cause import RULES_PATH
 from rca.logline import say
 
 PROVIDERS = ("anthropic", "openai", "none")
-DEFAULT_MODEL = {"anthropic": "claude-sonnet-4-5", "openai": "gpt-4o-mini"}
+DEFAULT_MODEL = {"anthropic": "claude-sonnet-5-5", "openai": "gpt-4o-mini"}
 DEFAULT_TIMEOUT_S = 15.0
 MAX_TOKENS = 1024
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"

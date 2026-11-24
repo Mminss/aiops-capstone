@@ -687,7 +687,7 @@ outcome 0이면 이득 항 0, −1이면 −1 고정. `store_evaluation actions[
 
 ### 시킨 것
 RCA 에 LLM 자리를 넣되 **키 없으면 지금과 100% 같은 동작**. 새 라이브러리 없이 httpx 로 messages API 직접 호출.
-1. `rca/llm.py`: 환경변수 `RCA_LLM_PROVIDER`(anthropic | openai | none, 기본 none) · `RCA_LLM_API_KEY` · `RCA_LLM_MODEL`(기본 claude-sonnet-4-5 / gpt-4o-mini) · `RCA_LLM_TIMEOUT_S`(15).
+1. `rca/llm.py`: 환경변수 `RCA_LLM_PROVIDER`(anthropic | openai | none, 기본 none) · `RCA_LLM_API_KEY` · `RCA_LLM_MODEL`(기본 claude-sonnet-5-5 / gpt-4o-mini) · `RCA_LLM_TIMEOUT_S`(15).
    `ask(system, user) → str | None` 위에 `pick_cause`(후보 안에서만, 밖이면 None) · `explain`(cause_reason·action_reason 각 2~3문장) · `report`(markdown 500자 안팎).
    실패·타임아웃·provider none → None + `say("llm 확인 불가 (이유)")` 한 줄, 예외는 밖으로 안 나감. 프롬프트는 `rca/prompts/*.md`.
 2. 연결: `pipeline.run` 에서 `cause.infer` 가 "원인 불명"(동점) + 후보 2개 이상일 때만 `pick_cause`, 고른 후보 confidence ≥ `min_to_act` 면 cause 로 (`cause_reason "LLM 선택: …"`, `inc.llm`).
@@ -725,12 +725,12 @@ RCA 에 LLM 자리를 넣되 **키 없으면 지금과 100% 같은 동작**. 새
 | explain | `pipeline._explain_later(inc)`: enabled 이고 루프 안이면 `create_task(_explain)` 을 `pipeline._bg` 에 (GC 방지). `_act`(조치 기록 직후) 와 `_await_approval`(승인 대기 시작) 두 자리. 결과는 `inc.llm = {provider, model, **기존, cause_reason, action_reason}`. 테스트는 `gather(*pipeline._bg)` 로 기다린다 |
 | report | `server._finish` 끝에 `if llm.enabled(): rep = await llm.report(inc.view()); if rep: inc.report = rep`. `evaluation_payload` 는 손대지 않음 |
 | incident | `Incident.llm: dict | None` · `report: str | None`, `view()` 에 둘 추가. `run()` 시작에서 `inc.llm = None` (다른 상태들과 같이 리셋). `report` 는 닫힐 때만 쓰니 리셋 안 함 |
-| 서버 로그 | `python -m rca.server` 시작 줄에 `[rca] LLM: anthropic claude-sonnet-4-5 …` 또는 `[rca] LLM: 없음 (… 규칙만)` 한 줄 |
+| 서버 로그 | `python -m rca.server` 시작 줄에 `[rca] LLM: anthropic claude-sonnet-5-5 …` 또는 `[rca] LLM: 없음 (… 규칙만)` 한 줄 |
 | 테스트 | `tests/test_llm.py` 22개. `Fake(provider, answers, fail)` 가 요청을 기록하고 user 메시지 끝 문장으로 기능(pick_cause / explain / report)을 알아내 답한다. 동점은 `quiet_agents`(에이전트가 응답은 하되 증거 없음 — silent 감점 없이 카드 증거만, get_series 는 fixture 시계열로 게이트 2 통과) + `tie_card()` |
 
 ### 남은 것
 - 실제 키로 한 번 돌려 보는 것은 안 했다 (MockTransport 만). 돌릴 때는 `RCA_LLM_PROVIDER=anthropic RCA_LLM_API_KEY=… python -m rca.server` 뒤 대본 → `get_incident.llm`·`report` 확인.
-- `claude-sonnet-4-5` 는 시킨 기본값. 더 새 모델을 쓰려면 `RCA_LLM_MODEL` 로.
+- anthropic 기본 모델은 `claude-sonnet-5-5` (처음 `claude-sonnet-5-5` 로 넣었다가 같은 날 바꿈). 다른 모델은 `RCA_LLM_MODEL` 로.
 - 이 브랜치의 `say` 는 llm.py 안의 `print("[rca] …")` — `rca/integration-prep` 의 `logline.say`(시각 접두) 가 합쳐지면 그것으로 바꾼다.
 - explain 은 wait 모드에서 승인 대기 시작·실행 두 번 불린다 (뒤에 것이 덮어씀). 비용이 걸리면 한 번으로.
 - `report` 는 `get_incident` 에만. Knowledge 가 받을지(봉투 필드 추가)는 팀 합의 뒤.
