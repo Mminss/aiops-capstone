@@ -13,7 +13,7 @@
 가중치 탐색 규칙 (미리 고정):
   - 사례 가중치와 런북 가중치는 따로 찾는다 (사례 먼저 고정 → 그 사례 1위 원인으로 런북 원인 가점).
   - 사례: Top-1 → Recall@3 순으로 높은 것. 런북: Recall@1 → MRR 순으로 높은 것.
-  - 그래도 같으면 지금 기본값(Weights())에 가까운 조합 → 가중치 합이 작은 조합.
+  - 그래도 같으면 시작값(weights.INITIAL, 탐색 전에 손으로 정한 값)에 가까운 조합 → 가중치 합이 작은 조합.
   - 항목마다 후보 3~4개 (16문항에 촘촘히 찾으면 과적합).
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ from .embedding import Embedder, build_embedder
 from .hybrid import RUNBOOK_POOL, RUNBOOK_TYPES, Candidate, HybridRetriever
 from .store import KnowledgeStore
 from .vectors import DocIndex
-from .weights import Weights
+from .weights import INITIAL, Weights
 
 EVAL_DIR = Path(__file__).resolve().parents[1] / "eval"
 QUESTIONS = EVAL_DIR / "questions.json"
@@ -166,8 +166,8 @@ class Evaluator:
 # ---------- 가중치 탐색 ----------
 
 def distance(weights: Weights, keys: list[str]) -> float:
-    """기본값에서 얼마나 떨어졌나 (항목마다 비율). 동률 깨기용."""
-    base = Weights()
+    """시작값에서 얼마나 떨어졌나 (항목마다 비율). 동률 깨기용."""
+    base = INITIAL
     return sum(abs(getattr(weights, k) - getattr(base, k)) / getattr(base, k) for k in keys)
 
 
@@ -185,7 +185,7 @@ def tune(ev: Evaluator, prepared: list[Prepared]) -> tuple[Weights, dict[str, An
         m = case_metrics(ev.cases(prepared, w), questions)
         return (m["top1"].hit, m["recall3"].hit, -distance(w, case_keys), -sum(getattr(w, k) for k in case_keys))
 
-    case_ranked = sorted(grid(Weights(), CASE_GRID), key=case_key, reverse=True)
+    case_ranked = sorted(grid(INITIAL, CASE_GRID), key=case_key, reverse=True)
     best_case = case_ranked[0]
 
     def rb_key(w: Weights):
@@ -195,10 +195,10 @@ def tune(ev: Evaluator, prepared: list[Prepared]) -> tuple[Weights, dict[str, An
     rb_ranked = sorted(grid(best_case, RUNBOOK_GRID), key=rb_key, reverse=True)
     best = rb_ranked[0]
     why = {
-        "case": {"grid": CASE_GRID, "tried": len(case_ranked), "order": "top1 → recall3 → 기본값과 가까움 → 합이 작음",
+        "case": {"grid": CASE_GRID, "tried": len(case_ranked), "order": "top1 → recall3 → 시작값과 가까움 → 합이 작음",
                  "top": [{k: getattr(w, k) for k in case_keys} | {"top1": case_key(w)[0], "recall3": case_key(w)[1]}
                          for w in case_ranked[:5]]},
-        "runbook": {"grid": RUNBOOK_GRID, "tried": len(rb_ranked), "order": "recall1 → mrr → 기본값과 가까움 → 합이 작음",
+        "runbook": {"grid": RUNBOOK_GRID, "tried": len(rb_ranked), "order": "recall1 → mrr → 시작값과 가까움 → 합이 작음",
                     "top": [{k: getattr(w, k) for k in rb_keys} | {"recall1": rb_key(w)[0], "mrr": rb_key(w)[1]}
                             for w in rb_ranked[:5]]},
     }
@@ -314,12 +314,12 @@ def main(argv: list[str] | None = None) -> None:
     weights = load_weights(args.weights) if args.weights else Weights()
     why = None
     if args.tune:
-        initial = report(ev, prepared, weights)
+        initial = report(ev, prepared, INITIAL)
         weights, why = tune(ev, prepared)
         args.out_weights.parent.mkdir(parents=True, exist_ok=True)
         args.out_weights.write_text(json.dumps({
             "weights": asdict(weights), "chosen_on": "dev", "date": date.today().isoformat(), "model": embedder.name,
-            "initial_weights": asdict(Weights()), "initial_dev": jsonable({k: initial[k] for k in ("cases", "runbooks")}),
+            "initial_weights": asdict(INITIAL), "initial_dev": jsonable({k: initial[k] for k in ("cases", "runbooks")}),
             "search": why,
         }, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         print(f"가중치 저장: {args.out_weights}")

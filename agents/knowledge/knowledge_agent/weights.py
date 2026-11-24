@@ -14,3 +14,8 @@ class Weights:
     cause_boost: float = 0.15      # 런북: 조각의 원인이 query 원인·1위 validated 사례 원인과 겹칠 때
     action_boost: float = 0.2      # 런북: 조각의 조치가 query 가 말한 조치와 겹칠 때
     runbook_min: float = 0.45      # 런북: 이 아래는 관련 없는 조각으로 보고 내지 않는다
+
+
+# 탐색 전에 손으로 정한 시작값. 탐색의 출발점·동률 기준·weights.json 의 initial_weights 에 쓴다.
+# Weights() 기본값은 탐색 결과로 바뀌므로 따로 고정해 둔다 (기본값을 기준으로 삼으면 다시 돌릴 때 이전 결과에 끌려간다).
+INITIAL = Weights(case_similarity=8.0, case_min=0.5, keyword=0.5, cause_boost=0.15, action_boost=0.2, runbook_min=0.45)

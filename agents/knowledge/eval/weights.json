@@ -13,7 +13,7 @@
  "initial_weights": {
   "case_similarity": 8.0,
   "case_min": 0.5,
-  "keyword": 1.0,
+  "keyword": 0.5,
   "cause_boost": 0.15,
   "action_boost": 0.2,
   "runbook_min": 0.45
@@ -66,16 +66,16 @@
    },
    "hybrid": {
     "recall1": {
-     "hit": 12,
+     "hit": 11,
      "total": 16,
-     "rate": 0.75
+     "rate": 0.6875
     },
     "recall3": {
-     "hit": 16,
+     "hit": 15,
      "total": 16,
-     "rate": 1.0
+     "rate": 0.9375
     },
-    "mrr": 0.875,
+    "mrr": 0.8281,
     "action1": {
      "hit": 1,
      "total": 1,
@@ -100,7 +100,7 @@
     ]
    },
    "tried": 12,
-   "order": "top1 → recall3 → 기본값과 가까움 → 합이 작음",
+   "order": "top1 → recall3 → 시작값과 가까움 → 합이 작음",
    "top": [
     {
      "case_similarity": 8.0,
@@ -159,7 +159,7 @@
     ]
    },
    "tried": 108,
-   "order": "recall1 → mrr → 기본값과 가까움 → 합이 작음",
+   "order": "recall1 → mrr → 시작값과 가까움 → 합이 작음",
    "top": [
     {
      "keyword": 1.0,
@@ -188,7 +188,7 @@
     {
      "keyword": 1.0,
      "cause_boost": 0.15,
-     "action_boost": 0.3,
+     "action_boost": 0.1,
      "runbook_min": 0.45,
      "recall1": 12,
      "mrr": 0.875
@@ -196,7 +196,7 @@
     {
      "keyword": 1.0,
      "cause_boost": 0.15,
-     "action_boost": 0.1,
+     "action_boost": 0.3,
      "runbook_min": 0.45,
      "recall1": 12,
      "mrr": 0.875
