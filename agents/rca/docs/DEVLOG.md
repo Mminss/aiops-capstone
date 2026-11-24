@@ -730,7 +730,7 @@ RCA 에 LLM 자리를 넣되 **키 없으면 지금과 100% 같은 동작**. 새
 
 ### 남은 것
 - 실제 키로 한 번 돌려 보는 것은 안 했다 (MockTransport 만). 돌릴 때는 `RCA_LLM_PROVIDER=anthropic RCA_LLM_API_KEY=… python -m rca.server` 뒤 대본 → `get_incident.llm`·`report` 확인.
-- anthropic 기본 모델은 `claude-sonnet-5-5` (처음 `claude-sonnet-5-5` 로 넣었다가 같은 날 바꿈). 다른 모델은 `RCA_LLM_MODEL` 로.
+- anthropic 기본 모델은 `claude-sonnet-5-5` (처음 `claude-sonnet-4-5` 로 넣었다가 같은 날 5-5 로 바꿈). 다른 모델은 `RCA_LLM_MODEL` 로.
 - 이 브랜치의 `say` 는 llm.py 안의 `print("[rca] …")` — `rca/integration-prep` 의 `logline.say`(시각 접두) 가 합쳐지면 그것으로 바꾼다.
 - explain 은 wait 모드에서 승인 대기 시작·실행 두 번 불린다 (뒤에 것이 덮어씀). 비용이 걸리면 한 번으로.
 - `report` 는 `get_incident` 에만. Knowledge 가 받을지(봉투 필드 추가)는 팀 합의 뒤.
