@@ -112,6 +112,40 @@
   "cause_only": [],
   "neither": []
  },
+ "context": {
+  "cause": {
+   "search": {
+    "hit": 16,
+    "total": 16,
+    "rate": 1.0
+   },
+   "context": {
+    "hit": 16,
+    "total": 16,
+    "rate": 1.0
+   }
+  },
+  "doc": {
+   "search": {
+    "hit": 16,
+    "total": 16,
+    "rate": 1.0
+   },
+   "context": {
+    "hit": 16,
+    "total": 16,
+    "rate": 1.0
+   }
+  },
+  "lost": [],
+  "dropped_items": 0,
+  "budget": 3000,
+  "tokens": {
+   "mean": 405,
+   "max": 532,
+   "over_budget": 0
+  }
+ },
  "failures": [
   {
    "id": "Q01",

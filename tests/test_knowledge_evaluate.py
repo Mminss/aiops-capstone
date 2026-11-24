@@ -74,6 +74,9 @@ def test_cli_writes_results_with_counts(tmp_path):
     cross = json.loads((tmp_path / "results_test.json").read_text())["cause_vs_doc"]
     assert sorted(sum(cross.values(), [])) == sorted(q["id"] for q in load_questions(QUESTIONS, "test"))
     assert "원인 정확도와 문서 적중" in text
+    context = json.loads((tmp_path / "results_test.json").read_text())["context"]
+    assert context["cause"]["context"]["total"] == 16 and context["tokens"]["over_budget"] == 0
+    assert "Context Builder (LLM 입력" in text
 
 
 def test_code_defaults_match_selected_weights():

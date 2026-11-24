@@ -42,6 +42,7 @@ from .hybrid import RUNBOOK_POOL, RUNBOOK_TYPES, Candidate, HybridRetriever
 from .store import KnowledgeStore
 from .vectors import DocIndex
 from .query import ParsedQuery, parse
+from .context_builder import BUDGET_TOKENS, build_context
 from .weights import INITIAL, Weights
 
 EVAL_DIR = Path(__file__).resolve().parents[1] / "eval"
@@ -215,6 +216,43 @@ def tune(ev: Evaluator, prepared: list[Prepared]) -> tuple[Weights, dict[str, An
     return best, why
 
 
+# ---------- Context Builder (9단계) ----------
+
+def context_metrics(ev: Evaluator, questions: list[dict], weights: Weights) -> dict[str, Any]:
+    """실제 search_cases 카드 → build_context 를 질문마다 돌려, LLM 입력에 정답이 남는지와 크기를 잰다.
+
+    검색 응답(사례 3건 · 런북 2개)에 있던 정답이 Context 에서 빠지면 "잃은 정답"으로 센다.
+    """
+    ev.agent.weights = weights
+    search_cause = context_cause = search_doc = context_doc = 0
+    tokens, lost, dropped = [], [], 0
+    for q in questions:
+        card = ev.agent.search_cases(q["service"], q["query"], version=q.get("version"),
+                                     config_version=q.get("config_version"))
+        ctx = build_context(card, q["query"], version=q.get("version"), config_version=q.get("config_version"))
+        want_causes, want_docs = set(q["expected_causes"]), set(q["expected_doc_ids"])
+        in_search = (bool({e["data"]["cause"] for e in card["evidence"]} & want_causes),
+                     bool({c["doc_id"] for c in card["context"]["runbooks"]} & want_docs))
+        in_context = (bool({c for i in ctx.items if i.kind == "case" for c in i.causes} & want_causes),
+                      bool({s.split("#")[0] for i in ctx.items if i.kind == "runbook" for s in i.sources} & want_docs))
+        search_cause += in_search[0]
+        search_doc += in_search[1]
+        context_cause += in_context[0]
+        context_doc += in_context[1]
+        if in_search[0] > in_context[0] or in_search[1] > in_context[1]:
+            lost.append(q["id"])
+        tokens.append(ctx.tokens)
+        dropped += len(ctx.dropped)
+    n = len(questions)
+    return {
+        "cause": {"search": Score(search_cause, n), "context": Score(context_cause, n)},
+        "doc": {"search": Score(search_doc, n), "context": Score(context_doc, n)},
+        "lost": lost, "dropped_items": dropped, "budget": BUDGET_TOKENS,
+        "tokens": {"mean": round(sum(tokens) / n) if n else 0, "max": max(tokens, default=0),
+                   "over_budget": sum(t > BUDGET_TOKENS for t in tokens)},
+    }
+
+
 # ---------- 보고 ----------
 
 def report(ev: Evaluator, prepared: list[Prepared], weights: Weights) -> dict[str, Any]:
@@ -248,6 +286,7 @@ def report(ev: Evaluator, prepared: list[Prepared], weights: Weights) -> dict[st
         "runbooks": {"vector": runbook_metrics(vector_rb, questions), "hybrid": runbook_metrics(hybrid_rb, questions)},
         "by_service_relation": by_relation,
         "cause_vs_doc": cross,
+        "context": context_metrics(ev, questions, weights),
         "failures": failures,
     }
 
@@ -273,6 +312,15 @@ def to_markdown(split: str, result: dict[str, Any], weights: Weights, model: str
           f"| {', '.join(result['cause_vs_doc'][key]) or '-'} |"
           for key, cause, doc in (("both", "맞음", "맞음"), ("doc_only", "틀림", "맞음"),
                                   ("cause_only", "맞음", "틀림"), ("neither", "틀림", "틀림"))], "",
+        "## Context Builder (LLM 입력, 9단계)", "",
+        "실제 search_cases 응답(사례 3건 · 런북 2개)을 build_context 로 정리했을 때 정답이 남는지와 크기.", "",
+        "| | 검색 응답 | LLM 입력 |", "|---|---|---|",
+        f"| 정답 원인 사례 포함 | {result['context']['cause']['search']} | {result['context']['cause']['context']} |",
+        f"| 정답 런북 문서 포함 | {result['context']['doc']['search']} | {result['context']['doc']['context']} |", "",
+        f"- 정리하면서 잃은 정답: {', '.join(result['context']['lost']) or '없음'}",
+        f"- 토큰(어림값): 평균 {result['context']['tokens']['mean']} · 최대 {result['context']['tokens']['max']}"
+        f" (예산 {result['context']['budget']}, 넘은 문항 {result['context']['tokens']['over_budget']})",
+        f"- 예산 · 개수 상한으로 뺀 항목: {result['context']['dropped_items']}개", "",
         "## 서비스 조건별 사례 Top-1", "",
         "| 조건 | 구조화 | 하이브리드 |", "|---|---|---|",
         *[f"| {k} | {v['structured_top1']} | {v['hybrid_top1']} |" for k, v in result["by_service_relation"].items()], "",

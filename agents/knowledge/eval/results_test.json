@@ -114,6 +114,40 @@
    "Q32"
   ]
  },
+ "context": {
+  "cause": {
+   "search": {
+    "hit": 16,
+    "total": 16,
+    "rate": 1.0
+   },
+   "context": {
+    "hit": 16,
+    "total": 16,
+    "rate": 1.0
+   }
+  },
+  "doc": {
+   "search": {
+    "hit": 14,
+    "total": 16,
+    "rate": 0.875
+   },
+   "context": {
+    "hit": 14,
+    "total": 16,
+    "rate": 0.875
+   }
+  },
+  "lost": [],
+  "dropped_items": 0,
+  "budget": 3000,
+  "tokens": {
+   "mean": 409,
+   "max": 500,
+   "over_budget": 0
+  }
+ },
  "failures": [
   {
    "id": "Q02",

@@ -115,6 +115,40 @@
    "R20"
   ]
  },
+ "context": {
+  "cause": {
+   "search": {
+    "hit": 15,
+    "total": 16,
+    "rate": 0.9375
+   },
+   "context": {
+    "hit": 15,
+    "total": 16,
+    "rate": 0.9375
+   }
+  },
+  "doc": {
+   "search": {
+    "hit": 13,
+    "total": 16,
+    "rate": 0.8125
+   },
+   "context": {
+    "hit": 13,
+    "total": 16,
+    "rate": 0.8125
+   }
+  },
+  "lost": [],
+  "dropped_items": 0,
+  "budget": 3000,
+  "tokens": {
+   "mean": 439,
+   "max": 499,
+   "over_budget": 0
+  }
+ },
  "failures": [
   {
    "id": "R03",
