@@ -1,0 +1,207 @@
+{
+ "weights": {
+  "case_similarity": 8.0,
+  "case_min": 0.5,
+  "keyword": 1.0,
+  "cause_boost": 0.15,
+  "action_boost": 0.2,
+  "runbook_min": 0.45
+ },
+ "chosen_on": "dev",
+ "date": "2026-11-24",
+ "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+ "initial_weights": {
+  "case_similarity": 8.0,
+  "case_min": 0.5,
+  "keyword": 1.0,
+  "cause_boost": 0.15,
+  "action_boost": 0.2,
+  "runbook_min": 0.45
+ },
+ "initial_dev": {
+  "cases": {
+   "structured": {
+    "top1": {
+     "hit": 13,
+     "total": 16,
+     "rate": 0.8125
+    },
+    "recall3": {
+     "hit": 15,
+     "total": 16,
+     "rate": 0.9375
+    }
+   },
+   "hybrid": {
+    "top1": {
+     "hit": 14,
+     "total": 16,
+     "rate": 0.875
+    },
+    "recall3": {
+     "hit": 15,
+     "total": 16,
+     "rate": 0.9375
+    }
+   }
+  },
+  "runbooks": {
+   "vector": {
+    "recall1": {
+     "hit": 7,
+     "total": 16,
+     "rate": 0.4375
+    },
+    "recall3": {
+     "hit": 12,
+     "total": 16,
+     "rate": 0.75
+    },
+    "mrr": 0.623,
+    "action1": {
+     "hit": 1,
+     "total": 1,
+     "rate": 1.0
+    }
+   },
+   "hybrid": {
+    "recall1": {
+     "hit": 12,
+     "total": 16,
+     "rate": 0.75
+    },
+    "recall3": {
+     "hit": 16,
+     "total": 16,
+     "rate": 1.0
+    },
+    "mrr": 0.875,
+    "action1": {
+     "hit": 1,
+     "total": 1,
+     "rate": 1.0
+    }
+   }
+  }
+ },
+ "search": {
+  "case": {
+   "grid": {
+    "case_similarity": [
+     4.0,
+     6.0,
+     8.0,
+     10.0
+    ],
+    "case_min": [
+     0.4,
+     0.5,
+     0.6
+    ]
+   },
+   "tried": 12,
+   "order": "top1 → recall3 → 기본값과 가까움 → 합이 작음",
+   "top": [
+    {
+     "case_similarity": 8.0,
+     "case_min": 0.5,
+     "top1": 14,
+     "recall3": 15
+    },
+    {
+     "case_similarity": 8.0,
+     "case_min": 0.4,
+     "top1": 14,
+     "recall3": 15
+    },
+    {
+     "case_similarity": 8.0,
+     "case_min": 0.6,
+     "top1": 14,
+     "recall3": 15
+    },
+    {
+     "case_similarity": 6.0,
+     "case_min": 0.5,
+     "top1": 14,
+     "recall3": 15
+    },
+    {
+     "case_similarity": 10.0,
+     "case_min": 0.5,
+     "top1": 14,
+     "recall3": 15
+    }
+   ]
+  },
+  "runbook": {
+   "grid": {
+    "keyword": [
+     0.25,
+     0.5,
+     0.75,
+     1.0
+    ],
+    "cause_boost": [
+     0.1,
+     0.15,
+     0.25
+    ],
+    "action_boost": [
+     0.1,
+     0.2,
+     0.3
+    ],
+    "runbook_min": [
+     0.35,
+     0.45,
+     0.55
+    ]
+   },
+   "tried": 108,
+   "order": "recall1 → mrr → 기본값과 가까움 → 합이 작음",
+   "top": [
+    {
+     "keyword": 1.0,
+     "cause_boost": 0.15,
+     "action_boost": 0.2,
+     "runbook_min": 0.45,
+     "recall1": 12,
+     "mrr": 0.875
+    },
+    {
+     "keyword": 1.0,
+     "cause_boost": 0.15,
+     "action_boost": 0.2,
+     "runbook_min": 0.35,
+     "recall1": 12,
+     "mrr": 0.875
+    },
+    {
+     "keyword": 1.0,
+     "cause_boost": 0.1,
+     "action_boost": 0.2,
+     "runbook_min": 0.45,
+     "recall1": 12,
+     "mrr": 0.875
+    },
+    {
+     "keyword": 1.0,
+     "cause_boost": 0.15,
+     "action_boost": 0.3,
+     "runbook_min": 0.45,
+     "recall1": 12,
+     "mrr": 0.875
+    },
+    {
+     "keyword": 1.0,
+     "cause_boost": 0.15,
+     "action_boost": 0.1,
+     "runbook_min": 0.45,
+     "recall1": 12,
+     "mrr": 0.875
+    }
+   ]
+  }
+ }
+}
