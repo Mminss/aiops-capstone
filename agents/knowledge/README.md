@@ -105,19 +105,21 @@ pgvector는 서버에서 Docker로 `127.0.0.1:15432`에 띄운다 (서버 기존
 
 가중치는 `weights.py`에 있고, 아래 평가의 개발셋에서 고른 값이다.
 
-런북 조각은 사례 뒤에 붙는 evidence 항목이다. 사례(EV-15) 응답 모양은 그대로다.
+런북 조각은 evidence가 아니라 `context.runbooks`에 넣는다. evidence는 명세대로 EV-15 사례 최대 3건 그대로다.
+런북은 원인 판단 증거가 아니라 참고 문서이기 때문이다. 지금 RCA는 쓰지 않고, Knowledge 설명 생성(9·10단계)의 재료로 쓴다.
 
 ```json
-{ "id": "knowledge-ev-12", "ev_code": null,
-  "detail": "런북 메모리 누수 (memory_leak) 대응 런북 > 증상 (Symptoms): 트래픽이 늘지 않았는데 …",
-  "data": { "kind": "runbook", "chunk_id": "RB-CAUSE-memory_leak#증상 (Symptoms)", "doc_id": "RB-CAUSE-memory_leak",
-            "doc_type": "runbook_cause", "title": "…", "section": "증상 (Symptoms)", "text": "…",
-            "causes": ["memory_leak"], "actions": ["A11", "A7", "A3"], "score": 1.29, "similarity": 0.81, "keyword": 0.67 } }
+{ "context": {
+    "matched": 3, "retrieval": "hybrid", "latency_ms": 27,
+    "runbooks": [
+      { "chunk_id": "RB-CAUSE-memory_leak#증상 (Symptoms)", "doc_id": "RB-CAUSE-memory_leak",
+        "doc_type": "runbook_cause", "title": "…", "section": "증상 (Symptoms)", "text": "…",
+        "causes": ["memory_leak"], "actions": ["A11", "A7", "A3"], "score": 1.29, "similarity": 0.81, "keyword": 0.67 } ] },
+  "evidence": [ { "id": "kn-ev-1", "ev_code": "EV-15", "data": { "validation_status": "validated", "…": "…" } } ] }
 ```
 
-- `ev_code: null`: 런북용 EV 코드가 없다. `validation_status`도 없어서 RCA(validated 사례만 EV-15로 원인 판단)에는 섞이지 않는다.
-  RCA가 쓰려면 `data.kind == "runbook"`으로 고른다.
-- `context.retrieval`: `hybrid` 또는 `structured`. `context.matched`는 사례 수, `context.runbooks`는 런북 조각 수.
+- `context.matched`: 사례 수(= evidence 수). `context.runbooks`: 런북 조각 목록(최대 2개, 문서마다 하나). 구조화 검색이면 `[]`.
+- `context.retrieval`: `hybrid` 또는 `structured`.
 - `KNOWLEDGE_RETRIEVAL`: `auto`(기본, 모델을 못 쓰면 구조화 검색만) · `hybrid`(못 쓰면 시작 실패) · `structured`(끔).
   검색 중 벡터 쪽이 실패해도 그 요청은 구조화 검색으로 답한다.
 - 시간 (노트북, MiniLM): 서버 시작 때 모델 로딩 + 런북 · 사례 임베딩 약 6초, `search_cases` 한 번 약 27ms.

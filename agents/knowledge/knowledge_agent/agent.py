@@ -32,7 +32,7 @@ CAUSE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "abnormal_traffic": ("트래픽", "요청 급증", "traffic"),
     "config_error": ("설정", "configmap", "config"),
 }
-RUNBOOK_MAX = 2              # 응답에 붙일 런북 조각 수 (사례 3건과 별도)
+RUNBOOK_MAX = 2              # context.runbooks 런북 조각 수 (evidence 사례 3건과 별도)
 
 
 class Rejected(ValueError):
@@ -144,24 +144,26 @@ class KnowledgeAgent:
                 "EV-15",
             ))
 
-        runbooks = self.runbook_evidence(query, vector, words, causes, ranked) if vector is not None else []
-        items += runbooks
+        runbooks = self.runbook_context(query, vector, words, causes, ranked) if vector is not None else []
         return make_card(
             msg_id=self.ids.msg_id(service), reply_to=msg_id, type="none", source="knowledge",
             incident_id=incident_id, service=service, observed_at=now_utc(), basis="case",
             context={
-                "matched": len(items) - len(runbooks), "runbooks": len(runbooks),
+                "matched": len(items),
                 "retrieval": "hybrid" if vector is not None else "structured",
                 "latency_ms": round((time.perf_counter() - started) * 1000),
+                "runbooks": runbooks,
             },
             evidence=items,
         )
 
-    def runbook_evidence(self, query: str, vector: list[float], words: set[str], causes: set[str],
-                         ranked: list[tuple[float, Incident, KnowledgeRecord]]) -> list[dict[str, Any]]:
-        """런북 조각 evidence. ev_code 없음(런북용 EV 코드가 없다), data.kind="runbook".
+    def runbook_context(self, query: str, vector: list[float], words: set[str], causes: set[str],
+                        ranked: list[tuple[float, Incident, KnowledgeRecord]]) -> list[dict[str, Any]]:
+        """context.runbooks 에 넣을 런북 조각 (최대 RUNBOOK_MAX, 문서마다 하나).
 
-        validation_status 를 넣지 않아 RCA 원인 판단(validated 사례만 EV-15로 씀)에는 들어가지 않는다.
+        런북은 원인 판단 증거가 아니라 참고 문서라 evidence 에 넣지 않는다:
+        evidence 는 명세대로 EV-15 사례 최대 3건. RCA 는 필요하면 context.runbooks 를 읽고,
+        Knowledge 설명 생성(9·10단계)도 이걸 재료로 쓴다.
         """
         top = next((incident for _, incident, record in ranked if record.validation_status == "validated"), None)
         target = causes | ({top.cause} if top else set())  # query 원인 + 1위 validated 사례 원인
@@ -170,21 +172,15 @@ class KnowledgeAgent:
         except Exception as error:
             log.warning("[knowledge] 런북 검색 실패: %r", error)
             return []
-        items = []
-        for item in hits:
-            hit = item.hit
-            first = next((line for line in hit.text.splitlines()[1:] if line.strip()), "").lstrip("-0123456789. ")
-            items.append(evidence(
-                self.ids.evidence_id(),
-                f"런북 {hit.title} > {hit.section}: {first[:120]}",
-                {
-                    "kind": "runbook", "chunk_id": hit.chunk_id, "doc_id": hit.doc_id, "doc_type": hit.doc_type,
-                    "title": hit.title, "section": hit.section, "text": hit.text,
-                    "causes": hit.causes, "actions": hit.actions,
-                    "score": item.score, "similarity": hit.score, "keyword": item.keyword,
-                },
-            ))
-        return items
+        return [
+            {
+                "chunk_id": item.hit.chunk_id, "doc_id": item.hit.doc_id, "doc_type": item.hit.doc_type,
+                "title": item.hit.title, "section": item.hit.section, "text": item.hit.text,
+                "causes": item.hit.causes, "actions": item.hit.actions,
+                "score": item.score, "similarity": item.hit.score, "keyword": item.keyword,
+            }
+            for item in hits
+        ]
 
     def reject(self, error: Rejected, service: str | None, msg_id: str | None) -> dict[str, Any]:
         return {
