@@ -12,7 +12,7 @@ from knowledge_agent.evaluate import (
     CASE_GRID, QUESTIONS, RUNBOOK_GRID, WEIGHTS_FILE, Evaluator, Score, case_metrics, load_questions, load_weights, main, rank_of,
     runbook_metrics, tune,
 )
-from knowledge_agent.weights import Weights
+from knowledge_agent.weights import INITIAL, Weights
 
 
 def test_question_set_is_balanced_and_answers_exist():
@@ -79,3 +79,10 @@ def test_cli_writes_results_with_counts(tmp_path):
 def test_code_defaults_match_selected_weights():
     """Weights() 기본값 = eval/weights.json 에 기록한 (dev 에서 고른) 값."""
     assert load_weights(WEIGHTS_FILE) == Weights()
+
+
+def test_saved_initial_weights_are_the_hand_set_start_not_the_tuned_defaults():
+    """weights.json 의 initial_weights 는 탐색 전 시작값이다 (탐색 후 바뀐 Weights() 기본값이 아니라)."""
+    saved = json.loads(WEIGHTS_FILE.read_text())
+    assert saved["initial_weights"] == asdict(INITIAL)
+    assert INITIAL.keyword == 0.5 and INITIAL != Weights()
