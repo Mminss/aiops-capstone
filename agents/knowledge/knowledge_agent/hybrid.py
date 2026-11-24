@@ -15,22 +15,19 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .documents import Section, load_sections
 from .embedding import build_embedder
 from .store import KnowledgeStore, record_search_text
 from .vectors import DocIndex, Hit
+from .weights import Weights
 
 log = logging.getLogger("knowledge.hybrid")
 
 RUNBOOK_TYPES = {"runbook_cause", "runbook_action", "policy"}
 CASE_TYPE = "case"
 RUNBOOK_POOL = 50        # 다시 매기기 전에 벡터로 먼저 가져올 런북 조각 수 (시드는 101개)
-KEYWORD_WEIGHT = 0.5     # 단어 일치 비율(0~1)에 곱한다
-CAUSE_BOOST = 0.15       # 조각의 원인이 query 원인·1위 사례 원인과 겹칠 때
-ACTION_BOOST = 0.2       # 조각의 조치가 query 가 말한 조치와 겹칠 때
-RUNBOOK_MIN_SCORE = 0.45  # 이 아래는 관련 없는 조각으로 보고 내지 않는다
 
 # query 에 이 말이 있으면 그 조치 런북에 가점 (action_catalog.yaml 1차 구현 6종)
 ACTION_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -70,6 +67,15 @@ class RunbookHit:
     keyword: float     # 단어 일치 비율
 
 
+@dataclass
+class Candidate:
+    """런북 조각 하나의 점수 재료. 가중치와 상관없이 query 마다 한 번 계산해 둔다 (평가 때 가중치만 바꿔 다시 매김)."""
+
+    hit: Hit
+    keyword: float                                  # 단어 일치 비율 0~1
+    actions: set[str] = field(default_factory=set)  # query 가 말한 조치 중 이 조각과 겹치는 것
+
+
 class HybridRetriever:
     def __init__(self, index: DocIndex):
         self.index = index
@@ -92,27 +98,40 @@ class HybridRetriever:
         hits = self.index.search("", k=10_000, doc_types=[CASE_TYPE], vector=vector)
         return {hit.doc_id: hit.score for hit in hits}
 
-    def runbooks(self, query: str, vector: list[float], words: set[str], causes: set[str],
-                 k: int = 2) -> list[RunbookHit]:
-        """런북 조각 최대 k개, 문서마다 하나. 점수 = 벡터 + 단어 일치 + 원인·조치 가점."""
+    def candidates(self, query: str, vector: list[float], words: set[str]) -> list[Candidate]:
+        """벡터로 가까운 런북 조각 RUNBOOK_POOL 개와 각자의 단어 일치·조치 일치."""
         actions = query_actions(query)
-        ranked = []
+        found = []
         for hit in self.index.search(query, k=RUNBOOK_POOL, doc_types=sorted(RUNBOOK_TYPES), vector=vector):
             text = hit.text.lower()
             keyword = sum(word in text for word in words) / len(words) if words else 0.0
-            score = hit.score + KEYWORD_WEIGHT * keyword
-            score += CAUSE_BOOST if causes & set(hit.causes) else 0
-            score += ACTION_BOOST if actions & set(hit.actions) else 0
-            ranked.append(RunbookHit(hit, round(score, 4), round(keyword, 4)))
+            found.append(Candidate(hit, keyword, actions & set(hit.actions)))
+        return found
+
+    @staticmethod
+    def rank(candidates: list[Candidate], causes: set[str], weights: Weights,
+             k: int | None = 2) -> list[RunbookHit]:
+        """점수 = 벡터 + 가중치 × 단어 일치 + 원인·조치 가점. 기준값 미만은 빼고 문서마다 하나, 최대 k개 (None 이면 전부)."""
+        ranked = []
+        for c in candidates:
+            score = c.hit.score + weights.keyword * c.keyword
+            score += weights.cause_boost if causes & set(c.hit.causes) else 0
+            score += weights.action_boost if c.actions else 0
+            ranked.append(RunbookHit(c.hit, round(score, 4), round(c.keyword, 4)))
         ranked.sort(key=lambda item: (-item.score, item.hit.chunk_id))
         picked: list[RunbookHit] = []
         for item in ranked:
-            if item.score < RUNBOOK_MIN_SCORE or any(p.hit.doc_id == item.hit.doc_id for p in picked):
+            if item.score < weights.runbook_min or any(p.hit.doc_id == item.hit.doc_id for p in picked):
                 continue
             picked.append(item)
-            if len(picked) == k:
+            if k is not None and len(picked) == k:
                 break
         return picked
+
+    def runbooks(self, query: str, vector: list[float], words: set[str], causes: set[str],
+                 k: int = 2, weights: Weights | None = None) -> list[RunbookHit]:
+        """런북 조각 최대 k개, 문서마다 하나."""
+        return self.rank(self.candidates(query, vector, words), causes, weights or Weights(), k)
 
 
 def build_retriever(store: KnowledgeStore) -> HybridRetriever | None:
