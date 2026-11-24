@@ -1,0 +1,246 @@
+{
+ "split": "dev",
+ "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+ "weights": {
+  "cause": 12.0,
+  "service": 5.0,
+  "case_similarity": 4.0,
+  "case_min": 0.5,
+  "keyword": 0.5,
+  "cause_boost": 0.75,
+  "action_boost": 0.2,
+  "runbook_min": 0.45
+ },
+ "cases": {
+  "structured": {
+   "top1": {
+    "hit": 34,
+    "total": 34,
+    "rate": 1.0
+   },
+   "recall3": {
+    "hit": 34,
+    "total": 34,
+    "rate": 1.0
+   }
+  },
+  "hybrid": {
+   "top1": {
+    "hit": 34,
+    "total": 34,
+    "rate": 1.0
+   },
+   "recall3": {
+    "hit": 34,
+    "total": 34,
+    "rate": 1.0
+   }
+  }
+ },
+ "runbooks": {
+  "vector": {
+   "recall1": {
+    "hit": 7,
+    "total": 34,
+    "rate": 0.2059
+   },
+   "recall3": {
+    "hit": 16,
+    "total": 34,
+    "rate": 0.4706
+   },
+   "mrr": 0.4101,
+   "action1": {
+    "hit": 1,
+    "total": 1,
+    "rate": 1.0
+   }
+  },
+  "hybrid": {
+   "recall1": {
+    "hit": 29,
+    "total": 34,
+    "rate": 0.8529
+   },
+   "recall3": {
+    "hit": 32,
+    "total": 34,
+    "rate": 0.9412
+   },
+   "mrr": 0.8971,
+   "action1": {
+    "hit": 1,
+    "total": 1,
+    "rate": 1.0
+   }
+  }
+ },
+ "by_service_relation": {
+  "new": {
+   "structured_top1": "4/4 (100%)",
+   "hybrid_top1": "4/4 (100%)"
+  },
+  "other": {
+   "structured_top1": "12/12 (100%)",
+   "hybrid_top1": "12/12 (100%)"
+  },
+  "same": {
+   "structured_top1": "18/18 (100%)",
+   "hybrid_top1": "18/18 (100%)"
+  }
+ },
+ "cause_vs_doc": {
+  "both": [
+   "Q01",
+   "Q03",
+   "Q05",
+   "Q07",
+   "Q09",
+   "Q11",
+   "Q13",
+   "Q15",
+   "Q17",
+   "Q19",
+   "Q21",
+   "Q23",
+   "Q25",
+   "Q27",
+   "Q29",
+   "Q31",
+   "R01",
+   "R02",
+   "R05",
+   "R06",
+   "R09",
+   "R10",
+   "R13",
+   "R14",
+   "R17",
+   "R18",
+   "R21",
+   "R22",
+   "R25",
+   "R26",
+   "R33",
+   "R34"
+  ],
+  "doc_only": [],
+  "cause_only": [
+   "R29",
+   "R30"
+  ],
+  "neither": []
+ },
+ "failures": [
+  {
+   "id": "Q01",
+   "query": "메모리가 몇 시간째 조금씩 늘다가 컨테이너가 재시작됨",
+   "service": "ts-order-service",
+   "relation": "same",
+   "expected_causes": [
+    "memory_leak"
+   ],
+   "case_top3": [
+    "memory_leak",
+    "memory_leak",
+    "connection_pool_exhaustion"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-memory_leak"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A3",
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A7"
+   ]
+  },
+  {
+   "id": "Q09",
+   "query": "새 버전 롤아웃 5분 뒤부터 5xx 비율이 올라감",
+   "service": "ts-auth-service",
+   "relation": "same",
+   "expected_causes": [
+    "deploy_regression"
+   ],
+   "case_top3": [
+    "deploy_regression",
+    "deploy_regression",
+    "memory_leak"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-deploy_regression"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A12",
+    "RB-CAUSE-deploy_regression",
+    "RB-ACTION-A11"
+   ]
+  },
+  {
+   "id": "R01",
+   "query": "10분 안 SLO 위반 예측 (확률 0.81) · mem_mib 412MiB → 810MiB, 20분간 우상향 · 재시작 20분간 3회 · ts-order-service-7c9f-x2k OOMKilled 2회 (처음 2026-11-25T10:05:12.000Z)",
+   "service": "ts-order-service",
+   "relation": "same",
+   "expected_causes": [
+    "memory_leak"
+   ],
+   "case_top3": [
+    "memory_leak",
+    "memory_leak",
+    "deploy_regression"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-memory_leak"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A3",
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A7"
+   ]
+  },
+  {
+   "id": "R29",
+   "query": "가용성 1h 소진율 18.0배 (경계 14.4) · T0120 \"Failed to bind properties under 'spring.datasource.url' <*>\" 5분 12회 (평소 0회) · ts-seat-service-77c-k2m BackOff 5회 (처음 2026-11-25T10:05:12.000Z)",
+   "service": "ts-seat-service",
+   "relation": "same",
+   "expected_causes": [
+    "config_error"
+   ],
+   "case_top3": [
+    "config_error",
+    "deploy_regression",
+    "deploy_regression"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-config_error"
+   ],
+   "runbook_top3": [
+    "RB-CAUSE-deploy_regression",
+    "RB-ACTION-A11",
+    "RB-ACTION-A12"
+   ]
+  },
+  {
+   "id": "R30",
+   "query": "가용성 1h 소진율 18.0배 (경계 14.4) · T0121 \"APPLICATION FAILED TO START <*>\" 5분 8회 (평소 0회) · ts-order-service-7c9f-x2k BackOff 4회 (처음 2026-11-25T10:05:12.000Z) · 재시작 20분간 4회 · T0057 \"Read timed out <*>\" 5분 5회 (평소 1회)",
+   "service": "ts-order-service",
+   "relation": "other",
+   "expected_causes": [
+    "config_error"
+   ],
+   "case_top3": [
+    "config_error",
+    "deploy_regression",
+    "connection_pool_exhaustion"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-config_error"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A12",
+    "RB-ACTION-A1",
+    "RB-CAUSE-deploy_regression"
+   ]
+  }
+ ]
+}

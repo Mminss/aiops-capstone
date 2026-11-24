@@ -1,0 +1,318 @@
+{
+ "split": "test",
+ "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+ "weights": {
+  "cause": 12.0,
+  "service": 5.0,
+  "case_similarity": 4.0,
+  "case_min": 0.5,
+  "keyword": 0.5,
+  "cause_boost": 0.75,
+  "action_boost": 0.2,
+  "runbook_min": 0.45
+ },
+ "cases": {
+  "structured": {
+   "top1": {
+    "hit": 13,
+    "total": 16,
+    "rate": 0.8125
+   },
+   "recall3": {
+    "hit": 15,
+    "total": 16,
+    "rate": 0.9375
+   }
+  },
+  "hybrid": {
+   "top1": {
+    "hit": 13,
+    "total": 16,
+    "rate": 0.8125
+   },
+   "recall3": {
+    "hit": 15,
+    "total": 16,
+    "rate": 0.9375
+   }
+  }
+ },
+ "runbooks": {
+  "vector": {
+   "recall1": {
+    "hit": 1,
+    "total": 16,
+    "rate": 0.0625
+   },
+   "recall3": {
+    "hit": 5,
+    "total": 16,
+    "rate": 0.3125
+   },
+   "mrr": 0.2413,
+   "action1": {
+    "hit": 0,
+    "total": 0,
+    "rate": 0.0
+   }
+  },
+  "hybrid": {
+   "recall1": {
+    "hit": 8,
+    "total": 16,
+    "rate": 0.5
+   },
+   "recall3": {
+    "hit": 13,
+    "total": 16,
+    "rate": 0.8125
+   },
+   "mrr": 0.6687,
+   "action1": {
+    "hit": 0,
+    "total": 0,
+    "rate": 0.0
+   }
+  }
+ },
+ "by_service_relation": {
+  "new": {
+   "structured_top1": "7/8 (88%)",
+   "hybrid_top1": "7/8 (88%)"
+  },
+  "other": {
+   "structured_top1": "4/6 (67%)",
+   "hybrid_top1": "4/6 (67%)"
+  },
+  "same": {
+   "structured_top1": "2/2 (100%)",
+   "hybrid_top1": "2/2 (100%)"
+  }
+ },
+ "cause_vs_doc": {
+  "both": [
+   "R03",
+   "R07",
+   "R08",
+   "R11",
+   "R12",
+   "R15",
+   "R19",
+   "R23",
+   "R27",
+   "R28",
+   "R31"
+  ],
+  "doc_only": [
+   "R04",
+   "R16"
+  ],
+  "cause_only": [
+   "R24",
+   "R32"
+  ],
+  "neither": [
+   "R20"
+  ]
+ },
+ "failures": [
+  {
+   "id": "R03",
+   "query": "mem_mib 500MiB → 980MiB, 20분간 우상향 · T0311 \"OOMKilled container <*>\" 10분 1회 (평소 0회) · 재시작 20분간 4회 · 10분 안 SLO 위반 예측 (확률 0.81)",
+   "service": "ts-payment-service",
+   "relation": "same",
+   "expected_causes": [
+    "memory_leak"
+   ],
+   "case_top3": [
+    "memory_leak",
+    "memory_leak",
+    "downstream_dependency"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-memory_leak"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A3",
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A7"
+   ]
+  },
+  {
+   "id": "R04",
+   "query": "p99_ms 240ms → 1180ms, 20분간 우상향 · mem_mib 300MiB → 690MiB, 20분간 우상향 · cpu_cores 1코어 → 2코어, 20분간 우상향 · ts-food-service-9a1-c3d OOMKilled 1회 (처음 2026-11-25T10:05:12.000Z) · T0042 \"Connection pool exhausted <*>\" 10분 12회 (평소 3회)",
+   "service": "ts-food-service",
+   "relation": "new",
+   "expected_causes": [
+    "memory_leak"
+   ],
+   "case_top3": [
+    "connection_pool_exhaustion",
+    "memory_leak",
+    "memory_leak"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-memory_leak"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A3",
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A7"
+   ]
+  },
+  {
+   "id": "R07",
+   "query": "p99_ms 240ms → 1180ms, 20분간 우상향 · ts-ui-dashboard -> ts-auth-service p95 2100ms (baseline 190ms, 11.05배) · cpu_cores 1코어 → 3코어, 20분간 우상향 · 10분 안 SLO 위반 예측 (확률 0.81)",
+   "service": "ts-auth-service",
+   "relation": "other",
+   "expected_causes": [
+    "resource_shortage"
+   ],
+   "case_top3": [
+    "resource_shortage",
+    "deploy_regression",
+    "memory_leak"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-resource_shortage"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A1",
+    "RB-CAUSE-resource_shortage",
+    "RB-CAUSE-memory_leak"
+   ]
+  },
+  {
+   "id": "R08",
+   "query": "지연 1h 소진율 15.2배 (경계 14.4) · rps 150rps → 260rps, 20분간 우상향 · cpu_cores 1코어 → 2코어, 20분간 우상향 · ts-ui-dashboard -> ts-contacts-service p95 1200ms (baseline 160ms, 7.50배) · T0057 \"Read timed out <*>\" 5분 9회 (평소 1회)",
+   "service": "ts-contacts-service",
+   "relation": "new",
+   "expected_causes": [
+    "resource_shortage"
+   ],
+   "case_top3": [
+    "resource_shortage",
+    "connection_pool_exhaustion",
+    "downstream_dependency"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-resource_shortage"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A1",
+    "RB-CAUSE-resource_shortage",
+    "RB-CAUSE-connection_pool_exhaustion"
+   ]
+  },
+  {
+   "id": "R11",
+   "query": "p99_ms 240ms → 1180ms, 20분간 우상향 · ts-route-service -> ts-station-service p95 2600ms (baseline 140ms, 18.57배) · T0057 \"Read timed out <*>\" 5분 33회 (평소 1회) · 10분 안 SLO 위반 예측 (확률 0.81)",
+   "service": "ts-route-service",
+   "relation": "other",
+   "expected_causes": [
+    "downstream_dependency"
+   ],
+   "case_top3": [
+    "downstream_dependency",
+    "connection_pool_exhaustion",
+    "node_issue"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-downstream_dependency"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A1",
+    "RB-CAUSE-downstream_dependency",
+    "RB-CAUSE-connection_pool_exhaustion"
+   ]
+  },
+  {
+   "id": "R16",
+   "query": "지연 1h 소진율 15.2배 (경계 14.4) · T0045 \"Unable to acquire JDBC Connection <*>\" 10분 37회 (평소 0회) · T0057 \"Read timed out <*>\" 5분 20회 (평소 1회) · mem_mib 410MiB → 470MiB, 20분간 우상향 · ts-payment-service -> ts-inside-payment-service p95 900ms (baseline 300ms, 3.00배)",
+   "service": "ts-payment-service",
+   "relation": "other",
+   "expected_causes": [
+    "connection_pool_exhaustion"
+   ],
+   "case_top3": [
+    "downstream_dependency",
+    "connection_pool_exhaustion",
+    "connection_pool_exhaustion"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-connection_pool_exhaustion"
+   ],
+   "runbook_top3": [
+    "RB-CAUSE-connection_pool_exhaustion",
+    "RB-ACTION-A1",
+    "RB-CAUSE-downstream_dependency"
+   ]
+  },
+  {
+   "id": "R20",
+   "query": "가용성 1h 소진율 18.0배 (경계 14.4) · 10분 안 SLO 위반 예측 (확률 0.81) · ts-seat-service-77c-k2m NodeNotReady 1회 (처음 2026-11-25T10:05:12.000Z) · 재시작 20분간 3회 · mem_mib 600MiB → 640MiB, 20분간 우상향",
+   "service": "ts-seat-service",
+   "relation": "other",
+   "expected_causes": [
+    "node_issue"
+   ],
+   "case_top3": [
+    "memory_leak",
+    "memory_leak",
+    "config_error"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-node_issue"
+   ],
+   "runbook_top3": [
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A3",
+    "RB-ACTION-A7"
+   ]
+  },
+  {
+   "id": "R24",
+   "query": "가용성 1h 소진율 18.0배 (경계 14.4) · rps 120rps → 1600rps, 20분간 우상향 · T0715 \"too many login attempts from 203.0.113.9 <*>\" 10분 800회 (평소 3회) · p99_ms 240ms → 1180ms, 20분간 우상향 · cpu_cores 1코어 → 2코어, 20분간 우상향",
+   "service": "ts-auth-service",
+   "relation": "other",
+   "expected_causes": [
+    "abnormal_traffic"
+   ],
+   "case_top3": [
+    "abnormal_traffic",
+    "resource_shortage",
+    "deploy_regression"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-abnormal_traffic"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A1",
+    "RB-CAUSE-resource_shortage",
+    "RB-CAUSE-deploy_regression"
+   ]
+  },
+  {
+   "id": "R32",
+   "query": "가용성 1h 소진율 18.0배 (경계 14.4) · T0123 \"Missing property: payment.gateway.key <*>\" 5분 15회 (평소 0회) · 재시작 20분간 3회 · ts-payment-service-8e1-f4g BackOff 3회 (처음 2026-11-25T10:05:12.000Z) · mem_mib 410MiB → 450MiB, 20분간 우상향",
+   "service": "ts-payment-service",
+   "relation": "other",
+   "expected_causes": [
+    "config_error"
+   ],
+   "case_top3": [
+    "config_error",
+    "memory_leak",
+    "memory_leak"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-config_error"
+   ],
+   "runbook_top3": [
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A3",
+    "RB-ACTION-A7"
+   ]
+  }
+ ]
+}

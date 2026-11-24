@@ -2,36 +2,38 @@
  "split": "dev",
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "weights": {
-  "case_similarity": 8.0,
+  "cause": 12.0,
+  "service": 5.0,
+  "case_similarity": 4.0,
   "case_min": 0.5,
-  "keyword": 1.0,
-  "cause_boost": 0.15,
+  "keyword": 0.5,
+  "cause_boost": 0.75,
   "action_boost": 0.2,
   "runbook_min": 0.45
  },
  "cases": {
   "structured": {
    "top1": {
-    "hit": 13,
+    "hit": 16,
     "total": 16,
-    "rate": 0.8125
+    "rate": 1.0
    },
    "recall3": {
-    "hit": 15,
+    "hit": 16,
     "total": 16,
-    "rate": 0.9375
+    "rate": 1.0
    }
   },
   "hybrid": {
    "top1": {
-    "hit": 14,
+    "hit": 16,
     "total": 16,
-    "rate": 0.875
+    "rate": 1.0
    },
    "recall3": {
-    "hit": 15,
+    "hit": 16,
     "total": 16,
-    "rate": 0.9375
+    "rate": 1.0
    }
   }
  },
@@ -47,7 +49,7 @@
     "total": 16,
     "rate": 0.75
    },
-   "mrr": 0.623,
+   "mrr": 0.6126,
    "action1": {
     "hit": 1,
     "total": 1,
@@ -56,16 +58,16 @@
   },
   "hybrid": {
    "recall1": {
-    "hit": 12,
+    "hit": 14,
     "total": 16,
-    "rate": 0.75
+    "rate": 0.875
    },
    "recall3": {
     "hit": 16,
     "total": 16,
     "rate": 1.0
    },
-   "mrr": 0.875,
+   "mrr": 0.9375,
    "action1": {
     "hit": 1,
     "total": 1,
@@ -75,12 +77,12 @@
  },
  "by_service_relation": {
   "new": {
-   "structured_top1": "2/4 (50%)",
-   "hybrid_top1": "3/4 (75%)"
+   "structured_top1": "4/4 (100%)",
+   "hybrid_top1": "4/4 (100%)"
   },
   "other": {
-   "structured_top1": "4/5 (80%)",
-   "hybrid_top1": "4/5 (80%)"
+   "structured_top1": "5/5 (100%)",
+   "hybrid_top1": "5/5 (100%)"
   },
   "same": {
    "structured_top1": "7/7 (100%)",
@@ -92,6 +94,7 @@
    "Q01",
    "Q03",
    "Q05",
+   "Q07",
    "Q09",
    "Q11",
    "Q13",
@@ -102,12 +105,10 @@
    "Q23",
    "Q25",
    "Q27",
-   "Q29"
-  ],
-  "doc_only": [
-   "Q07",
+   "Q29",
    "Q31"
   ],
+  "doc_only": [],
   "cause_only": [],
   "neither": []
  },
@@ -135,92 +136,25 @@
    ]
   },
   {
-   "id": "Q07",
-   "query": "요청이 평소의 두 배로 늘면서 메모리와 CPU가 함께 오름",
-   "service": "ts-station-service",
-   "relation": "new",
+   "id": "Q09",
+   "query": "새 버전 롤아웃 5분 뒤부터 5xx 비율이 올라감",
+   "service": "ts-auth-service",
+   "relation": "same",
    "expected_causes": [
-    "resource_shortage"
-   ],
-   "case_top3": [
-    "memory_leak",
-    "resource_shortage",
-    "memory_leak"
-   ],
-   "expected_doc_ids": [
-    "RB-CAUSE-resource_shortage",
-    "RB-CAUSE-memory_leak"
-   ],
-   "runbook_top3": [
-    "RB-ACTION-A3",
-    "RB-CAUSE-resource_shortage",
-    "RB-CAUSE-memory_leak"
-   ]
-  },
-  {
-   "id": "Q13",
-   "query": "우리 서비스 자원은 멀쩡한데 payment 호출 구간에서만 시간이 오래 걸림",
-   "service": "ts-order-service",
-   "relation": "other",
-   "expected_causes": [
-    "downstream_dependency"
-   ],
-   "case_top3": [
-    "downstream_dependency",
-    "memory_leak",
-    "connection_pool_exhaustion"
-   ],
-   "expected_doc_ids": [
-    "RB-CAUSE-downstream_dependency"
-   ],
-   "runbook_top3": [
-    "RB-ACTION-A1",
-    "RB-CAUSE-downstream_dependency",
-    "RB-POLICY-action_approval"
-   ]
-  },
-  {
-   "id": "Q15",
-   "query": "p99 상승 · 자기 CPU 정상 · 하위 ts-station-food-service span 지연 · 연결 실패 로그 증가",
-   "service": "ts-food-service",
-   "relation": "new",
-   "expected_causes": [
-    "downstream_dependency"
-   ],
-   "case_top3": [
-    "downstream_dependency",
-    "resource_shortage",
-    "connection_pool_exhaustion"
-   ],
-   "expected_doc_ids": [
-    "RB-CAUSE-downstream_dependency"
-   ],
-   "runbook_top3": [
-    "RB-CAUSE-resource_shortage",
-    "RB-CAUSE-downstream_dependency",
-    "RB-CAUSE-connection_pool_exhaustion"
-   ]
-  },
-  {
-   "id": "Q31",
-   "query": "pods fail at startup after an env var change and keep restarting",
-   "service": "ts-order-service",
-   "relation": "other",
-   "expected_causes": [
-    "config_error"
+    "deploy_regression"
    ],
    "case_top3": [
     "deploy_regression",
-    "connection_pool_exhaustion",
-    "node_issue"
+    "deploy_regression",
+    "memory_leak"
    ],
    "expected_doc_ids": [
-    "RB-CAUSE-config_error"
+    "RB-CAUSE-deploy_regression"
    ],
    "runbook_top3": [
-    "RB-CAUSE-config_error",
     "RB-ACTION-A12",
-    "RB-ACTION-A7"
+    "RB-CAUSE-deploy_regression",
+    "RB-ACTION-A11"
    ]
   }
  ]

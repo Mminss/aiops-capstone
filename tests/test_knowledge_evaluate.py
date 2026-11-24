@@ -60,7 +60,7 @@ def test_tune_searches_case_then_runbook_within_grid(tmp_path):
     best, why = tune(ev, prepared)
     for key, values in {**CASE_GRID, **RUNBOOK_GRID}.items():
         assert getattr(best, key) in values
-    assert why["case"]["tried"] == 12 and why["runbook"]["tried"] == 4 * 3 * 3 * 3
+    assert why["case"]["tried"] == 3 * 3 * 4 * 3 and why["runbook"]["tried"] == 4 * 5 * 3 * 3
 
 
 def test_cli_writes_results_with_counts(tmp_path):
