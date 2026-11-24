@@ -8,6 +8,7 @@
       RCA_LLM_TIMEOUT_S  기본 15
 
     text = await llm.ask(system, user)                      # str | None. 새 라이브러리 없이 httpx 로 messages API 직접 호출
+                                                            #   (max_tokens= 로 상한, 기본 DEFAULT_MAX_TOKENS. 기능 셋은 MAX_TOKENS[기능])
     pick = await llm.pick_cause(candidates, evidence, svc)  # {cause, reason} | None — 후보 목록 안의 이름만 (밖이면 None)
     exp  = await llm.explain(inc.view())                    # {cause_reason, action_reason} | None
     md   = await llm.report(inc.view())                     # str | None — markdown 보고서
@@ -31,7 +32,9 @@ from rca.logline import say
 PROVIDERS = ("anthropic", "openai", "none")
 DEFAULT_MODEL = {"anthropic": "claude-sonnet-5-5", "openai": "gpt-4o-mini"}
 DEFAULT_TIMEOUT_S = 15.0
-MAX_TOKENS = 1024
+MAX_TOKENS = {"pick_cause": 512, "explain": 2048, "report": 2048}     # 기능별 응답 상한 (explain 이 1024 에서 잘린 적 있음)
+DEFAULT_MAX_TOKENS = 1024                                                 # ask 를 직접 부를 때
+TAIL = 40                                                                 # 잘림 로그에 남기는 끝 글자 수
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
@@ -72,51 +75,66 @@ def enabled() -> bool:
 
 
 # ---- 호출 ----
-async def ask(system: str, user: str, s: Settings | None = None) -> str | None:
-    """provider 에 맞춰 messages API 를 한 번 부르고 본문 텍스트를 돌려준다. 실패·타임아웃·provider none → None + "llm 확인 불가" 한 줄."""
-    s = s or settings()
+def tail(text: str) -> str:
+    """로그용: 길이와 끝 TAIL 글자 — 잘린 응답인지 한눈에."""
+    return f"{len(text)}자, 끝 {text[-TAIL:]!r}"
+
+
+async def ask(system: str, user: str, s: Settings | None = None, max_tokens: int = DEFAULT_MAX_TOKENS) -> str | None:
+    """provider 에 맞춰 messages API 를 한 번 부르고 본문 텍스트를 돌려준다. 실패·타임아웃·provider none → None + "llm 확인 불가" 한 줄.
+    max_tokens 에 걸려 잘린 응답은 "llm 응답 잘림(max_tokens)" 로그를 남기고 그대로 돌려준다 (JSON 인지는 부른 쪽이 판단)."""
+    text, _ = await _call(system, user, s or settings(), max_tokens)
+    return text
+
+
+async def _call(system: str, user: str, s: Settings, max_tokens: int) -> tuple[str | None, bool]:
+    """(본문 텍스트 | None, 잘림 여부). anthropic stop_reason == max_tokens · openai finish_reason == length 면 잘림."""
     if s.provider == "none":
         say("llm 확인 불가 (provider none)")
-        return None
+        return None, False
     if s.provider not in DEFAULT_MODEL:
         say(f"llm 확인 불가 (모르는 provider {s.provider!r} — {PROVIDERS} 중 하나)")
-        return None
+        return None, False
     if not s.api_key:
         say("llm 확인 불가 (RCA_LLM_API_KEY 없음)")
-        return None
+        return None, False
     try:
         async with httpx.AsyncClient(timeout=s.timeout_s, transport=_transport) as client:
             if s.provider == "anthropic":
                 r = await client.post(ANTHROPIC_URL,
                                       headers={"x-api-key": s.api_key, "anthropic-version": ANTHROPIC_VERSION},
-                                      json={"model": s.model, "max_tokens": MAX_TOKENS, "system": system,
+                                      json={"model": s.model, "max_tokens": max_tokens, "system": system,
                                             "messages": [{"role": "user", "content": user}]})
                 r.raise_for_status()
                 body = r.json()
                 text = "".join(b.get("text", "") for b in body.get("content") or [] if b.get("type") == "text")
+                truncated = body.get("stop_reason") == "max_tokens"
             else:
                 r = await client.post(OPENAI_URL,
                                       headers={"authorization": f"Bearer {s.api_key}"},
-                                      json={"model": s.model, "max_completion_tokens": MAX_TOKENS,
+                                      json={"model": s.model, "max_completion_tokens": max_tokens,
                                             "messages": [{"role": "system", "content": system},
                                                          {"role": "user", "content": user}]})
                 r.raise_for_status()
                 body = r.json()
                 text = body["choices"][0]["message"]["content"]
+                truncated = body["choices"][0].get("finish_reason") == "length"
     except httpx.TimeoutException:
         say(f"llm 확인 불가 ({s.provider} {s.timeout_s:g}초 타임아웃)")
-        return None
+        return None, False
     except httpx.HTTPStatusError as e:
         say(f"llm 확인 불가 ({s.provider} HTTP {e.response.status_code}: {e.response.text[:120]})")
-        return None
+        return None, False
     except Exception as e:                   # 네트워크·JSON 모양 등 무엇이든 — RCA 는 죽지 않는다
         say(f"llm 확인 불가 ({s.provider} {type(e).__name__}: {e})")
-        return None
+        return None, False
     text = (text or "").strip() if isinstance(text, str) else ""
     if not text:
         say(f"llm 확인 불가 ({s.provider} 빈 응답)")
-        return None
-    return text
+        return None, False
+    if truncated:
+        say(f"llm 응답 잘림(max_tokens {max_tokens}) — {tail(text)}")
+    return text, truncated
 
 
 # ---- 프롬프트 ----
@@ -163,12 +181,13 @@ def parse_json(text: str) -> dict | None:
 
 
 async def _ask_json(name: str, vars: dict, s: Settings) -> dict | None:
-    text = await ask(*render(name, vars), s)
+    text, truncated = await _call(*render(name, vars), s, MAX_TOKENS[name])
     if text is None:
         return None
     out = parse_json(text)
     if out is None:
-        say(f"llm 확인 불가 ({name} 응답이 JSON 객체가 아님: {text[:80]!r})")
+        why = "응답 잘림(max_tokens)으로 JSON 객체가 아님" if truncated else "응답이 JSON 객체가 아님"
+        say(f"llm 확인 불가 ({name} {why}: {tail(text)})")
     return out
 
 
@@ -212,7 +231,7 @@ async def report(incident_view: dict, s: Settings | None = None) -> str | None:
     s = s or settings()
     if not s.enabled:
         return None
-    text = await ask(*render("report", {"incident": _dumps(incident_view), "glossary": rules_glossary()}), s)
+    text = await ask(*render("report", {"incident": _dumps(incident_view), "glossary": rules_glossary()}), s, MAX_TOKENS["report"])
     if text is None:
         return None
     return re.sub(r"^```(?:markdown|md)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip() or None

@@ -2,6 +2,7 @@
 provider none(기본, conftest 가 RCA_LLM_* 를 지움)이면 transport 가 한 번도 불리지 않고 동작은 규칙만일 때와 같다."""
 import asyncio
 import json
+import time
 
 import httpx
 import pytest
@@ -17,14 +18,16 @@ EXPLAIN = {"cause_reason": "EV-05 와 EV-16 이 memory_leak 의 필수·보강 �
 REPORT = "## 요약\nts-order-service L2 memory_leak → A3 → resolved\n\n## 타임라인\n…"
 
 
-def anthropic_body(text):
-    return {"id": "msg_1", "type": "message", "role": "assistant", "model": "x", "stop_reason": "end_turn",
+def anthropic_body(text, truncated=False):
+    return {"id": "msg_1", "type": "message", "role": "assistant", "model": "x",
+            "stop_reason": "max_tokens" if truncated else "end_turn",
             "content": [{"type": "text", "text": text}]}
 
 
-def openai_body(text):
+def openai_body(text, truncated=False):
     return {"id": "chatcmpl-1", "object": "chat.completion",
-            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}]}
+            "choices": [{"index": 0, "finish_reason": "length" if truncated else "stop",
+                         "message": {"role": "assistant", "content": text}}]}
 
 
 def feature_of(body: dict) -> str:
@@ -40,31 +43,39 @@ def feature_of(body: dict) -> str:
 
 
 class Fake:
-    """요청을 기록하고 기능별 answers 로 응답. fail 이 있으면 그 예외를 던진다 (타임아웃 흉내)."""
+    """요청을 기록하고 기능별 answers 로 응답. fail 이 있으면 그 예외를 던진다 (타임아웃 흉내).
+    delay={기능: 초} 면 그 기능 응답을 그만큼 늦춘다 (explain 이 느린 경우). truncated 면 stop_reason max_tokens / finish_reason length."""
 
-    def __init__(self, provider, answers, fail=None):
+    def __init__(self, provider, answers, fail=None, delay=None, truncated=False):
         self.provider, self.answers, self.fail = provider, answers, fail
+        self.delay, self.truncated = delay or {}, truncated
         self.requests: list[tuple[httpx.Request, dict]] = []
+        self.at: list[float] = []                           # 요청마다 time.monotonic()
 
     def features(self):
         return [feature_of(b) for _, b in self.requests]
 
-    def handler(self, request: httpx.Request) -> httpx.Response:
+    async def handler(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         self.requests.append((request, body))
+        self.at.append(time.monotonic())
         if self.fail is not None:
             raise self.fail
-        answer = self.answers[feature_of(body)]
+        feature = feature_of(body)
+        if self.delay.get(feature):
+            await asyncio.sleep(self.delay[feature])
+        answer = self.answers[feature]
         text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
-        return httpx.Response(200, json=anthropic_body(text) if self.provider == "anthropic" else openai_body(text))
+        body = anthropic_body(text, self.truncated) if self.provider == "anthropic" else openai_body(text, self.truncated)
+        return httpx.Response(200, json=body)
 
 
-def llm_on(monkeypatch, provider="anthropic", answers=None, fail=None, **env) -> Fake:
+def llm_on(monkeypatch, provider="anthropic", answers=None, fail=None, delay=None, truncated=False, **env) -> Fake:
     monkeypatch.setenv("RCA_LLM_PROVIDER", provider)
     monkeypatch.setenv("RCA_LLM_API_KEY", "test-key")
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    fake = Fake(provider, answers or {"pick_cause": PICK, "explain": EXPLAIN, "report": REPORT}, fail)
+    fake = Fake(provider, answers or {"pick_cause": PICK, "explain": EXPLAIN, "report": REPORT}, fail, delay, truncated)
     monkeypatch.setattr(llm, "_transport", httpx.MockTransport(fake.handler))
     return fake
 
@@ -160,7 +171,7 @@ def test_ask_anthropic_request_shape(monkeypatch):
     assert json.loads(text) == PICK
     req, body = fake.requests[0]
     assert str(req.url) == llm.ANTHROPIC_URL and req.headers["x-api-key"] == "test-key" and req.headers["anthropic-version"]
-    assert body == {"model": "claude-sonnet-5-5", "max_tokens": llm.MAX_TOKENS, "system": "SYS",
+    assert body == {"model": "claude-sonnet-5-5", "max_tokens": llm.DEFAULT_MAX_TOKENS, "system": "SYS",
                     "messages": [{"role": "user", "content": "후보 중 하나를 골라"}]}
 
 
@@ -330,3 +341,100 @@ def test_provider_none_never_calls_transport(monkeypatch, capsys):
     assert inc["status"] == "resolved" and inc["llm"] is None and inc["report"] is None
     assert hits == [] and pipeline._bg == set()
     assert "llm" not in capsys.readouterr().out.lower()
+
+
+# ---- max_tokens 기능별 · 잘림 (실제 호출에서 explain 이 1024 에서 잘려 버려졌던 것) ----
+def test_max_tokens_per_feature(monkeypatch):
+    fake = llm_on(monkeypatch)
+    asyncio.run(llm.pick_cause([{"cause": "memory_leak"}, {"cause": "deploy_regression"}], [], "svc"))
+    asyncio.run(llm.explain({"incident_id": "INC-1"}))
+    asyncio.run(llm.report({"incident_id": "INC-1"}))
+    assert fake.features() == ["pick_cause", "explain", "report"]
+    assert [b["max_tokens"] for _, b in fake.requests] == [512, 2048, 2048] == [llm.MAX_TOKENS[f] for f in fake.features()]
+    fake = llm_on(monkeypatch, "openai")
+    asyncio.run(llm.explain({"incident_id": "INC-1"}))
+    assert fake.requests[0][1]["max_completion_tokens"] == 2048
+
+
+def test_explain_prompt_limits_length():
+    system, _ = llm.load_prompt("explain")
+    assert "400자 이내" in system.template
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+def test_explain_truncated_json_is_none_and_logged(monkeypatch, capsys, provider):
+    cut = '{"cause_reason": "memory_leak 의 필수 증거 EV-05 가 확인됐습니다. mem_mib 가 20분간 412MiB 에서 810MiB 로'
+    llm_on(monkeypatch, provider, answers={"explain": cut}, truncated=True)
+    assert asyncio.run(llm.explain({"incident_id": "INC-1"})) is None
+    out = capsys.readouterr().out
+    assert "llm 응답 잘림(max_tokens 2048)" in out                       # ask 단계: stop_reason max_tokens / finish_reason length
+    assert "explain 응답 잘림(max_tokens)으로 JSON 객체가 아님" in out    # parse 단계: 길이와 끝 40자
+    assert f"{len(cut)}자" in out and repr(cut[-40:]) in out
+
+
+def test_not_truncated_bad_json_logs_tail_without_cut_word(monkeypatch, capsys):
+    llm_on(monkeypatch, answers={"explain": "원인은 memory_leak 입니다 " * 5})
+    assert asyncio.run(llm.explain({})) is None
+    out = capsys.readouterr().out
+    assert "explain 응답이 JSON 객체가 아님" in out and "잘림" not in out and "자, 끝 " in out
+
+
+def test_truncated_report_is_kept_with_log(monkeypatch, capsys):
+    llm_on(monkeypatch, answers={"report": REPORT[:30]}, truncated=True)
+    assert asyncio.run(llm.report({"incident_id": "INC-1"})) == REPORT[:30].strip()
+    assert "llm 응답 잘림(max_tokens 2048)" in capsys.readouterr().out
+
+
+# ---- 보고서는 설명 뒤에 (실제 호출에서 report 가 explain 과 동시에 돌아 "cause_reason은 null" 이라고 썼던 것) ----
+def test_report_waits_for_slow_explain(monkeypatch, capsys):
+    fake = llm_on(monkeypatch, delay={"explain": 3.0})
+
+    async def then(inc_id):
+        assert server.store.incidents[inc_id].llm is None and not server.store.incidents[inc_id].llm_task.done()
+        return server.report_verification(verification_card(inc_id, 1))     # explain 이 아직 도는 중에 검증 카드
+
+    res, ver_res, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert ver_res["accepted"] is True and inc["status"] == "resolved"
+    assert fake.features() == ["explain", "report"]
+    assert fake.at[1] - fake.at[0] >= 2.9                                  # report 요청은 explain 응답(3초) 뒤
+    _, report_body = fake.requests[1]
+    assert EXPLAIN["cause_reason"] in report_body["messages"][0]["content"]   # 보고서 입력(incident.llm)에 설명이 담겼다
+    assert inc["llm"]["cause_reason"] == EXPLAIN["cause_reason"] and inc["report"] == REPORT
+    assert "llm_task" not in inc
+    assert "안 끝남" not in capsys.readouterr().out
+
+
+def test_report_goes_on_without_explain_after_wait(monkeypatch, capsys):
+    monkeypatch.setattr(server, "REPORT_WAIT_EXPLAIN_S", 0.2)
+    fake = llm_on(monkeypatch, delay={"explain": 1.0})
+
+    async def then(inc_id):
+        res = server.report_verification(verification_card(inc_id, 1))
+        while server._tasks:                                                 # _finish (보고서) 가 explain 보다 먼저 끝난다
+            await asyncio.gather(*list(server._tasks))
+        assert server.store.incidents[inc_id].report == REPORT and server.store.incidents[inc_id].llm is None
+        while pipeline._bg:                                                  # shield — explain 은 취소되지 않고 뒤에 붙는다
+            await asyncio.gather(*list(pipeline._bg))
+        return res
+
+    res, _, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert fake.features() == ["explain", "report"] and fake.at[1] - fake.at[0] < 0.9
+    assert '"llm": null' in fake.requests[1][1]["messages"][0]["content"]
+    assert inc["report"] == REPORT and inc["llm"]["cause_reason"] == EXPLAIN["cause_reason"]
+    assert "LLM 설명이 0.2초 안에 안 끝남 — 보고서는 설명 없이" in capsys.readouterr().out
+
+
+def test_wait_explain_without_task_or_done_returns_at_once():
+    from rca.incidents import Incident
+
+    async def main():
+        inc = Incident("INC-x", "s", 1, NOW)
+        t0 = time.monotonic()
+        await server._wait_explain(inc)                                      # llm_task None
+        inc.llm_task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+        await inc.llm_task
+        await server._wait_explain(inc)                                      # 이미 끝난 task
+        return time.monotonic() - t0
+    assert asyncio.run(main()) < 0.5

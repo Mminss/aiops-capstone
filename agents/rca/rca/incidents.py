@@ -53,6 +53,7 @@ class Incident:
     rediagnose_timer: object = field(default=None, repr=False)    # 원인 불명으로 열려 있을 때 다시 진단하는 asyncio.Task (policy rediagnose_s, server 가 만든다)
     diagnosing_timer: object = field(default=None, repr=False)    # diagnosing 으로 열린 뒤 조치 단계로 못 가면 expired 로 닫는 asyncio.Task (policy diagnosing_close_s)
     approval_ctx: object = field(default=None, repr=False)        # 승인 대기 중 멈춘 파이프라인 자리 (pipeline._Ctx). decide 가 이어 돈다
+    llm_task: object = field(default=None, repr=False)            # 뒤에서 도는 llm.explain asyncio.Task — server._finish 가 보고서 전에 기다린다 (view 엔 없음)
 
     def __post_init__(self):
         self.max_level = max(self.max_level, self.level)

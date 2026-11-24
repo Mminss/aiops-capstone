@@ -315,9 +315,11 @@ LLM 은 그 결정을 바꾸지 못한다. 하는 일은 세 가지:
 |---|---|---|---|---|
 | `pick_cause` | `cause.infer` 가 1·2위 동점(`tie_margin`)으로 "원인 불명"을 남기고 후보가 2개 이상일 때 | 후보 `[{cause, confidence, matched, missing}]` + 증거 `[{source, ev_code, detail}]` + 증거 코드 한글 설명 | 후보 **안의** 이름 하나 + 이유. 고른 후보의 confidence 가 `min_to_act` 이상일 때만 cause 로 쓴다 (`cause_reason: "LLM 선택: …"`, `llm.picked`) | 규칙 결과 그대로 (escalated "원인 없음 (원인 불명)") |
 | `explain` | 게이트 뒤 (조치가 나가기 전·승인 대기 시작) — `asyncio.create_task` 로 뒤에서, 파이프라인 시간에 붙지 않음 | `get_incident` 응답 그대로 | `llm.cause_reason`(어떤 증거가 결정적이었는지) · `llm.action_reason`(조치 순서·게이트 판정 이유), 각 2~3문장 한국어 | `llm` 에 설명 없음 |
-| `report` | 장애가 닫힌 뒤 (`store_evaluation` 다음) | `get_incident` 응답 그대로 | `report`: markdown 500자 안팎 — 요약 / 타임라인 / 원인과 증거 / 조치와 게이트 판정 / 결과 / 다음에 할 것 | `report` null |
+| `report` | 장애가 닫힌 뒤 (`store_evaluation` 다음). 뒤에서 도는 `explain` 이 아직이면 최대 20초 기다려 설명을 입력에 담는다 — 넘으면 설명 없이 | `get_incident` 응답 그대로 | `report`: markdown 500자 안팎 — 요약 / 타임라인 / 원인과 증거 / 조치와 게이트 판정 / 결과 / 다음에 할 것 | `report` null |
 
 - 후보 밖 이름·JSON 아님·빈 응답은 전부 "확인 불가"(None) 로 보고 규칙만으로 간다. 로그 `[rca] llm 확인 불가 (이유)` 한 줄.
+- 응답 상한(max_tokens)은 기능별: pick_cause 512 · explain 2048 · report 2048. 상한에 걸려 잘리면(anthropic `stop_reason: max_tokens`, openai `finish_reason: length`)
+  `[rca] llm 응답 잘림(max_tokens N) — 길이, 끝 40자` 로그. JSON 기능(pick_cause·explain)은 잘린 응답을 버리고(None), report 는 잘린 채로 쓴다.
 - 설정은 환경변수만: `RCA_LLM_PROVIDER`(anthropic | openai | none, 기본 none) · `RCA_LLM_API_KEY` · `RCA_LLM_MODEL`(기본 anthropic `claude-sonnet-5-5`, openai `gpt-4o-mini`) · `RCA_LLM_TIMEOUT_S`(기본 15).
   provider none 이거나 키가 없으면 **호출 자체가 없다** — `llm`·`report` 는 null 이고 나머지 동작은 LLM 이 없을 때와 같다.
 - 호출은 httpx 로 messages API 직접 (anthropic `/v1/messages`, openai `/v1/chat/completions`). 프롬프트는 `rca/prompts/*.md`.

@@ -735,6 +735,35 @@ RCA 에 LLM 자리를 넣되 **키 없으면 지금과 100% 같은 동작**. 새
 - explain 은 wait 모드에서 승인 대기 시작·실행 두 번 불린다 (뒤에 것이 덮어씀). 비용이 걸리면 한 번으로.
 - `report` 는 `get_incident` 에만. Knowledge 가 받을지(봉투 필드 추가)는 팀 합의 뒤.
 
+## 2026-11-24 (화) 저녁 — 실제 키로 돌려 보고 고친 것 2개 (브랜치 rca/llm)
+
+### 실제 키로 처음 돌린 결과 (고치기 전)
+mock 4개 + `run_scenario.py --inproc`, anthropic claude-sonnet-5-5. 시나리오는 exit 0 이었지만 LLM 쪽에 문제 둘.
+| 호출 | 시간 | 결과 |
+|---|---|---|
+| explain | 7.9초 | 751자 응답이 `max_tokens 1024` 에 걸려 `}` 전에 잘림 → `parse_json` None → `get_incident.llm` **null** |
+| report | 8.5초 | 595자 붙음. 그런데 explain 과 **동시에** 돌아 보고서 본문에 "cause_reason은 null입니다" 라고 씀 |
+둘 다 검증 카드 뒤에 같이 시작했다 — InProc 에선 파이프라인 뒤 첫 `await` 가 검증 카드 보내는 자리라 explain 이 그때 비로소 돌았고, 닫히면서 report 도 바로 돌았다.
+
+### 고친 것
+| # | 방법 |
+|---|---|
+| explain 잘림 | `llm.MAX_TOKENS` 상수 하나 → 기능별 dict `{pick_cause 512, explain 2048, report 2048}` (`ask` 를 직접 부르면 `DEFAULT_MAX_TOKENS` 1024). `prompts/explain.md` 에 "cause_reason·action_reason 합쳐 400자 이내" 한 줄 |
+| 잘림이 보이게 | `ask` → `_call(system, user, s, max_tokens) → (text, truncated)`. anthropic `stop_reason == max_tokens` / openai `finish_reason == length` 면 `[rca] llm 응답 잘림(max_tokens N) — 길이, 끝 40자`. `_ask_json` 이 parse 실패하면 `(기능) 응답 잘림(max_tokens)으로 JSON 객체가 아님: N자, 끝 '…'` (잘린 게 아니면 "응답이 JSON 객체가 아님: …"). report 는 잘려도 그대로 쓴다 |
+| 보고서가 설명 뒤에 | `Incident.llm_task`(view 엔 없음) 에 `_explain_later` 가 만든 task. `server._finish` 가 `llm.report` 전에 `_wait_explain`: `asyncio.wait_for(asyncio.shield(task), REPORT_WAIT_EXPLAIN_S=20)`. 타임아웃이면 `LLM 설명이 20초 안에 안 끝남 — 보고서는 설명 없이` 로그 뒤 진행, shield 라 explain 은 계속 돌아 뒤에 `llm` 에 붙는다. 실패·취소도 보고서는 막지 않는다 |
+| 테스트 (+9, 253) | `Fake` 에 `delay={기능: 초}`(핸들러 async) · `truncated`. explain 3초 Fake → report 요청이 3초 뒤에 오고 **입력에 cause_reason 이 담김** · `REPORT_WAIT_EXPLAIN_S=0.2` 로 explain 1초 → 보고서 먼저(입력 `"llm": null`), 로그 "안 끝남", explain 은 뒤에 붙음 · 잘린 JSON(anthropic·openai) → None + "잘림" 로그 · 기능별 max_tokens 512/2048/2048 · `_wait_explain` 이 task 없음·끝남이면 즉시 |
+
+### 고친 뒤 실제 키로 다시 (같은 대본)
+| 실행 | explain | report | 비고 |
+|---|---|---|---|
+| 1 (기본 TIMEOUT 15초) | 8.2초, 453자, 잘림 없음 → `llm.cause_reason·action_reason` 채워짐 | **15초 타임아웃** → report null | report 가 explain 뒤에 돌긴 했지만 2048 토큰을 받자 응답이 길어져 15초를 넘김 |
+| 2·3 (`RCA_LLM_TIMEOUT_S=45`) | 7.9초, 453자 | 12.5초 / ~13초, 1432자 / 1486자 | 보고서 "원인과 증거" 절에 `cause_reason(llm): …` 이 들어옴 — 설명 뒤에 쓴 게 확인됨 |
+`get_incident.llm` 예: cause_reason "mem_mib 412→810MiB의 20분 우상향(EV-05)에 OOMKilled(EV-06), 전조 패턴(EV-16), SLO 위반 예측 0.78(EV-17)이 겹쳐 memory_leak(신뢰도 0.9)로 판정했다. …", action_reason "rollback(A11, 0.5319)은 점수가 가장 높지만 schema_changed를 알 수 없어 require_approval … A3 … auto …".
+
+### 남은 것
+- **report 가 길어졌다**: max_tokens 1024→2048 뒤 보고서가 1400자 안팎(SPEC "500자 안팎" 의 3배), 12~15초. 기본 `RCA_LLM_TIMEOUT_S` 15초로는 절반쯤 타임아웃. 고르기: (a) `prompts/report.md` 에 글자 수 상한을 박음 (b) report 만 max_tokens 1024 로 되돌림 (c) 기본 타임아웃을 30초로. 이번엔 손대지 않고 env 로만 돌렸다.
+- explain 은 wait 모드에서 두 번 불린다(승인 대기 시작·실행) — `llm_task` 는 뒤의 것으로 덮인다. 보고서는 뒤의 것을 기다리니 문제 없음.
+
 ## 2026-11-26 (목) — 11/25 실환경 통합 테스트에서 나온 문제 수정 (브랜치 rca/fix-integ-1125)
 
 ### 시킨 것

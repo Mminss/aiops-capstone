@@ -407,6 +407,26 @@ def evaluation_payload(inc: Incident, ver: Envelope, reward_value: float | None 
     }
 
 
+REPORT_WAIT_EXPLAIN_S = 20.0        # 보고서 전에 뒤에서 도는 explain 을 기다리는 최대 초 — 넘으면 설명 없이 보고서
+
+
+async def _wait_explain(inc: Incident):
+    """llm.report 가 cause_reason·action_reason 을 입력에 담도록, 아직 도는 explain(inc.llm_task)을 최대 REPORT_WAIT_EXPLAIN_S 기다린다.
+    타임아웃·실패는 무시하고 보고서로 넘어간다 (shield — explain 은 계속 돌아 나중에 inc.llm 에 붙는다)."""
+    task = inc.llm_task
+    if task is None or task.done():
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(task), REPORT_WAIT_EXPLAIN_S)
+    except TimeoutError:
+        say(f"{inc.incident_id} LLM 설명이 {REPORT_WAIT_EXPLAIN_S:g}초 안에 안 끝남 — 보고서는 설명 없이")
+    except asyncio.CancelledError:
+        if not task.cancelled():        # _finish 자신이 취소된 것
+            raise
+    except Exception:                   # explain 은 안에서 다 잡지만, 혹시라도 보고서는 막지 않는다
+        pass
+
+
 async def _finish(inc: Incident, ver: Envelope):
     r = _reward(inc, ver)
     payload = evaluation_payload(inc, ver, r["reward"])
@@ -420,6 +440,7 @@ async def _finish(inc: Incident, ver: Envelope):
         say(f"{inc.incident_id} store_evaluation → {res}")
     # LLM 보고서 (키 있을 때만). get_incident 의 report 로만 — store_evaluation payload 에는 넣지 않는다 (Knowledge 봉투가 거절할 수 있음)
     if llm.enabled():
+        await _wait_explain(inc)
         rep = await llm.report(inc.view())
         if rep:
             inc.report = rep

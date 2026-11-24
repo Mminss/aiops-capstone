@@ -241,6 +241,7 @@ def _explain_later(inc: Incident):
     task = loop.create_task(_explain(inc))
     _bg.add(task)
     task.add_done_callback(_bg.discard)
+    inc.llm_task = task                  # server._finish 가 보고서 쓰기 전에 이 설명을 기다린다 (REPORT_WAIT_EXPLAIN_S)
 
 
 async def _explain(inc: Incident):
