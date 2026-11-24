@@ -18,9 +18,10 @@ import os
 from dataclasses import dataclass, field
 
 from .documents import Section, load_sections
-from .embedding import build_embedder
+from .embedding import build_embedder, normalize
 from .store import KnowledgeStore, record_search_text
 from .vectors import DocIndex, Hit
+from .query import ParsedQuery, parse
 from .weights import Weights
 
 log = logging.getLogger("knowledge.hybrid")
@@ -89,8 +90,22 @@ class HybridRetriever:
         return self.index.sync([case_section(incident, record) for incident, record in store.list_cases()],
                                scope={CASE_TYPE})
 
-    def embed_query(self, query: str) -> list[float]:
-        return self.index.embedder.embed_query(query)
+    def embed_query(self, query: str | ParsedQuery) -> list[float]:
+        """query 벡터. 증거 조각이 여럿이면(RCA query) 조각마다 임베딩해 평균한다.
+
+        통째로 넣으면 모델이 앞 128토큰 근처에서 잘라 뒤쪽 증거를 버린다. 증거 코드가 없는 조각
+        (소진율 · SLO 예측처럼 어느 장애에나 붙는 것)은 절반 무게로 넣는다.
+        """
+        parsed = query if isinstance(query, ParsedQuery) else parse(query)
+        embedder = self.index.embedder
+        if len(parsed.fragments) < 2:
+            return embedder.embed_query(parsed.text)
+        total: list[float] = []
+        for part, codes in zip(parsed.fragments, parsed.fragment_codes):
+            vector = embedder.embed_query(part)
+            weight = 1.0 if codes else 0.5
+            total = [t + weight * x for t, x in zip(total, vector)] if total else [weight * x for x in vector]
+        return normalize(total)
 
     def case_similarity(self, store: KnowledgeStore, vector: list[float]) -> dict[str, float]:
         """incident_id → query 와의 코사인 유사도 (모든 사례)."""
@@ -109,13 +124,18 @@ class HybridRetriever:
         return found
 
     @staticmethod
-    def rank(candidates: list[Candidate], causes: set[str], weights: Weights,
+    def rank(candidates: list[Candidate], causes: dict[str, float] | set[str], weights: Weights,
              k: int | None = 2) -> list[RunbookHit]:
-        """점수 = 벡터 + 가중치 × 단어 일치 + 원인·조치 가점. 기준값 미만은 빼고 문서마다 하나, 최대 k개 (None 이면 전부)."""
+        """점수 = 벡터 + 가중치 × 단어 일치 + 원인·조치 가점. 기준값 미만은 빼고 문서마다 하나, 최대 k개 (None 이면 전부).
+
+        원인 가점 = cause_boost × (조각이 다루는 원인 중 가장 큰 원인 비중). 여러 원인에 걸친 조치 문서(A1 등)가
+        원인 하나만 겹쳐도 원인 문서와 같은 가점을 받지 않게 비중으로 준다. causes 가 set 이면 모두 1.0.
+        """
+        shares = causes if isinstance(causes, dict) else {cause: 1.0 for cause in causes}
         ranked = []
         for c in candidates:
             score = c.hit.score + weights.keyword * c.keyword
-            score += weights.cause_boost if causes & set(c.hit.causes) else 0
+            score += weights.cause_boost * max((shares.get(cause, 0.0) for cause in c.hit.causes), default=0.0)
             score += weights.action_boost if c.actions else 0
             ranked.append(RunbookHit(c.hit, round(score, 4), round(c.keyword, 4)))
         ranked.sort(key=lambda item: (-item.score, item.hit.chunk_id))
@@ -128,7 +148,7 @@ class HybridRetriever:
                 break
         return picked
 
-    def runbooks(self, query: str, vector: list[float], words: set[str], causes: set[str],
+    def runbooks(self, query: str, vector: list[float], words: set[str], causes: dict[str, float] | set[str],
                  k: int = 2, weights: Weights | None = None) -> list[RunbookHit]:
         """런북 조각 최대 k개, 문서마다 하나."""
         return self.rank(self.candidates(query, vector, words), causes, weights or Weights(), k)
