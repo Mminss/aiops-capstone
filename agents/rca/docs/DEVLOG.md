@@ -641,3 +641,44 @@ outcome 0이면 이득 항 0, −1이면 −1 고정. `store_evaluation actions[
 - `_approval_timeout` 경로는 이어 도는 동안 온 카드로 한 바퀴 더 돌지 않는다(server의 rerun 루프는 `_guarded`에만). 끝이 verifying/awaiting이면 어차피 안 돌고, escalated면 다음 카드가 새로 돌린다 — 타이머를 server 쪽으로 옮길지는 다음.
 - HTTP 모드 `--approve`는 서버가 wait 모드여야 한다. 팀 공용 서버 기본은 recommend(policy.yaml) — 시연에서 승인 대기를 보여주려면 `RCA_APPROVAL_MODE=wait python -m rca.server`.
 - kind 꺼짐 → 승인 뒤 재확인 dry-run ok None(경고 통과). 켜고 `RCA_EXECUTE=1 … --approve` 재확인은 그대로 남음.
+
+## 2026-11-23 (일) — 11/25 실환경 통합 테스트 준비 (브랜치 rca/integration-prep)
+
+### 시킨 것
+두 가지만, 작게. (1) L1 에서 조치 후보가 단계 때문에 없을 때 escalated 하지 않기. (2) 로그 줄마다 시각.
+하지 말 것: level.py 수정 · action_catalog.yaml levels(팀 결정 대기) · 새 라이브러리 · 줄끝 변경 — 지킴.
+
+### 왜
+- Metric 예측 카드가 horizon 15분(L1)으로 오는데 memory_leak 조치(A11·A3·A7)는 전부 `levels ≥ 2` 라 예측 카드가 오자마자
+  `escalated "단계 1에서 낼 수 있는 조치 후보 없음"` 으로 찍혔다. 원인 불명 L1 과 같은 취급으로 L2(탐지) 카드를 기다리는 게 맞다.
+- 통합 테스트 날 "카드 받은 시각 / 보낸 시각" 을 로그에서 뽑아야 하는데 `[rca]` 줄에 시각이 없었다.
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| ① L1 후보 없음 | `pipeline.run`: `if not plan.candidates` 에서 `inc.level <= WAIT_LEVEL` 이면 escalate 대신 `status diagnosing`, `note "조치 가능 단계 대기 — 단계 1에서 낼 수 있는 조치 없음 (원인 memory_leak)"` 으로 두고 return. `action_plan`(제외 사유)·`cause`·`confidence` 는 그대로 → get_incident 에 보인다. L2 이상은 지금처럼 escalated. 단계가 오르면 server 의 "단계 오르면 다시 돈다" 경로(`inc.level > prev_level → _start_pipeline`)가 그대로 다시 돌린다 — diagnosing 은 NO_RERUN 이 아니고 타이머도 없다 |
+| ② 시각 | `rca/logline.py` `say(msg)` → `print(f"{now} [rca] {msg}", flush=True)`, 시각은 `datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")` (서버 PC 로컬 오프셋). `print(f"[rca] …", flush=True)` 39곳(server·pipeline·clients·actuator·adapters) 전부 `say(...)` 로. `"[rca] "` 접두는 그대로라 `tests/test_clients.py` 의 부분 문자열 검사 안 깨짐. `[card]`·`[approve]` 줄은 손대지 않음(아래 새 줄이 같은 정보를 시각과 함께 찍는다) |
+| ② 새 줄 | (a) `report_evidence` 수락 직후 `"{INC} 카드 수신 {source} {type} {service} msg_id= level= status= new|attached"` (level 0 보관은 `(보관) … status=kept`), (b) `report_verification` 수락 직후 `"{INC} 검증 카드 수신 outcome= revised= msg_id="`, (c) `metric.start_verification` 호출 직전 `"{INC} start_verification 보냄 action= t0="`, (d) `knowledge.store_evaluation` 직전 `"{INC} store_evaluation 보냄 status= reward="`, (e) `approve_action` 받자마자 `"{INC} approve_action {decision} by {approver}"`, 거절 카드는 `_log` 에서 `"카드 거절 {source} {type} msg_id= error={code} ({field}: {message})"` |
+| 테스트 | `test_no_candidate_at_level_1_escalates` → `test_no_candidate_at_level_1_keeps_diagnosing` (diagnosing · cause memory_leak · actions [] · note "조치 가능 단계 대기" · action_plan 전부 excluded · 타이머 없음). `test_no_candidate_at_level_2_escalates` (planner.plan 을 빈 Plan 으로 바꿔 L2 → escalated). server: `test_l1_no_candidate_waits_then_l2_card_reruns_to_verifying` — horizon 15 카드 → L1 diagnosing 대기, horizon 10 카드 → attached·L2·run 다시 → verifying A3, search_cases 2번·start_verification 1번, "카드 수신"·"start_verification 보냄" 줄 확인 |
+| 문서 | `docs/서버_운영.md` 7절 "통합 테스트 날 결과 뽑기": peek.py 로 get_incident JSON 저장, tmux capture-pane 로 로그 저장, "카드 수신"·"보냄" grep 한 줄 |
+
+### 결과
+- `pytest` 224 passed (새 테스트 2 + 이름 바꾼 1).
+- mock 4개 띄우고 `python tests/run_scenario.py --inproc` exit 0 — 로그 줄에 시각이 앞에 붙는다:
+```
+2026-11-23T17:33:17+09:00 [rca] INC-20261123-001 카드 수신 log prediction ts-order-service msg_id=log-… level=1 status=received new
+2026-11-23T17:33:17+09:00 [rca] INC-20261123-001 카드 수신 metric prediction ts-order-service msg_id=met-… level=2 status=diagnosing attached
+2026-11-23T17:34:24+09:00 [rca] INC-20261123-001 start_verification 보냄 action=A3 t0=2026-11-23T08:33:27.306Z
+2026-11-23T17:34:25+09:00 [rca] INC-20261123-001 검증 카드 수신 outcome=+1 revised=False msg_id=met-ver-…
+2026-11-23T17:34:25+09:00 [rca] INC-20261123-001 store_evaluation 보냄 status=resolved reward=0.364
+   cause = memory_leak (0.9) OK · actions = ['A3'] OK · status = resolved OK · approval= 승인 대기 없음 — A11 추천만 (recommend 모드)
+```
+- `python tests/run_scenario.py --inproc --approve` exit 0 — `… [rca] INC-20261123-001 approve_action approve by run_scenario` →
+  A11 승인 뒤 dry-run 확인 못 함(kubectl 15초 타임아웃, 이 PC 의 kind 는 꺼져 있음) → 경고 통과 → verifying → resolved. actions = ['A11'] OK.
+- 대본의 L1 → L2 전환은 Log 카드 한 바퀴가 도는 중에 Metric 카드가 붙어 단계가 2 가 된 채로 첫 바퀴가 끝나는 경로(escalated "원인 없음" → rerun)
+  라 ① 이 바뀐 곳은 거치지 않는다. ① 은 `test_l1_no_candidate_waits_then_l2_card_reruns_to_verifying`(horizon 15 → 10) 로 확인.
+
+### 남은 것
+- L1 "조치 가능 단계 대기" 는 타이머 없이 열린 채로 있다(원인 불명 L1 과 같게). L2 카드가 끝내 안 오면 언제 닫을지는 팀 결정.
+- `rules/action_catalog.yaml` 의 levels 는 그대로 — A3(levels [2,3])를 L1 에서도 낼지는 팀 결정 대기.
+- `[card]`·`[approve]` 줄에도 시각을 붙일지(지금은 새 `[rca]` 줄이 대신한다).

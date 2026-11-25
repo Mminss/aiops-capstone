@@ -19,6 +19,8 @@ import anyio
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
+from rca.logline import say
+
 DEFAULT_URLS = {
     "metric": "http://localhost:8101/mcp",
     "log": "http://localhost:8102/mcp",
@@ -70,7 +72,7 @@ async def acall(agent: str, tool: str, timeout_s: float = 5, **args) -> Any | No
                     reason = _first_cause(e)
     except TimeoutError:
         reason = f"재시도 포함 호출 총합 {MAX_TIMEOUT_S}초 초과"
-    print(f"[rca] {agent}.{tool} 확인 불가 ({reason})", flush=True)
+    say(f"{agent}.{tool} 확인 불가 ({reason})")
     return None
 
 

@@ -19,6 +19,7 @@ from common.envelope import Envelope, new_res_id, parse_card, reject
 from rca import actuator, clients, gate, pipeline, planner, reward
 from rca.incidents import KEEP_SECONDS, Incident, IncidentStore, iso
 from rca.level import LevelJudge
+from rca.logline import say
 from rca.planner import load_policy
 
 EVIDENCE_TYPES = {"detection", "prediction", "evidence"}
@@ -101,6 +102,8 @@ def _log(card: dict, res: dict) -> dict:
     else:
         e = res.get("error") or {}
         tail = f"REJECTED code={e.get('code')} field={e.get('field')}"
+        say(f"카드 거절 {c.get('source')} {c.get('type')} msg_id={c.get('msg_id')} "
+            f"error={e.get('code')} ({e.get('field')}: {e.get('message')})")
     print(f"{head} → {tail}", flush=True)
     return res
 
@@ -138,10 +141,13 @@ def _report_evidence(card: dict) -> dict:
     if hit is None:
         res |= {"incident_id": None, "service": env.service, "level": 0, "attached": False,
                 "note": f"kept_as_supporting_evidence_{KEEP_SECONDS}s"}
+        say(f"(보관) 카드 수신 {env.source} {env.type} {env.service} msg_id={env.msg_id} level=0 status=kept new")
     else:
         inc, attached = hit
         res |= {"incident_id": inc.incident_id, "service": env.service, "level": inc.level,
                 "attached": attached}
+        say(f"{inc.incident_id} 카드 수신 {env.source} {env.type} {env.service} msg_id={env.msg_id} "
+            f"level={inc.level} status={inc.status} {'attached' if attached else 'new'}")
         if attached and inc.pending_approval is not None:   # 승인 대기(또는 추천 기록) 뒤 붙은 카드 수·시각 — 사람이 급한지 보게
             inc.pending_approval["cards_since"] = inc.pending_approval.get("cards_since", 0) + 1
             inc.pending_approval["last_card_at"] = iso(now)
@@ -154,7 +160,7 @@ def _report_evidence(card: dict) -> dict:
 def _start_pipeline(inc: Incident):
     """pipeline.run 을 뒤에서 돌린다. 응답은 기다리지 않는다."""
     if inc.status in NO_RERUN:
-        print(f"[rca] {inc.incident_id} {inc.status} 중 — 카드만 붙임, 파이프라인 다시 안 돌림", flush=True)
+        say(f"{inc.incident_id} {inc.status} 중 — 카드만 붙임, 파이프라인 다시 안 돌림")
         return
     if inc.pipeline_running:
         inc.rerun = True                # 겹쳐 돌리지 않고, 끝난 뒤 새 카드까지 넣어 한 번 더
@@ -218,6 +224,7 @@ def _report_verification(card: dict) -> dict:
     now = datetime.now(timezone.utc)
     inc.verifications.append(env)
     res = {"accepted": True, "msg_id": new_res_id(now), "reply_to": env.msg_id}
+    say(f"{inc.incident_id} 검증 카드 수신 outcome={outcome:+d} revised={env.context.get('revised')} msg_id={env.msg_id}")
     if not inc.is_open:
         if env.context.get("revised") is True and outcome in REVISED:
             res["note"] = _revise(inc, env, outcome, now)
@@ -229,7 +236,7 @@ def _report_verification(card: dict) -> dict:
         status, note = OUTCOMES[outcome]
         inc.outcome = outcome
         inc.close(status, note, now)
-        print(f"[rca] {inc.incident_id} {status} (outcome {outcome:+d})" + (f": {note}" if note else ""), flush=True)
+        say(f"{inc.incident_id} {status} (outcome {outcome:+d})" + (f": {note}" if note else ""))
         _after_close(inc, env)
     store.seen_msg[env.msg_id] = res
     return res
@@ -239,14 +246,14 @@ def _revise(inc: Incident, env: Envelope, outcome: int, now: datetime) -> str:
     """닫힌 장애의 정정(revised: true, outcome −1·0). −1 이고 실행됐고 아직 안 되돌렸으면 롤백(→ rolled_back), 아니면 REVISED 표대로
     escalated 로 다시 닫는다. 둘 다 뒤에서 점수표 정정 + store_evaluation 재전송(같은 incident_id). 응답 note 를 돌려준다."""
     before = inc.status
-    print(f"[rca] {inc.incident_id} 정정 카드 (revised, outcome {inc.outcome} → {outcome:+d}, 상태 {before})", flush=True)
+    say(f"{inc.incident_id} 정정 카드 (revised, outcome {inc.outcome} → {outcome:+d}, 상태 {before})")
     if outcome == -1 and _rollback_possible(inc):
         _start_rollback(inc, env, outcome)
         return f"revised ({before} → rolling back)"
     status, note = REVISED[outcome]
     inc.outcome = outcome
     inc.close(status, note, now)
-    print(f"[rca] {inc.incident_id} {status} (정정 outcome {outcome:+d}): {note}", flush=True)
+    say(f"{inc.incident_id} {status} (정정 outcome {outcome:+d}): {note}")
     _after_close(inc, env)
     return f"revised ({before} → {status})"
 
@@ -272,7 +279,7 @@ def _start_rollback(inc: Incident, ver: Envelope, outcome: int):
     if inc.verification_timer is not None:
         inc.verification_timer.cancel()
         inc.verification_timer = None
-    print(f"[rca] {inc.incident_id} outcome {outcome:+d} → 롤백 실행: {inc.actions[0]['rollback_command']}", flush=True)
+    say(f"{inc.incident_id} outcome {outcome:+d} → 롤백 실행: {inc.actions[0]['rollback_command']}")
     task = asyncio.get_running_loop().create_task(_rollback_then_close(inc, ver))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
@@ -287,10 +294,10 @@ async def _rollback_then_close(inc: Incident, ver: Envelope):
     a["rolled_back"] = pipeline.execution_view(rb, datetime.now(timezone.utc))
     if rb.get("ok") is True:
         inc.close("rolled_back", None)
-        print(f"[rca] {inc.incident_id} rolled_back: {rb['command']} → {a['rolled_back']['output']}", flush=True)
+        say(f"{inc.incident_id} rolled_back: {rb['command']} → {a['rolled_back']['output']}")
     else:
         inc.close("escalated", f"롤백 실패: {rb.get('reason') or a['rolled_back']['output']}")
-        print(f"[rca] {inc.incident_id} escalated: {inc.note}", flush=True)
+        say(f"{inc.incident_id} escalated: {inc.note}")
     await _finish(inc, ver)
 
 
@@ -314,7 +321,7 @@ def _reward(inc: Incident, ver: Envelope) -> dict:
         r = reward.compute(inc, ver.context, planner.candidate(action_id) if action_id else None, load_policy())
     except (KeyError, ValueError, TypeError) as e:
         r = {"reward": float(inc.outcome), "terms": None}
-        print(f"[rca] {inc.incident_id} 보상 계산 실패 ({type(e).__name__}: {e}) — reward=outcome {inc.outcome:+d} 로 대신", flush=True)
+        say(f"{inc.incident_id} 보상 계산 실패 ({type(e).__name__}: {e}) — reward=outcome {inc.outcome:+d} 로 대신")
     if inc.actions:
         inc.actions[0]["reward"] = r
     return r
@@ -323,14 +330,13 @@ def _reward(inc: Incident, ver: Envelope) -> dict:
 def _learn(inc: Incident, action_id: str | None, r: dict):
     """점수표 갱신: planner.update(reward=보상 공식 값). 로그에 항별 값을 같이 찍는다."""
     if inc.cause is None or action_id is None:
-        print(f"[rca] {inc.incident_id} 점수표 갱신 안 함 (cause={inc.cause} action_id={action_id})", flush=True)
+        say(f"{inc.incident_id} 점수표 갱신 안 함 (cause={inc.cause} action_id={action_id})")
         return
     try:
         after = planner.update(inc.cause, inc.level, action_id, reward=r["reward"])
-        print(f"[rca] {inc.incident_id} 점수표 {inc.cause}/L{inc.level}/{action_id} outcome={inc.outcome:+d} {reward.fmt(r)} → {after}",
-              flush=True)
+        say(f"{inc.incident_id} 점수표 {inc.cause}/L{inc.level}/{action_id} outcome={inc.outcome:+d} {reward.fmt(r)} → {after}")
     except (ValueError, OSError) as e:
-        print(f"[rca] {inc.incident_id} 점수표 갱신 실패 ({type(e).__name__}: {e})", flush=True)
+        say(f"{inc.incident_id} 점수표 갱신 실패 ({type(e).__name__}: {e})")
 
 
 def evaluation_payload(inc: Incident, ver: Envelope, reward_value: float | None = None) -> dict:
@@ -362,12 +368,13 @@ async def _finish(inc: Incident, ver: Envelope):
     r = _reward(inc, ver)
     payload = evaluation_payload(inc, ver, r["reward"])
     _learn(inc, payload["action_id"], r)
+    say(f"{inc.incident_id} store_evaluation 보냄 status={inc.status} reward={r['reward']}")
     res = await clients.acall("knowledge", "store_evaluation", **payload)
     inc.evaluation = res if isinstance(res, dict) else None
     if inc.evaluation is None:
-        print(f"[rca] {inc.incident_id} knowledge.store_evaluation 확인 불가 — 장애는 {inc.status} 로 닫힌 채로", flush=True)
+        say(f"{inc.incident_id} knowledge.store_evaluation 확인 불가 — 장애는 {inc.status} 로 닫힌 채로")
     else:
-        print(f"[rca] {inc.incident_id} store_evaluation → {res}", flush=True)
+        say(f"{inc.incident_id} store_evaluation → {res}")
 
 
 # Metric·Log 명세 v1이 쓰는 이름. 동작은 같다.
@@ -391,6 +398,7 @@ def approve_action(incident_id: str, action_id: str, decision: str, approver: st
     응답 {accepted, incident_id, action_id, decision, status}. 모르는 incident → unknown_incident,
     대기 중이 아니거나 action_id 가 다르면 invalid_envelope(field action_id).
     recommend 모드에서 추천만 남은 장애(pending_approval.kind recommendation — auto 후보가 이미 진행)는 "추천만, 승인 대기 아님" 으로 거절."""
+    say(f"{incident_id} approve_action {decision} by {approver}")
     res = _approve_action(incident_id, action_id, decision, approver, note)
     tail = f"{res['status']}" if res.get("accepted") else f"REJECTED code={res['error']['code']} field={res['error']['field']}"
     print(f"[approve] {incident_id} {action_id} {decision} approver={approver} → {tail}", flush=True)
@@ -447,5 +455,5 @@ def get_incident(incident_id: str | None = None, service: str | None = None) -> 
 if __name__ == "__main__":
     # Windows 콘솔(cp949)에서 로그의 '—' 같은 글자가 UnicodeEncodeError 로 파이프라인을 죽이지 않게
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    print(f"[rca] MCP 서버 http://{HOST}:{PORT}/mcp (RCA_HOST·RCA_PORT 로 바꿈)", flush=True)
+    say(f"MCP 서버 http://{HOST}:{PORT}/mcp (RCA_HOST·RCA_PORT 로 바꿈)")
     mcp.run(transport="streamable-http")

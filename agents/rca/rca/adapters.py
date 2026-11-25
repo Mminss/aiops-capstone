@@ -9,6 +9,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from rca.logline import say
+
 LOG_TOP_KEYS = ("template_id", "text", "count", "baseline")
 
 
@@ -48,7 +50,7 @@ def parse_response(raw: Any) -> Response | None:
     try:
         return Response.model_validate(raw)
     except ValidationError as e:
-        print(f"[rca] 응답 형식 이상 ({e.errors()[0]['loc']}: {e.errors()[0]['msg']})", flush=True)
+        say(f"응답 형식 이상 ({e.errors()[0]['loc']}: {e.errors()[0]['msg']})")
         return None
 
 

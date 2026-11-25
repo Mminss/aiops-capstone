@@ -112,14 +112,31 @@ def test_unknown_cause_escalates(monkeypatch, capsys):
     assert inc.note.startswith("원인 없음")
 
 
-def test_no_candidate_at_level_1_escalates(monkeypatch, capsys):
+def test_no_candidate_at_level_1_keeps_diagnosing(monkeypatch, capsys):
+    """L1 예측 카드로 원인(memory_leak)은 나왔지만 조치가 전부 levels ≥ 2 → escalated 가 아니라 diagnosing 으로 L2 카드를 기다린다.
+    action_plan(제외 사유)·cause·confidence 는 그대로 남아 get_incident 에서 보인다."""
     fake_agents(monkeypatch)
     inc = incident(log_prediction(), metric_prediction())
     inc.level = 1                                            # memory_leak 조치는 전부 levels ≥ 2
     run(inc)
-    assert inc.status == "escalated" and inc.cause == "memory_leak"
+    assert inc.status == "diagnosing" and inc.cause == "memory_leak" and inc.confidence >= 0.8
+    assert inc.actions == [] and inc.action_plan and all(a.get("excluded") for a in inc.action_plan)
+    assert "levels" in inc.action_plan[0]["reason"] and "1 없음" in inc.action_plan[0]["reason"]
+    assert inc.note.startswith("조치 가능 단계 대기") and "원인 memory_leak" in inc.note
+    assert inc.escalate_timer is None and inc.is_open
+    assert "diagnosing 유지: 조치 가능 단계 대기" in capsys.readouterr().out
+
+
+def test_no_candidate_at_level_2_escalates(monkeypatch, capsys):
+    """같은 상황이 L2 면 지금처럼 escalated (memory_leak 후보가 L2 에 있으므로 planner 를 빈 Plan 으로 바꿔 본다)."""
+    from rca.planner import Plan
+    fake_agents(monkeypatch)
+    monkeypatch.setattr(pipeline.planner, "plan",
+                        lambda cause, level: Plan(cause, level, excluded=[{"action_id": "A3", "reason": f"levels [3, 4]에 {level} 없음"}]))
+    inc = run(incident(log_prediction(), metric_prediction()))   # incident() 는 level 2
+    assert inc.level == 2 and inc.status == "escalated" and inc.cause == "memory_leak"
     assert inc.actions == [] and all(a.get("excluded") for a in inc.action_plan)
-    assert "후보 없음" in inc.note
+    assert inc.note == "단계 2에서 낼 수 있는 조치 후보 없음"
 
 
 def test_metric_silent_at_verification_escalates(monkeypatch, capsys):

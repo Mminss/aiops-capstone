@@ -39,6 +39,7 @@ import subprocess
 from datetime import datetime, timezone
 
 from rca.incidents import iso
+from rca.logline import say
 from rca.planner import ActionCandidate
 
 KUBECTL = "kubectl"
@@ -90,12 +91,12 @@ def deployment_snapshot(name: str) -> dict | None:
         return None
     r = _run(f"{KUBECTL} get deployment/{name} -o json")
     if not r["ok"]:
-        print(f"[rca] {name} Deployment 확인 불가 ({r['reason']})", flush=True)
+        say(f"{name} Deployment 확인 불가 ({r['reason']})")
         return None
     try:
         obj = json.loads(r["stdout"])
     except ValueError:
-        print(f"[rca] {name} Deployment 응답이 JSON 이 아님: {short_reason(r['stdout'])}", flush=True)
+        say(f"{name} Deployment 응답이 JSON 이 아님: {short_reason(r['stdout'])}")
         return None
     spec = obj.get("spec") or {}
     containers = ((spec.get("template") or {}).get("spec") or {}).get("containers") or [{}]
@@ -104,19 +105,19 @@ def deployment_snapshot(name: str) -> dict | None:
     replicas = spec.get("replicas")
     if isinstance(replicas, bool) or not isinstance(replicas, int):
         if replicas is not None:
-            print(f"[rca] {name} replicas 값을 읽을 수 없음: {replicas!r}", flush=True)
+            say(f"{name} replicas 값을 읽을 수 없음: {replicas!r}")
         replicas = None
     cpu = limits.get("cpu")
     if cpu is not None:
         try:
             cpu = parse_cpu_cores(cpu)
         except ValueError as e:
-            print(f"[rca] {name} {e}", flush=True)
+            say(f"{name} {e}")
             cpu = None
     memory = limits.get("memory")
     memory = str(memory).strip() or None if memory is not None else None
     snap = {"replicas": replicas, "cpu_limit_cores": cpu, "memory_limit": memory}
-    print(f"[rca] {name} deployment: replicas={replicas} cpu_limit={cpu} memory_limit={memory}", flush=True)
+    say(f"{name} deployment: replicas={replicas} cpu_limit={cpu} memory_limit={memory}")
     return snap
 
 
@@ -231,7 +232,7 @@ def dry_run(candidate: ActionCandidate, target: dict) -> dict:
 def _apply(command: str, what: str) -> dict:
     """실제 적용 공통. RCA_EXECUTE=1 이 아니면 거부하고 로그만."""
     if os.environ.get("RCA_EXECUTE") != "1":
-        print(f"[rca] {what} 거부 (RCA_EXECUTE=1 아님): {command}", flush=True)
+        say(f"{what} 거부 (RCA_EXECUTE=1 아님): {command}")
         return _result(False, command, "RCA_EXECUTE=1 아님 — 실제 실행 거부") | {"executed": False}
     if shutil.which(KUBECTL) is None:
         return _result(None, command, "kubectl 없음") | {"executed": False}
