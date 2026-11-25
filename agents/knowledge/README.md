@@ -67,6 +67,32 @@ PostgreSQL URL을 지정한다.
 export KNOWLEDGE_DB_URL='postgresql+psycopg://user:password@host:5432/knowledge'
 ```
 
+## 문서 벡터 검색 (구현 6·7단계)
+
+런북·정책 문서(`docs/runbooks/`)를 `##` 절 단위 조각으로 임베딩해 `doc_chunk` 테이블에 저장하고, query와 가까운 조각을 찾는다.
+아직 `search_cases` 응답에는 넣지 않았다 (8단계 하이브리드에서 RCA와 응답 모양을 정한 뒤 연결).
+
+| 파일 | 역할 |
+|---|---|
+| `embedding.py` | 문장 → 벡터. `KNOWLEDGE_EMBED_MODEL`로 모델을 바꾼다 |
+| `vectors.py` | `DocIndex.sync()` 바뀐 조각만 다시 임베딩, `DocIndex.search()` 가까운 조각 k개 |
+
+- **임베딩 모델**: 기본 `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384차원, 0.22GB, 한국어·영어 같은 공간, CPU로 충분).
+  mpnet(1GB)과 비교했을 때 증상 query는 둘 다 정답 런북을 1위로 찾았고, 큰 모델이 확실히 낫지 않아 작은 쪽을 쓴다.
+  `hash`는 모델 없이 단어 해시로 만든 벡터로, 테스트·CI용이다.
+- **청크 = `##` 절 하나**: MiniLM은 입력을 128토큰 근처에서 잘라서, 명세 시작값(500~800토큰)으로 이어 붙이면 뒷부분이 버려진다.
+- **저장**: `KNOWLEDGE_DB_URL`과 같은 DB. PostgreSQL이면 pgvector `vector` 열과 `<=>`(코사인 거리), SQLite면 파이썬 계산.
+- **약한 점**: "롤백해도 되는 조건"처럼 조치 이름만 있는 짧은 query는 벡터만으로 잘 못 찾는다 → 8단계에서 단어 일치·메타데이터 점수로 보완.
+
+```bash
+pip install -e ".[rag]"                       # fastembed (처음 실행 때 모델 내려받음)
+export KNOWLEDGE_EMBED_CACHE=~/mins/models    # 서버: 모델 파일 위치 (~/mins 안)
+PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.vectors sync
+PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.vectors search "메모리 계속 증가 후 OOMKilled" -k 3
+```
+
+pgvector는 서버에서 Docker로 `127.0.0.1:15432`에 띄운다 (서버 기존 PostgreSQL이 5432). 데이터는 `~/mins` 아래.
+
 ## 실행
 
 레포 루트에서:
@@ -91,4 +117,11 @@ PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.server
 
 ```bash
 .venv/bin/python -m pytest -q
+```
+
+벡터 검색의 PostgreSQL 경로와 실제 모델 품질은 선택 테스트다:
+
+```bash
+KNOWLEDGE_TEST_PG_URL=postgresql+psycopg://<user>@localhost/knowledge_vec_test \
+KNOWLEDGE_TEST_EMBED=1 .venv/bin/python -m pytest -q tests/test_knowledge_vectors.py
 ```

@@ -15,6 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 ml = ["torch>=2.2", "numpy>=1.26"]  # LOG_MODEL · METRIC_MODEL 쓸 때만. 학습(ml/)엔 pandas·pyarrow·scikit-learn 도
+rag = ["fastembed>=0.4"]  # Knowledge 문서 임베딩 (ONNX, torch 없음). 없으면 KNOWLEDGE_EMBED_MODEL=hash
 
 [build-system]
 requires = ["setuptools>=69"]
