@@ -207,3 +207,38 @@ async def test_traffic_and_restart_evidence(agent, source):
 async def test_get_series_keeps_last_hour(agent):
     res = await agent.get_series(SVC, ["cpu_cores"], to_iso(T0 - timedelta(hours=3)), to_iso(T0), 60)
     assert res["context"]["start"] == to_iso(T0 - timedelta(hours=1)) and len(res["context"]["cpu_cores"]) == 60
+
+
+class MemPredictor:
+    def __init__(self, prob):
+        self.prob = prob
+
+    async def predict(self, service, at):
+        from metric_agent.agent import Prediction
+        return [Prediction(15, self.prob, "test", "mem_mib")]
+
+
+async def test_mem_prediction_carries_ev17_and_early_ev05(source, rca, clock):
+    """누수 초반 (20분 전보다 1.2배 미만): trend 규칙엔 EV-05 가 없지만 mem 예측 카드엔 EV-05 · EV-17 이 붙는다."""
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=MemPredictor(0.9))
+    source.inject(SVC, "memory_leak", T0 - timedelta(minutes=2))       # 640 → 720MiB (1.125배)
+    assert not any(e["ev_code"] == "EV-05" for e in await agent.trend_evidence(SVC, T0))
+    (card,) = await agent.predict(SVC)
+    assert {"EV-05", "EV-17"} <= {e["ev_code"] for e in card["evidence"]}
+    source.clear(SVC)
+    agent._last_pred.clear()
+    (flat,) = await agent.predict(SVC)                                    # 메모리가 안 오르면 EV-05 없음
+    assert [e["ev_code"] for e in flat["evidence"]] == ["EV-17"]
+
+
+async def test_prediction_card_quiet_10_min_unless_prob_rises(source, rca, clock, rca_transport):
+    pred = MemPredictor(0.6)
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=pred)
+    assert len(await agent.predict(SVC)) == 1
+    clock.now += timedelta(minutes=5)
+    assert await agent.predict(SVC) == []          # 10분 안, 같은 확률 → 안 보냄
+    pred.prob = 0.75
+    assert len(await agent.predict(SVC)) == 1      # 0.1 넘게 오름 → 보냄
+    clock.now += timedelta(minutes=11)
+    assert len(await agent.predict(SVC)) == 1      # 10분 지나면 다시
+    assert len(rca_transport.cards()) == 3

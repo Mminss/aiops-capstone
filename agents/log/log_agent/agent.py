@@ -60,6 +60,7 @@ QUIET = timedelta(minutes=10)  # 같은 서비스 예측 카드 중복 억제
 HISTORY_SEQ = 256              # 예측 모델 입력: 최근 템플릿 256개 (model.SEQ 와 같게)
 HISTORY_LEN = 4096             # 보관 줄 수 — 최근 60초 로그 양도 여기서 센다 (분당 4천 줄 넘는 서비스면 늘리기)
 HISTORY_WIN = timedelta(minutes=10)
+RETAIN = timedelta(hours=3)    # 분 단위 횟수 보관 — RCA get_evidence 구간(장애 20분 전~지금) + 평소 60분을 메모리에서 답하려고
 
 
 class FixedLogPredictor:
@@ -103,6 +104,7 @@ class LogAgent:
         self._counts: dict[str, dict[datetime, Counter]] = defaultdict(lambda: defaultdict(Counter))
         self._levels: dict[str, str] = {}  # 템플릿 → 처음 본 로그 레벨
         self._cursor: dict[str, datetime] = {}
+        self._since: dict[str, datetime] = {}  # 서비스 → 횟수를 처음 모은 시각 (이 뒤 구간은 Loki 안 읽고 메모리로 답함)
         self._active: dict[str, set[str]] = defaultdict(set)  # 이미 카드를 보낸, 아직 높은 템플릿
         self._last_pred: dict[str, tuple[datetime, float]] = {}  # 서비스 → 마지막 예측 카드 (시각, 확률)
         self._recent: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_LEN))  # 서비스 → 최근 (시각, 템플릿) — 예측 모델 입력
@@ -136,9 +138,44 @@ class LogAgent:
         for at, line in lines:
             self._add(service, at, line)
         self._cursor[service] = now
-        for minute in [m for m in self._counts[service] if m < now - keep]:
+        self._since.setdefault(service, start)
+        if self._since[service] < now - RETAIN:
+            self._since[service] = now - RETAIN
+        for minute in [m for m in self._counts[service] if m < self._since[service]]:
             del self._counts[service][minute]
         return len(lines)
+
+    async def _range_counts(self, service: str, start: datetime, end: datetime) -> tuple[Counter, Counter, float, dict]:
+        """조회 도구용: ([start, end) 템플릿 횟수, 그 앞 평소 횟수, 평소 → 같은 길이 환산 배수, 템플릿 → 처음 본 시각).
+
+        평소 = start 앞 baseline_window_min 분. 수집해 둔 분 단위 횟수로 답한다 — Loki 를 다시 읽고 Drain3 를 다시 돌리면
+        로그가 많은 서비스는 RCA 제한 10초를 넘는다 (11/25 통합 테스트 order). 아직 안 모은 구간이면 Loki 에서 읽는다.
+        ponytail: 메모리 쪽은 분 단위·마지막 수집(최대 60초 전)까지만. 초 단위가 필요하면 Loki 경로로.
+        """
+        bw = timedelta(minutes=self.policy["log_detection"]["baseline_window_min"])
+        since = self._since.get(service)
+        if since is not None and start >= since + timedelta(minutes=1):
+            base_start = max(start - bw, since)
+            recent, base, first_seen = Counter(), Counter(), {}
+            for minute in sorted(self._counts[service]):
+                c = self._counts[service][minute]
+                if start <= minute < end:
+                    recent.update(c)
+                    for tid in c:
+                        first_seen.setdefault(tid, minute)
+                elif base_start <= minute < start:
+                    base.update(c)
+            return recent, base, (end - start) / (start - base_start), first_seen
+        recent, base, first_seen = Counter(), Counter(), {}
+        for at, line in await self.source.lines(service, start, end):
+            tid = self.book.add(line)
+            recent[tid] += 1
+            first_seen.setdefault(tid, at)
+            if (lv := level_of(line)) and tid not in self._levels:
+                self._levels[tid] = lv
+        for _, line in await self.source.lines(service, start - bw, start):
+            base[self.book.add(line)] += 1
+        return recent, base, (end - start) / bw, first_seen
 
     def _sum(self, service: str, start: datetime, end: datetime) -> Counter:
         total: Counter = Counter()
@@ -269,13 +306,7 @@ class LogAgent:
         span = end - start
         if span.total_seconds() <= 0:
             raise ValueError("to 는 from 보다 뒤여야 함")
-        bw = timedelta(minutes=self.policy["log_detection"]["baseline_window_min"])
-        recent, base = Counter(), Counter()
-        for _, line in await self.source.lines(service, start, end):
-            recent[self.book.add(line)] += 1
-        for _, line in await self.source.lines(service, start - bw, start):
-            base[self.book.add(line)] += 1
-        scale = span / bw
+        recent, base, scale, _ = await self._range_counts(service, start, end)
         found = [
             TemplateCount(tid, self.book.text(tid) or "", n, round(base[tid] * scale, 2))
             for tid, n in recent.items() if n > base[tid] * scale
@@ -305,24 +336,13 @@ class LogAgent:
         if span.total_seconds() <= 0:
             raise ValueError("to 는 from 보다 뒤여야 함")
         rule = self.policy["log_detection"]
-        bw = timedelta(minutes=rule["baseline_window_min"])
-        recent, base = Counter(), Counter()
-        first_seen: dict[str, datetime] = {}
-        levels: dict[str, str | None] = {}
-        for at, line in await self.source.lines(service, start, end):
-            tid = self.book.add(line)
-            recent[tid] += 1
-            first_seen.setdefault(tid, at)
-            levels.setdefault(tid, level_of(line))
-        for _, line in await self.source.lines(service, start - bw, start):
-            base[self.book.add(line)] += 1
-        scale = span / bw
+        recent, base, scale, first_seen = await self._range_counts(service, start, end)
         found = []
         for tid, n in recent.items():
             tc = TemplateCount(tid, self.book.text(tid) or "", n, round(base[tid] * scale, 2))
             if n <= tc.baseline or n < rule["weak_ratio"] * tc.baseline:
                 continue  # 평소와 비슷함
-            if levels[tid] in ERROR_LEVELS and n >= rule["min_count"] and n >= rule["ratio"] * tc.baseline:
+            if self._levels.get(tid) in ERROR_LEVELS and n >= rule["min_count"] and n >= rule["ratio"] * tc.baseline:
                 continue  # 카드 기준을 넘음 = 약한 전조가 아님
             found.append(tc)
         found.sort(key=lambda tc: -tc.ratio)

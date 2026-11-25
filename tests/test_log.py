@@ -272,3 +272,33 @@ async def test_loki_source_pages_past_limit():
     src.http = httpx.AsyncClient(base_url="http://loki", transport=httpx.MockTransport(handler))
     got = await src.lines("ts-order-service", T0, T0 + timedelta(seconds=1))
     assert [ln for _, ln in got] == [f"line {i}" for i in range(7)] and len(starts) == 3
+
+
+class CountingSource(FakeLogSource):
+    calls = 0
+
+    async def lines(self, service, start, end):
+        CountingSource.calls += 1
+        return await super().lines(service, start, end)
+
+
+async def test_query_tools_answer_from_memory_after_ingest(rca, clock):
+    """수집해 둔 구간은 Loki 를 다시 읽지 않는다 (11/25: order get_evidence 가 RCA 제한 10초 초과)."""
+    src = CountingSource()
+    fill(src, T0 - timedelta(minutes=70), 70, OK, 6)
+    fill(src, T0 - timedelta(minutes=70), 60, DB_ERR, 1)
+    fill(src, T0 - timedelta(minutes=5), 5, OOM, 2)
+    fill(src, T0 - timedelta(minutes=15), 15, WARN_SLOW, 1)
+    agent = LogAgent(src, rca, ids=IdGen("log"), book=TemplateBook(), clock=clock)
+    await agent.ingest(SVC)
+    CountingSource.calls = 0
+    res = await agent.get_evidence(SVC, None, to_iso(T0 - timedelta(minutes=10)), to_iso(T0))
+    top = res["evidence"][0]["data"]
+    assert "OutOfMemoryError" in top["text"] and top["count"] == 10 and top["baseline"] == 0
+    assert res["evidence"][0]["ev_code"] == "EV-06"
+    pre = (await agent.get_weak_precursors(SVC, None, to_iso(T0 - timedelta(minutes=15)), to_iso(T0)))["context"]["precursors"]
+    assert [p["count"] for p in pre if "slow query" in p["text"]] == [15]
+    assert not any("OutOfMemoryError" in p["text"] for p in pre)      # 카드 기준을 넘은 FATAL 은 빠짐
+    assert CountingSource.calls == 0
+    old = await agent.get_evidence(SVC, None, to_iso(T0 - timedelta(minutes=200)), to_iso(T0 - timedelta(minutes=190)))
+    assert CountingSource.calls == 2 and old["evidence"] == []        # 안 모은 구간은 Loki 로
