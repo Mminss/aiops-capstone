@@ -83,7 +83,7 @@ def test_kill_switch_blocks():
 
 
 def test_level_outside_catalog_blocks_at_gate_1():
-    d = check(inc=incident(level=1))                      # A3 levels [2, 3]
+    d = check(inc=incident(level=2), c=cand("A7", level=3))   # A7 levels [3, 4]
     assert d.result == "block" and d.gate == 1 and len(d.checks) == 1
 
 

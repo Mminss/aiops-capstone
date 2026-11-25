@@ -112,12 +112,21 @@ def test_unknown_cause_escalates(monkeypatch, capsys):
     assert inc.note.startswith("원인 없음")
 
 
+def no_level_1_actions(monkeypatch):
+    """L1 에 낼 조치가 없는 원인처럼 만든다 (memory_leak 은 A3 가 L1 부터라 planner 를 L1 에서만 빈 Plan 으로)."""
+    from rca.planner import Plan
+    real = pipeline.planner.plan
+    monkeypatch.setattr(pipeline.planner, "plan", lambda cause, level: real(cause, level) if level > 1 else
+                        Plan(cause, level, excluded=[{"action_id": "A11", "reason": f"levels [2, 3, 4]에 {level} 없음"}]))
+
+
 def test_no_candidate_at_level_1_keeps_diagnosing(monkeypatch, capsys):
-    """L1 예측 카드로 원인(memory_leak)은 나왔지만 조치가 전부 levels ≥ 2 → escalated 가 아니라 diagnosing 으로 L2 카드를 기다린다.
+    """L1 예측 카드로 원인은 나왔지만 L1 에서 낼 조치가 없음 → escalated 가 아니라 diagnosing 으로 L2 카드를 기다린다.
     action_plan(제외 사유)·cause·confidence 는 그대로 남아 get_incident 에서 보인다."""
     fake_agents(monkeypatch)
+    no_level_1_actions(monkeypatch)
     inc = incident(log_prediction(), metric_prediction())
-    inc.level = 1                                            # memory_leak 조치는 전부 levels ≥ 2
+    inc.level = 1
     run(inc)
     assert inc.status == "diagnosing" and inc.cause == "memory_leak" and inc.confidence >= 0.8
     assert inc.actions == [] and inc.action_plan and all(a.get("excluded") for a in inc.action_plan)
@@ -125,6 +134,22 @@ def test_no_candidate_at_level_1_keeps_diagnosing(monkeypatch, capsys):
     assert inc.note.startswith("조치 가능 단계 대기") and "원인 memory_leak" in inc.note
     assert inc.escalate_timer is None and inc.is_open
     assert "diagnosing 유지: 조치 가능 단계 대기" in capsys.readouterr().out
+
+
+def test_level_1_memory_leak_runs_a3(monkeypatch, capsys):
+    """Metric 예측 카드 한 장(L1)으로 memory_leak 이면 A3(L1 부터 허용)가 자동 후보 → dry-run → start_verification(level 1).
+    A11·A7 은 L1 밖이라 제외 사유로만 남는다."""
+    calls = fake_agents(monkeypatch)
+    inc = incident(metric_prediction())
+    inc.level = 1
+    run(inc)
+    assert inc.status == "verifying" and inc.cause == "memory_leak" and inc.confidence >= 0.8
+    assert [a["action_id"] for a in inc.action_plan if "score" in a] == ["A3"]
+    assert {a["action_id"] for a in inc.action_plan if a.get("excluded")} == {"A11", "A7"}
+    assert [d["action_id"] + ":" + d["result"] for d in inc.gate_decisions] == ["A3:auto"]
+    assert inc.actions[0]["action_id"] == "A3"
+    sv = [args for ag, t, args in calls if (ag, t) == ("metric", "start_verification")]
+    assert len(sv) == 1 and sv[0]["action_id"] == "A3" and sv[0]["level"] == 1
 
 
 def test_no_candidate_at_level_2_escalates(monkeypatch, capsys):
