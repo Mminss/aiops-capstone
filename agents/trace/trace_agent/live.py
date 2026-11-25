@@ -1,0 +1,389 @@
+"""Tempo 실환경: 정상 구간 기준선 작성 및 수집·분석·전송·MCP 동시 실행."""
+
+import argparse
+import asyncio
+from collections import defaultdict
+import csv
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import math
+import os
+from pathlib import Path
+import sqlite3
+from statistics import median
+import sys
+
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from aiops_common.envelope import IdGen, now_utc, to_iso
+
+from .aggregation import _percentile, aggregate_edges
+from .baseline import BaselineSettings, load_baseline_settings
+from .detector import LatencyTracker
+from .evidence import TraceCardBuilder
+from .live_query import LiveQueryService
+from .live_state import LiveStore
+from .metric import MetricContextClient
+from .reporter import RcaMcpTransport, RcaReporter
+from .server import build_server
+from .tempo import EPOCH, TempoQueryClient, TempoQueryError, _time, traceql_for_service
+from .tempo_adapter import fetch_tempo_window
+from .topology import build_topology
+
+
+SERVICES = ("ts-order-service", "ts-auth-service", "ts-route-service")
+
+
+def service_query(services):
+    return "{ " + " || ".join(
+        traceql_for_service(service)[2:-2] for service in services
+    ) + " }"
+
+
+def floor_window(value, seconds):
+    value = _time(value)
+    return EPOCH + timedelta(seconds=int((value - EPOCH).total_seconds()) // seconds * seconds)
+
+
+def configure_logging(data_dir):
+    logger = logging.getLogger("trace.live")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    for handler in logger.handlers[:]:
+        handler.close()
+        logger.removeHandler(handler)
+    formatter = logging.Formatter("%(message)s")
+    for handler in (logging.StreamHandler(), RotatingFileHandler(
+        data_dir / "events.jsonl", maxBytes=10_000_000, backupCount=3, encoding="utf-8",
+    )):
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+
+    def emit(event, **fields):
+        logger.info(json.dumps({"at": to_iso(now_utc()), "event": event, **fields},
+                               ensure_ascii=False, allow_nan=False))
+    return emit
+
+
+def calibrated_settings(observations, services, *, window_s=30, min_samples=5,
+                        persistence=2, ratio=2.5, floor_ms=10.0):
+    grouped = defaultdict(list)
+    for edge in observations:
+        if edge.callee in services:
+            grouped[(edge.caller, edge.callee)].append(edge.duration_ms)
+    baselines = []
+    for (caller, callee), values in sorted(grouped.items()):
+        if len(values) < max(20, min_samples):
+            continue
+        values.sort()
+        middle = median(values)
+        p95 = max(_percentile(values, 0.95), floor_ms)
+        baselines.append({
+            "caller": caller, "callee": callee, "baseline_ready": True,
+            "source": "static_config", "latency_source": "callee_span",
+            "p95_ms": float(p95), "p99_ms": float(max(p95, _percentile(values, 0.99))),
+            "median_ms": float(middle), "mad_ms": float(median(abs(v - middle) for v in values)),
+        })
+    missing = set(services) - {row["callee"] for row in baselines}
+    if missing:
+        raise ValueError("정상 구간 표본이 부족한 서비스: " + ", ".join(sorted(missing)))
+    return BaselineSettings.model_validate({
+        "version": "tempo-normal-" + now_utc().strftime("%Y%m%dT%H%M%S") + f"-w{window_s}",
+        "policy": {"min_sample_count": min_samples, "p95_ratio_threshold": float(ratio),
+                   "persistence_windows": persistence}, "baselines": baselines,
+    })
+
+
+class LoggedRcaTransport:
+    def __init__(self, transport, emit):
+        self.transport, self.emit = transport, emit
+
+    async def call(self, tool, card):
+        refs = {"msg_id": card["msg_id"], "service": card["service"],
+                "evidence_ids": [e["id"] for e in card["evidence"]]}
+        self.emit("card_sent", **refs)
+        try:
+            result = await self.transport.call(tool, card)
+        except Exception as exc:
+            self.emit("rca_call_failed", **refs, error=type(exc).__name__)
+            raise
+        self.emit("rca_response_received", **refs,
+                  incident_id=result.get("incident_id"), accepted=result.get("accepted"))
+        return result
+
+
+class LiveAnalyzer:
+    def __init__(self, client, store, settings, ids, emit, *, services=SERVICES,
+                 limit=100, metric=None):
+        self.client, self.store, self.emit = client, store, emit
+        self.services, self.limit, self.metric = services, limit, metric
+        self.query = service_query(services)
+        self.tracker = LatencyTracker(settings)
+        self.builder = TraceCardBuilder(ids)
+        self.ids = ids
+        self.pending = None
+
+    async def process(self, start, end):
+        if self.pending is None and self.store.window_done(start, end):
+            self.emit("window_already_processed", window_from=to_iso(start), window_to=to_iso(end))
+            return
+        if self.pending is None:
+            snapshot = await fetch_tempo_window(
+                self.client, start, end, query=self.query, limit=self.limit, concurrency=2,
+            )
+            spans = snapshot.load_spans()
+            self.emit("tempo_received", window_from=to_iso(start), window_to=to_iso(end),
+                      trace_count=len(snapshot.trace_ids), span_count=len(spans))
+            if not spans:
+                self.store.finish_window(start, end, "no_data")
+                return
+            topology = build_topology(spans)
+            observations = topology.edge_observations
+            self.emit("topology_assessed", window_from=to_iso(start), window_to=to_iso(end),
+                      path_count=len(topology.paths),
+                      missing_parent_count=len({p.missing_parent_span_id for p in topology.paths if p.missing_parent_span_id}))
+            stats = aggregate_edges((e for e in observations if e.callee in self.services), start, end)
+            staged = self.tracker.fork()
+            detections = [staged.update(row) for row in stats]
+            targets = sorted({d.assessment.stats.callee for d in detections if d.event == "latency_started"})
+
+            async def context(service):
+                if self.metric is None:
+                    return None
+                try:
+                    async with asyncio.timeout(10):
+                        result = await self.metric.get_context(service, start, end)
+                    if result is not None and (result.get("service") != service or result.get("window") != {
+                        "from": to_iso(start), "to": to_iso(end),
+                    }):
+                        raise ValueError("Metric Context 서비스/구간 불일치")
+                    return result
+                except Exception as exc:
+                    self.emit("metric_context_unavailable", service=service, error=type(exc).__name__)
+                    return None
+
+            contexts = dict(zip(targets, await asyncio.gather(*(context(s) for s in targets))))
+            cards = []
+            for detection in detections:
+                row = detection.assessment.stats
+                self.emit("edge_assessed", service=row.callee, caller=row.caller,
+                          window_from=to_iso(start), window_to=to_iso(end),
+                          p95_ms=row.p95_ms, sample_count=row.sample_count,
+                          status=detection.assessment.status, transition=detection.event)
+                card = self.builder.build_detection(detection, metric_context=contexts.get(row.callee))
+                if card is None:
+                    continue
+                # 측정 구간의 caller/callee는 보존하고 장애가 관측된 서비스로 전송한다.
+                card["service"] = row.callee
+                card["msg_id"] = self.ids.msg_id(row.callee)
+                card["context"].update({"data_mode": "tempo_live", "service_scope": "callee",
+                                        "metric_context_status": "available" if contexts.get(row.callee) else "unavailable"})
+                cards.append(card)
+            self.pending = (start, end, spans, cards, staged)
+        left, right, spans, cards, staged = self.pending
+        if (left, right) != (start, end):
+            raise RuntimeError("저장에 실패한 구간을 먼저 재처리해야 합니다")
+        self.store.save_spans(spans)
+        for card in cards:
+            if self.store.save_card(card):
+                self.emit("card_created", msg_id=card["msg_id"], service=card["service"],
+                          evidence_ids=[e["id"] for e in card["evidence"]],
+                          window_from=to_iso(start), window_to=to_iso(end))
+        self.store.finish_window(start, end, "processed")
+        self.tracker = staged
+        self.pending = None
+
+
+async def collect_loop(analyzer, *, window_s, settle_s, poll_s):
+    # 오래된 캠페인 대신 현재의 가장 최근 종료 구간부터 시작한다.
+    cursor = floor_window(now_utc() - timedelta(seconds=settle_s), window_s) - timedelta(seconds=window_s)
+    failures = 0
+    while True:
+        end = cursor + timedelta(seconds=window_s)
+        if now_utc() < end + timedelta(seconds=settle_s):
+            await asyncio.sleep(poll_s)
+            continue
+        try:
+            await analyzer.process(cursor, end)
+        except TempoQueryError as exc:
+            failures += 1
+            analyzer.emit("window_unavailable", window_from=to_iso(cursor), window_to=to_iso(end),
+                          error=str(exc), attempt=failures)
+            if failures < 3:
+                await asyncio.sleep(poll_s)
+                continue
+            analyzer.store.finish_window(cursor, end, "unavailable", type(exc).__name__)
+        # DB 오류는 조용히 건너뛰지 않고 전체 실행에 전달한다.
+        cursor, failures = end, 0
+        analyzer.store.prune(now_utc() - timedelta(hours=24))
+
+
+async def report_loop(reporter, store, emit, *, poll_s):
+    while True:
+        for msg_id in store.pending_reports(reporter.url, now_utc()):
+            result = await reporter.report(msg_id)
+            store.delivery_result(msg_id, result["status"], now_utc())
+            response = result.get("response") or {}
+            emit("rca_report_result", msg_id=msg_id, status=result["status"],
+                 attempts=result["attempts"], cached=result["cached"],
+                 incident_id=response.get("incident_id"), attached=response.get("attached"))
+        await asyncio.sleep(poll_s)
+
+
+async def calibrate(args, emit):
+    client = TempoQueryClient(args.tempo_url)
+    end = floor_window(_time(args.end) if args.end else now_utc() - timedelta(seconds=args.settle_s), args.window_s)
+    start = end - timedelta(minutes=args.minutes)
+    observations, traces = [], set()
+    cursor = start
+    while cursor < end:
+        right = min(cursor + timedelta(seconds=args.window_s), end)
+        snapshot = await fetch_tempo_window(client, cursor, right, query=service_query(args.services),
+                                            limit=args.limit, concurrency=2)
+        points = snapshot.load_spans()
+        traces.update(snapshot.trace_ids)
+        if len(traces) > 500:
+            raise ValueError("기준선 조회 상한 500 Trace 초과: minutes를 줄이세요")
+        observations.extend(e for e in build_topology(points).edge_observations if cursor <= e.start_ts < right)
+        emit("calibration_window", window_from=to_iso(cursor), window_to=to_iso(right), span_count=len(points))
+        cursor = right
+        await asyncio.sleep(0.2)
+    settings = calibrated_settings(observations, args.services, window_s=args.window_s)
+    args.baseline.parent.mkdir(parents=True, exist_ok=True)
+    temporary = args.baseline.with_suffix(".tmp")
+    temporary.write_text(settings.model_dump_json(indent=2), encoding="utf-8")
+    temporary.replace(args.baseline)
+    emit("baseline_saved", path=str(args.baseline), window_from=to_iso(start), window_to=to_iso(end),
+         edge_count=len(settings.baselines), trace_count=len(traces), version=settings.version)
+
+
+async def run_service(args, emit):
+    settings = load_baseline_settings(args.baseline)
+    if settings.version.startswith("tempo-normal-") and not settings.version.endswith(f"-w{args.window_s}"):
+        raise ValueError("기준선 작성 때와 분석 window-s가 다릅니다")
+    missing = set(args.services) - {b.callee for b in settings.baselines if b.baseline_ready}
+    if missing:
+        raise ValueError("사용 가능한 기준선이 없는 서비스: " + ", ".join(sorted(missing)))
+    database = args.data_dir / "trace.sqlite3"
+    store = LiveStore(database)
+    client = TempoQueryClient(args.tempo_url)
+    analyzer = LiveAnalyzer(client, store, settings, IdGen("trace", args.id_state), emit,
+                            services=args.services, limit=args.limit,
+                            metric=MetricContextClient(args.metric_url))
+    reporter = RcaReporter(store, database, url=args.rca_url, timeout_s=5,
+                           transport=LoggedRcaTransport(RcaMcpTransport(args.rca_url), emit))
+    mcp = build_server(LiveQueryService(store, client, emit), host="127.0.0.1", port=args.port)
+    emit("live_starting", mcp_url=f"http://127.0.0.1:{args.port}/mcp", tempo_url=args.tempo_url,
+         rca_url=args.rca_url, services=list(args.services), baseline_version=settings.version)
+    tasks = [asyncio.create_task(mcp.run_streamable_http_async()),
+             asyncio.create_task(collect_loop(analyzer, window_s=args.window_s, settle_s=args.settle_s, poll_s=args.poll_s)),
+             asyncio.create_task(report_loop(reporter, store, emit, poll_s=args.poll_s))]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        emit("live_stopped")
+
+
+async def check_mcp(url):
+    """읽기 요청으로 MCP 등록 도구와 응답 봉투를 확인한다."""
+    async with asyncio.timeout(10):
+        async with httpx.AsyncClient(timeout=5, trust_env=False) as http:
+            async with streamable_http_client(url, http_client=http, terminate_on_close=False) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = {tool.name for tool in (await session.list_tools()).tools}
+                    required = {"get_evidence", "check_trace_ids", "get_incident_summary"}
+                    if not required.issubset(tools):
+                        raise ValueError("필수 Trace MCP 도구가 누락되었습니다")
+                    end = floor_window(now_utc(), 30)
+                    result = await session.call_tool("get_evidence", {
+                        "service": SERVICES[0], "from": to_iso(end - timedelta(minutes=2)),
+                        "to": to_iso(end), "msg_id": "trace-startup-check",
+                    })
+                    if result.isError:
+                        raise ValueError("Trace get_evidence 호출 오류")
+                    raw = result.structuredContent
+                    if raw is None:
+                        raw = json.loads("".join(p.text for p in result.content if p.type == "text"))
+                    if raw.get("reply_to") != "trace-startup-check" or raw.get("source") != "trace":
+                        raise ValueError("Trace 응답 봉투가 올바르지 않습니다")
+                    print(json.dumps({"mcp_check": "PASS", "tools": sorted(tools),
+                                      "analysis_status": raw["context"].get("status"),
+                                      "coverage": raw["context"].get("coverage")}, ensure_ascii=False))
+
+
+def export_timeline(data_dir):
+    rows = []
+    selected = {"tempo_received", "card_created", "card_sent", "rca_response_received",
+                "rca_report_result", "mcp_request_received", "mcp_response_sent"}
+    for path in data_dir.glob("events.jsonl*"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("event") in selected:
+                rows.append(row)
+    fields = ["at", "event", "service", "msg_id", "reply_to", "incident_id", "tool", "status", "window_from", "window_to"]
+    writer = csv.DictWriter(sys.stdout, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(sorted(rows, key=lambda r: r["at"]))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("calibrate", "run", "check", "timeline"))
+    parser.add_argument("--tempo-url", default=os.getenv("TEMPO_URL", "http://127.0.0.1:13200"))
+    parser.add_argument("--metric-url", default=os.getenv("METRIC_MCP_URL", "http://127.0.0.1:8101/mcp"))
+    parser.add_argument("--rca-url", default=os.getenv("RCA_MCP_URL", "http://127.0.0.1:8105/mcp"))
+    parser.add_argument("--mcp-url", default="http://127.0.0.1:8103/mcp")
+    parser.add_argument("--data-dir", type=Path, default=Path("data/trace-live"))
+    parser.add_argument("--baseline", type=Path, default=Path("data/trace-live/baseline.json"))
+    parser.add_argument("--id-state", type=Path, default=Path("data/trace-demo/trace_ids.json"),
+                        help="기존 데모와 공유하는 누적 ID 파일. 실행 간 경로를 유지하세요")
+    parser.add_argument("--services", nargs="+", choices=SERVICES, default=list(SERVICES))
+    parser.add_argument("--port", type=int, default=8103)
+    parser.add_argument("--window-s", type=int, default=30)
+    parser.add_argument("--settle-s", type=int, default=15)
+    parser.add_argument("--poll-s", type=float, default=5.0)
+    parser.add_argument("--limit", type=int, default=100)
+    parser.add_argument("--minutes", type=int, default=10, help="calibrate: 정상 구간 길이")
+    parser.add_argument("--end", help="calibrate: 정상 구간의 종료 UTC ISO 시각")
+    args = parser.parse_args(argv)
+    if args.mode == "timeline":
+        export_timeline(args.data_dir)
+        return
+    if args.mode == "check":
+        try:
+            asyncio.run(check_mcp(args.mcp_url))
+        except Exception as exc:
+            parser.exit(1, f"Trace MCP 확인 실패: {exc}\n")
+        return
+    if not 1 <= args.port <= 65535 or not 5 <= args.window_s <= 60 or args.window_s % 5:
+        parser.error("port는 1~65535, window-s는 5~60 범위의 5 배수여야 합니다")
+    if not 0 <= args.settle_s <= 300 or not math.isfinite(args.poll_s) or not 0 < args.poll_s <= 60:
+        parser.error("settle-s는 0~300, poll-s는 (0, 60] 범위여야 합니다")
+    if not 1 <= args.minutes <= 30 or not 2 <= args.limit <= 200:
+        parser.error("minutes는 1~30, limit은 2~200 범위여야 합니다")
+    args.data_dir.mkdir(parents=True, exist_ok=True)
+    emit = configure_logging(args.data_dir)
+    try:
+        asyncio.run(calibrate(args, emit) if args.mode == "calibrate" else run_service(args, emit))
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, TempoQueryError, sqlite3.Error) as exc:
+        emit("live_failed", error=str(exc))
+        parser.exit(1, f"Trace 실행 실패: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

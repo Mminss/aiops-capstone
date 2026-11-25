@@ -70,7 +70,7 @@ Trace의 지연 Evidence만으로는 새 장애를 열거나 품질 단계를 �
 
 ## MCP 조회 계약
 
-현재 등록된 도구는 get_evidence 한 개이다. 입력은 봉투가 아닌 평면 인자이다.
+현재 등록된 도구는 get_evidence, check_trace_ids, get_incident_summary 세 개이다. 입력은 봉투가 아닌 평면 인자이다.
 
 - 필수: service, from, to. 시간은 시간대가 있는 ISO 8601이며 밀리초 단위이다.
 - 선택: incident_id, top_n(기본 5), msg_id(응답 reply_to 연결용).
@@ -115,7 +115,7 @@ check_action_impact/report_feedback은 1차 Trace 도구로 광고하지 않는�
 고정 Mock의 reply_to=null은 입력에 따라 자동 변경되지 않으므로, 요청 연결까지
 검증하는 통합 실험에는 실제 trace_agent.server를 사용한다.
 공용 서버 호스트와 배포 주소는 팀 환경 담당자가 확정한다. 실제 Trace 조회 서버는
-공용 호스트에서 --host 0.0.0.0으로 실행하고 호출자는 --url로 해당 주소를 지정할 수 있다.
+공용 호스트에서 --host 127.0.0.1으로 실행하고 호출자는 --url로 해당 주소를 지정할 수 있다.
 
 ## 현재 한계와 팀 통합 확인 사항
 
@@ -218,3 +218,49 @@ Raw Span 전체, 조치 결과, 원인 확정, 위험 판정은 요약에 포함
 카드 생성, 재탐지, Evidence 번호 증가, RCA 전송도 수행하지 않는다.
 
 추가 테스트: python -m pytest tests/test_trace_summary.py -q
+
+
+## Tempo 조회 및 오프라인 분석 연동
+
+### 구현 범위
+
+- TraceQL 검색과 Trace ID별 전체 Trace 조회 클라이언트.
+- Tempo의 OTLP JSON 응답을 CommonSpan으로 변환.
+- 기존 요청 경로·서비스 관계·구간 지연 분석과 연결하여 EV-12 저장.
+- 조회 실패나 불완전한 수집 결과를 정상 상태로 처리하지 않음.
+
+실제 Tempo 서버 연결은 아직 검증하지 않았다.
+현재 검증은 HTTP mock과 가상 Span·개발용 baseline을 사용한다.
+
+### 로컬 재현
+
+저장소 루트의 PowerShell에서 실행한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.tempo_offline_demo
+```
+
+기본 설정에서 구간별 카드 수는 0 → 2 → 0이다.
+결과는 data/trace-tempo-offline/latest.json에 저장된다.
+
+기존 MCP 서버로 결과를 조회하려면 아래 명령을 각각 별도 터미널에서 실행한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.server --manifest data/trace-tempo-offline/latest-mcp.json --host 127.0.0.1
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m trace_agent.client --manifest data/trace-tempo-offline/latest-mcp.json
+```
+
+### 검증 결과 — 2026-11-22
+
+- Windows / Python 3.11.9.
+- 전체 테스트 491개 통과: 신규 Tempo 테스트 78개 포함.
+- torch 미설치로 모델 테스트 1개 제외.
+- 별도 RCA 테스트 193개 통과.
+- 실제 Tempo 응답·실환경 baseline·주기적 실행·재시작 복구는 후속 검증 및 개발 항목.
+
+## 실환경 통합 실행 (11/25)
+
+실제 Tempo 연속 수집·분석·RCA 전송과 갱신되는 MCP 조회는 `python -m trace_agent.live run`으로 실행한다. 정상 구간 기준선 작성과 실행·검증·시각 로그 내보내기는 [통합 실행 안내](INTEGRATION_1125.md)를 따른다. 위의 데모 실행과 스냅샷 조회 명령은 기존 데모 모드 설명이다. 실환경 카드의 service는 지연이 관측된 callee이며 EV-12 내부 caller/callee는 실제 호출 관계를 보존한다.
