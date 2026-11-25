@@ -223,7 +223,7 @@ def test_log_prediction_alone_stays_diagnosing(monkeypatch, capsys):
 
 
 def test_l1_no_candidate_waits_then_l2_card_reruns_to_verifying(monkeypatch, capsys):
-    """Metric 예측 카드가 horizon 15분(L1)으로 오면 원인 memory_leak 은 나오지만 조치가 전부 levels ≥ 2 → diagnosing 으로 기다린다.
+    """Metric 예측 카드가 horizon 15분(L1)으로 오고 L1 에서 낼 조치가 없으면 diagnosing 으로 기다린다.
     그 뒤 horizon 10분(L2) 카드가 붙어 단계가 오르면 "단계 오르면 다시 돈다" 경로로 run 이 다시 돌아 verifying."""
     from common.mocks.mock_server import MockServer
     from rca import clients
@@ -235,6 +235,8 @@ def test_l1_no_candidate_waits_then_l2_card_reruns_to_verifying(monkeypatch, cap
         return await MockServer(agent, 0).call_tool(tool, args)
 
     monkeypatch.setattr(clients, "acall", acall)
+    from tests.test_pipeline import no_level_1_actions
+    no_level_1_actions(monkeypatch)                  # L1 에 낼 조치가 없는 원인처럼 (memory_leak 은 A3 가 L1 부터)
     l1 = metric_prediction(msg_id="met-l1-h15", horizon_min=15)
     l2 = metric_prediction(msg_id="met-l2-h10", horizon_min=10)
 

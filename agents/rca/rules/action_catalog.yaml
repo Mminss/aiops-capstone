@@ -32,7 +32,7 @@ actions:
   A3:
     name: raise_memory_limit   # 메모리 limit 상향
     category: resource
-    levels: [2, 3]
+    levels: [1, 2, 3]
     reversible: true
     cost: 0.2
     disruption: 0.3             # 메모리 추가 + 파드 재생성(롤링 교체)
