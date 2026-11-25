@@ -44,6 +44,20 @@ class Prediction:
     probability: float
     model_ver: str = "fixed-v0"
     metric: str = "p99_ms"          # 기준을 넘을 것으로 본 지표 (p99_ms · mem_mib)
+    recovering: bool = False        # 문맥 안에서 기준을 넘었다가 지금은 내려와 오르지 않는 중 → 카드 안 보냄
+
+
+RECOVER_TAIL = 10   # 회복 판정: 최근 10칸과 그 앞 10칸 평균 비교 (worker01 30초 칸 = 5분씩)
+
+
+def recovering(values: list[float], thr: float) -> bool:
+    """장애가 지나간 뒤인가. 문맥 안에서 기준을 넘은 적이 있고, 지금은 기준 아래이며, 최근 평균이 앞보다 10% 넘게 오르지 않음.
+    11/25: 장애 제거 뒤에도 문맥 30분에 장애 구간이 남아 확률이 0.3 위 (auth 0.94 → 0.56) → RCA 장애가 닫히고 다시 열림.
+    ponytail: 회복 중 30분 안에 같은 지표가 10% 미만으로 천천히 다시 오르면 못 봄 — 그땐 탐지 카드가 맡음."""
+    if len(values) < 2 * RECOVER_TAIL or max(values) < thr or values[-1] >= thr:
+        return False
+    tail, before = values[-RECOVER_TAIL:], values[-2 * RECOVER_TAIL:-RECOVER_TAIL]
+    return sum(tail) <= 1.1 * sum(before)
 
 
 class FixedPredictor:
@@ -171,9 +185,10 @@ class MetricAgent:
         preds = []
         for p in await self.predictor.predict(service, at):
             # 하한 아래도 남긴다: 평소 모델이 도는지 로그로 확인 (서비스·지표마다 1분에 한 줄)
-            log.info("예측 %s %s %d분 확률 %.3f (하한 %.2f) %s", service, p.metric, p.horizon_min, p.probability, floor, p.model_ver)
+            log.info("예측 %s %s %d분 확률 %.3f (하한 %.2f) %s%s", service, p.metric, p.horizon_min, p.probability, floor,
+                     p.model_ver, " 회복 중 → 카드 안 보냄" if p.recovering else "")
             last = self._last_pred.get((service, p.metric))
-            if p.probability >= floor and not (last and at - last[0] < QUIET and p.probability <= last[1] + 0.1):
+            if p.probability >= floor and not p.recovering and not (last and at - last[0] < QUIET and p.probability <= last[1] + 0.1):
                 preds.append(p)
         if not preds:
             return cards

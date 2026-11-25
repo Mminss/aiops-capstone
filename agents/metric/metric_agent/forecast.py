@@ -97,7 +97,7 @@ class PatchTSTPredictor:
         self.source, self.policy = source, policy
 
     async def predict(self, service: str, at: datetime):
-        from .agent import Prediction                             # 순환 import 방지
+        from .agent import Prediction, recovering                 # 순환 import 방지
         default_p99 = float(self.policy["normal"]["max_p99_ms"])
         targets = [("p99_ms", self.p99_thr_ms.get(service, default_p99), self.sigma.get("latency-99", self.sigma.get("latency-90")))]
         if "mem" in self.sigma:
@@ -111,7 +111,8 @@ class PatchTSTPredictor:
             z, stats = normalize(x[None])
             zp = self.forward(torch.from_numpy(z)).numpy()[0]
             prob = breach_probability(zp, float(to_z(np.array([[thr]]), stats)[0, 0]), float(sigma))
-            out.append(Prediction(HOR * self.step_s // 60, round(prob, 3), self.model_ver, metric))
+            out.append(Prediction(HOR * self.step_s // 60, round(prob, 3), self.model_ver, metric,
+                                  recovering([float(v) for v in x], thr)))
         return out
 
 

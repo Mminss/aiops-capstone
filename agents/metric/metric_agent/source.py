@@ -128,7 +128,9 @@ class PrometheusMetricSource:
         return await self._instant(self._render(metric, service, window_s), at)
 
     async def series(self, service, metric, start, end, step_s):
-        query = self._render(metric, service, max(step_s, 60) if metric in ("rps", "error_rate", "p99_ms") else step_s)
+        # rate · increase 창은 최소 60초: 긁는 간격(5초)과 같은 창이면 샘플이 하나뿐이라 빈 값 (11/25: cpu_cores 5초 칸이 전부 None
+        # → RCA 게이트 2 cpu_ratio=None 보류). mem_mib 같은 게이지는 $window 가 없어 영향 없음
+        query = self._render(metric, service, max(step_s, 60))
         r = await self.http.get("/api/v1/query_range", params={
             "query": query, "start": start.timestamp(), "end": (end - timedelta(seconds=step_s)).timestamp(), "step": step_s,
         })

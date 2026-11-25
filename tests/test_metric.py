@@ -242,3 +242,48 @@ async def test_prediction_card_quiet_10_min_unless_prob_rises(source, rca, clock
     clock.now += timedelta(minutes=11)
     assert len(await agent.predict(SVC)) == 1      # 10분 지나면 다시
     assert len(rca_transport.cards()) == 3
+
+
+def test_recovering_after_breach_but_not_before_or_during():
+    from metric_agent.agent import recovering
+    flat, thr = [100.0] * 20, 500.0
+    assert not recovering(flat + [110, 120, 130] * 7, thr)            # 기준을 넘은 적 없음 = 초기 경고는 그대로
+    assert not recovering(flat + [600.0] * 20, thr)                     # 지금 기준 위 = 장애 중
+    assert recovering(flat + [600.0] * 10 + [100.0] * 20, thr)          # 넘었다가 내려와 평평 = 회복
+    assert not recovering(flat + [600.0] * 10 + [100.0] * 10 + [300.0] * 10, thr)  # 내려왔다 다시 오름
+
+
+async def test_recovering_prediction_is_logged_not_sent(source, rca, clock, rca_transport, caplog):
+    import logging
+    from metric_agent.agent import Prediction
+
+    class Rec:
+        async def predict(self, service, at):
+            return [Prediction(15, 0.9, "test", "p99_ms", recovering=True)]
+
+    caplog.set_level(logging.INFO, logger="metric_agent.agent")
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=Rec())
+    assert await agent.predict(SVC) == [] and rca_transport.calls == []
+    assert any("회복 중" in r.getMessage() for r in caplog.records)
+
+
+async def test_prometheus_series_rate_window_at_least_60s(monkeypatch):
+    """5초 칸이어도 rate 창은 60초 (5초 창은 샘플 하나라 빈 값 → 11/25 cpu_ratio=None)."""
+    from metric_agent.source import PrometheusMetricSource
+    src = PrometheusMetricSource("http://prom")
+    seen = []
+
+    class R:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": {"result": []}}
+
+    async def get(path, params):
+        seen.append(params["query"])
+        return R()
+
+    monkeypatch.setattr(src.http, "get", get)
+    await src.series(SVC, "cpu_cores", T0, T0 + timedelta(minutes=1), 5)
+    assert "[60s]" in seen[0] and "[5s]" not in seen[0]
