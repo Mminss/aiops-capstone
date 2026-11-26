@@ -204,6 +204,97 @@ async def test_traffic_and_restart_evidence(agent, source):
     assert {"EV-03", "EV-05", "EV-06"} <= codes
 
 
+async def test_trend_evidence_ignores_tiny_absolute_changes(rca, clock):
+    """비율은 넘어도 증가폭이 작으면 증거 없음 (11/25 INC-005·006: 3→5rps 가 EV-03 으로 memory_leak 을 기각)."""
+    class Tiny:
+        async def instant(self, service, metric, window_s, at):
+            now = at == T0
+            return {"restarts": 0, "rps": 5 if now else 3, "cpu_cores": 0.04 if now else 0.02,
+                    "mem_mib": 120 if now else 100, "p99_ms": 30 if now else 20}[metric]
+    agent = MetricAgent(Tiny(), rca, ids=IdGen("metric"), clock=clock)
+    assert await agent.trend_evidence(SVC, T0) == []
+
+
 async def test_get_series_keeps_last_hour(agent):
     res = await agent.get_series(SVC, ["cpu_cores"], to_iso(T0 - timedelta(hours=3)), to_iso(T0), 60)
     assert res["context"]["start"] == to_iso(T0 - timedelta(hours=1)) and len(res["context"]["cpu_cores"]) == 60
+
+
+class MemPredictor:
+    def __init__(self, prob):
+        self.prob = prob
+
+    async def predict(self, service, at):
+        from metric_agent.agent import Prediction
+        return [Prediction(15, self.prob, "test", "mem_mib")]
+
+
+async def test_mem_prediction_carries_ev17_and_early_ev05(source, rca, clock):
+    """누수 초반 (20분 전보다 1.2배 미만): trend 규칙엔 EV-05 가 없지만 mem 예측 카드엔 EV-05 · EV-17 이 붙는다."""
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=MemPredictor(0.9))
+    source.inject(SVC, "memory_leak", T0 - timedelta(minutes=2))       # 640 → 720MiB (1.125배)
+    assert not any(e["ev_code"] == "EV-05" for e in await agent.trend_evidence(SVC, T0))
+    (card,) = await agent.predict(SVC)
+    assert {"EV-05", "EV-17"} <= {e["ev_code"] for e in card["evidence"]}
+    source.clear(SVC)
+    agent._last_pred.clear()
+    (flat,) = await agent.predict(SVC)                                    # 메모리가 안 오르면 EV-05 없음
+    assert [e["ev_code"] for e in flat["evidence"]] == ["EV-17"]
+
+
+async def test_prediction_card_quiet_10_min_unless_prob_rises(source, rca, clock, rca_transport):
+    pred = MemPredictor(0.6)
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=pred)
+    assert len(await agent.predict(SVC)) == 1
+    clock.now += timedelta(minutes=5)
+    assert await agent.predict(SVC) == []          # 10분 안, 같은 확률 → 안 보냄
+    pred.prob = 0.75
+    assert len(await agent.predict(SVC)) == 1      # 0.1 넘게 오름 → 보냄
+    clock.now += timedelta(minutes=11)
+    assert len(await agent.predict(SVC)) == 1      # 10분 지나면 다시
+    assert len(rca_transport.cards()) == 3
+
+
+def test_recovering_after_breach_but_not_before_or_during():
+    from metric_agent.agent import recovering
+    flat, thr = [100.0] * 20, 500.0
+    assert not recovering(flat + [110, 120, 130] * 7, thr)            # 기준을 넘은 적 없음 = 초기 경고는 그대로
+    assert not recovering(flat + [600.0] * 20, thr)                     # 지금 기준 위 = 장애 중
+    assert recovering(flat + [600.0] * 10 + [100.0] * 20, thr)          # 넘었다가 내려와 평평 = 회복
+    assert not recovering(flat + [600.0] * 10 + [100.0] * 10 + [300.0] * 10, thr)  # 내려왔다 다시 오름
+
+
+async def test_recovering_prediction_is_logged_not_sent(source, rca, clock, rca_transport, caplog):
+    import logging
+    from metric_agent.agent import Prediction
+
+    class Rec:
+        async def predict(self, service, at):
+            return [Prediction(15, 0.9, "test", "p99_ms", recovering=True)]
+
+    caplog.set_level(logging.INFO, logger="metric_agent.agent")
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=Rec())
+    assert await agent.predict(SVC) == [] and rca_transport.calls == []
+    assert any("회복 중" in r.getMessage() for r in caplog.records)
+
+
+async def test_prometheus_series_rate_window_at_least_60s(monkeypatch):
+    """5초 칸이어도 rate 창은 60초 (5초 창은 샘플 하나라 빈 값 → 11/25 cpu_ratio=None)."""
+    from metric_agent.source import PrometheusMetricSource
+    src = PrometheusMetricSource("http://prom")
+    seen = []
+
+    class R:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": {"result": []}}
+
+    async def get(path, params):
+        seen.append(params["query"])
+        return R()
+
+    monkeypatch.setattr(src.http, "get", get)
+    await src.series(SVC, "cpu_cores", T0, T0 + timedelta(minutes=1), 5)
+    assert "[60s]" in seen[0] and "[5s]" not in seen[0]

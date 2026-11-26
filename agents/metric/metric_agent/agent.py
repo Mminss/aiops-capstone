@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 WINDOWS = {"1h": 3600, "6h": 6 * 3600, "3d": 3 * 86400}
 LEVEL_BY_WINDOW = {"1h": 3, "6h": 2, "3d": 1}
 MAX_SERIES_S = 3600
+QUIET = timedelta(minutes=10)  # 같은 서비스·지표 예측 카드 중복 억제 (Log 와 같은 규칙: 10분 안엔 확률이 0.1 넘게 올라야 다시)
 NORMAL = "normal"
 
 
@@ -43,6 +44,20 @@ class Prediction:
     probability: float
     model_ver: str = "fixed-v0"
     metric: str = "p99_ms"          # 기준을 넘을 것으로 본 지표 (p99_ms · mem_mib)
+    recovering: bool = False        # 문맥 안에서 기준을 넘었다가 지금은 내려와 오르지 않는 중 → 카드 안 보냄
+
+
+RECOVER_TAIL = 10   # 회복 판정: 최근 10칸과 그 앞 10칸 평균 비교 (worker01 30초 칸 = 5분씩)
+
+
+def recovering(values: list[float], thr: float) -> bool:
+    """장애가 지나간 뒤인가. 문맥 안에서 기준을 넘은 적이 있고, 지금은 기준 아래이며, 최근 평균이 앞보다 10% 넘게 오르지 않음.
+    11/25: 장애 제거 뒤에도 문맥 30분에 장애 구간이 남아 확률이 0.3 위 (auth 0.94 → 0.56) → RCA 장애가 닫히고 다시 열림.
+    ponytail: 회복 중 30분 안에 같은 지표가 10% 미만으로 천천히 다시 오르면 못 봄 — 그땐 탐지 카드가 맡음."""
+    if len(values) < 2 * RECOVER_TAIL or max(values) < thr or values[-1] >= thr:
+        return False
+    tail, before = values[-RECOVER_TAIL:], values[-2 * RECOVER_TAIL:-RECOVER_TAIL]
+    return sum(tail) <= 1.1 * sum(before)
 
 
 class FixedPredictor:
@@ -77,6 +92,7 @@ class MetricAgent:
         self.clock = clock
         self.sleep = sleep
         self._level: dict[str, int] = {}  # 서비스별 마지막으로 알린 소진율 단계
+        self._last_pred: dict[tuple[str, str], tuple[datetime, float]] = {}  # (서비스, 지표) → 마지막 예측 카드 (시각, 확률)
         self._verifications: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------ 소진율
@@ -144,13 +160,14 @@ class MetricAgent:
                 {"metric": "restarts", "value": restarts, "baseline": 0}, ev_code="EV-06",
             ))
         # ponytail: 20분 전 대비 고정 배수, 계절성 기준선(푸리에 피처) 들어오면 교체
-        for metric, unit, code, factor in (
-            ("mem_mib", "MiB", "EV-05", 1.2), ("cpu_cores", "코어", "EV-04", 1.2), ("p99_ms", "ms", "EV-01", 1.2),
-            ("rps", "rps", "EV-03", 1.5),  # 요청 수 급증 — memory_leak 반증이라 조금 높게
+        # 배수 + 최소 증가폭: 부하가 낮을 때 0→0코어, 3→5rps 같은 흔들림에 증거가 붙지 않게
+        for metric, unit, code, factor, min_delta in (
+            ("mem_mib", "MiB", "EV-05", 1.2, 30), ("cpu_cores", "코어", "EV-04", 1.2, 0.1), ("p99_ms", "ms", "EV-01", 1.2, 50),
+            ("rps", "rps", "EV-03", 1.5, 5),  # 요청 수 급증 — memory_leak 반증이라 조금 높게
         ):
             now_v = await self.source.instant(service, metric, 60, at)
             before = await self.source.instant(service, metric, 60, at - timedelta(minutes=20))
-            if now_v is None or not before or now_v < before * factor:
+            if now_v is None or not before or now_v < before * factor or now_v - before < min_delta:
                 continue
             out.append(evidence(
                 self.ids.evidence_id(),
@@ -161,29 +178,52 @@ class MetricAgent:
         return out
 
     async def predict(self, service: str) -> list[dict]:
-        """1분마다 부른다. 확률이 전송 하한(0.3) 이상인 것만 보낸다."""
+        """1분마다 부른다. 확률이 전송 하한(0.3) 이상인 것만 보낸다.
+        중복 억제: 같은 지표는 10분 안에 다시 안 보냄, 단 확률이 0.1 넘게 오르면 보냄."""
         at = self.clock()
         floor = self.policy["send_floor"]["metric_prediction"]
         cards = []
         preds = []
         for p in await self.predictor.predict(service, at):
             # 하한 아래도 남긴다: 평소 모델이 도는지 로그로 확인 (서비스·지표마다 1분에 한 줄)
-            log.info("예측 %s %s %d분 확률 %.3f (하한 %.2f) %s", service, p.metric, p.horizon_min, p.probability, floor, p.model_ver)
-            if p.probability >= floor:
+            log.info("예측 %s %s %d분 확률 %.3f (하한 %.2f) %s%s", service, p.metric, p.horizon_min, p.probability, floor,
+                     p.model_ver, " 회복 중 → 카드 안 보냄" if p.recovering else "")
+            last = self._last_pred.get((service, p.metric))
+            if p.probability >= floor and not p.recovering and not (last and at - last[0] < QUIET and p.probability <= last[1] + 0.1):
                 preds.append(p)
         if not preds:
             return cards
         burn = await self.burn_rate(service, at)
         ev = await self.trend_evidence(service, at)
         for p in preds:
+            self._last_pred[(service, p.metric)] = (at, p.probability)
             card = make_card(
                 msg_id=self.ids.msg_id(service, at), type="prediction", source="metric", service=service,
                 observed_at=at, basis="pattern", burn_rate=burn, context={"model_ver": p.model_ver, "metric": p.metric},
-                evidence=ev, horizon_min=p.horizon_min, probability=p.probability,
+                evidence=ev + await self._prediction_evidence(service, at, p, ev),
+                horizon_min=p.horizon_min, probability=p.probability,
             )
             await self.rca.report_evidence(card)
             cards.append(card)
         return cards
+
+    async def _prediction_evidence(self, service: str, at: datetime, p: Prediction, trend: list[dict]) -> list[dict]:
+        """예측 자체를 증거로: EV-17 (SLO 위반 예측). mem 예측이고 20분 전보다 메모리가 올랐으면 EV-05 (메모리 우상향) —
+        trend_evidence 의 1.2배 규칙은 누수 초반엔 못 넘어서 (11/25 통합 테스트: 첫 예측 카드에 EV-05 없음 → 원인 불명)."""
+        out = [evidence(
+            self.ids.evidence_id(), f"{p.metric} {p.horizon_min}분 안 기준 초과 확률 {p.probability:.2f}",
+            {"metric": p.metric, "value": p.probability, "horizon_min": p.horizon_min, "model_ver": p.model_ver},
+            ev_code="EV-17",
+        )]
+        if p.metric == "mem_mib" and not any(e["ev_code"] == "EV-05" for e in trend):
+            now_v = await self.source.instant(service, "mem_mib", 60, at)
+            before = await self.source.instant(service, "mem_mib", 60, at - timedelta(minutes=20))
+            if now_v is not None and before and now_v > before:
+                out.append(evidence(
+                    self.ids.evidence_id(), f"mem_mib {before:.0f}MiB → {now_v:.0f}MiB, 상승 중 + 기준 초과 예측",
+                    {"metric": "mem_mib", "value": round(now_v, 2), "baseline": round(before, 2)}, ev_code="EV-05",
+                ))
+        return out
 
     # ------------------------------------------------------------ 조회 도구
 
