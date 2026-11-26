@@ -1,0 +1,204 @@
+{
+ "split": "test",
+ "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+ "weights": {
+  "case_similarity": 8.0,
+  "case_min": 0.5,
+  "keyword": 1.0,
+  "cause_boost": 0.15,
+  "action_boost": 0.2,
+  "runbook_min": 0.45
+ },
+ "cases": {
+  "structured": {
+   "top1": {
+    "hit": 13,
+    "total": 16,
+    "rate": 0.8125
+   },
+   "recall3": {
+    "hit": 15,
+    "total": 16,
+    "rate": 0.9375
+   }
+  },
+  "hybrid": {
+   "top1": {
+    "hit": 13,
+    "total": 16,
+    "rate": 0.8125
+   },
+   "recall3": {
+    "hit": 15,
+    "total": 16,
+    "rate": 0.9375
+   }
+  }
+ },
+ "runbooks": {
+  "vector": {
+   "recall1": {
+    "hit": 8,
+    "total": 16,
+    "rate": 0.5
+   },
+   "recall3": {
+    "hit": 13,
+    "total": 16,
+    "rate": 0.8125
+   },
+   "mrr": 0.6792,
+   "action1": {
+    "hit": 4,
+    "total": 4,
+    "rate": 1.0
+   }
+  },
+  "hybrid": {
+   "recall1": {
+    "hit": 13,
+    "total": 16,
+    "rate": 0.8125
+   },
+   "recall3": {
+    "hit": 16,
+    "total": 16,
+    "rate": 1.0
+   },
+   "mrr": 0.9062,
+   "action1": {
+    "hit": 4,
+    "total": 4,
+    "rate": 1.0
+   }
+  }
+ },
+ "by_service_relation": {
+  "new": {
+   "structured_top1": "4/4 (100%)",
+   "hybrid_top1": "4/4 (100%)"
+  },
+  "other": {
+   "structured_top1": "5/8 (62%)",
+   "hybrid_top1": "5/8 (62%)"
+  },
+  "same": {
+   "structured_top1": "4/4 (100%)",
+   "hybrid_top1": "4/4 (100%)"
+  }
+ },
+ "cause_vs_doc": {
+  "both": [
+   "Q02",
+   "Q04",
+   "Q06",
+   "Q10",
+   "Q12",
+   "Q14",
+   "Q16",
+   "Q20",
+   "Q22",
+   "Q24",
+   "Q26",
+   "Q28",
+   "Q30"
+  ],
+  "doc_only": [
+   "Q08",
+   "Q18",
+   "Q32"
+  ],
+  "cause_only": [],
+  "neither": []
+ },
+ "failures": [
+  {
+   "id": "Q08",
+   "query": "트래픽이 몰릴 때 replica를 늘려도 되는지, 늘리면 생기는 부작용",
+   "service": "ts-order-service",
+   "relation": "other",
+   "expected_causes": [
+    "resource_shortage"
+   ],
+   "case_top3": [
+    "memory_leak",
+    "deploy_regression",
+    "abnormal_traffic"
+   ],
+   "expected_doc_ids": [
+    "RB-ACTION-A1"
+   ],
+   "runbook_top3": [
+    "RB-CAUSE-resource_shortage",
+    "RB-ACTION-A1",
+    "RB-ACTION-A3"
+   ]
+  },
+  {
+   "id": "Q10",
+   "query": "NullPointerException in ContactsController.create, first seen right after the v1.3.0 rollout",
+   "service": "ts-contacts-service",
+   "relation": "new",
+   "expected_causes": [
+    "deploy_regression"
+   ],
+   "case_top3": [
+    "deploy_regression",
+    "deploy_regression",
+    "memory_leak"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-deploy_regression"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A12",
+    "RB-CAUSE-deploy_regression",
+    "RB-ACTION-A11"
+   ]
+  },
+  {
+   "id": "Q18",
+   "query": "DB 연결을 기다리는 요청이 쌓이면서 지연이 늘어남",
+   "service": "ts-seat-service",
+   "relation": "other",
+   "expected_causes": [
+    "connection_pool_exhaustion"
+   ],
+   "case_top3": [
+    "config_error",
+    "connection_pool_exhaustion",
+    "connection_pool_exhaustion"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-connection_pool_exhaustion"
+   ],
+   "runbook_top3": [
+    "RB-CAUSE-connection_pool_exhaustion",
+    "RB-CAUSE-resource_shortage",
+    "RB-ACTION-A1"
+   ]
+  },
+  {
+   "id": "Q32",
+   "query": "설정만 바꿨는데 rollout undo를 해도 고쳐지지 않음",
+   "service": "ts-auth-service",
+   "relation": "other",
+   "expected_causes": [
+    "config_error"
+   ],
+   "case_top3": [
+    "deploy_regression",
+    "deploy_regression",
+    "config_error"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-config_error"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A11",
+    "RB-CAUSE-config_error",
+    "RB-CAUSE-deploy_regression"
+   ]
+  }
+ ]
+}

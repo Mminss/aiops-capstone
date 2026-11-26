@@ -1,6 +1,7 @@
 """Knowledge 비즈니스 로직: structured case 검색과 RCA 평가 저장."""
 from __future__ import annotations
 
+import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -10,6 +11,9 @@ from aiops_common.envelope import IdGen, evidence, make_card, now_utc
 
 from .models import Incident, KnowledgeRecord
 from .store import KnowledgeStore, record_search_text
+from .weights import Weights
+
+log = logging.getLogger("knowledge.agent")
 
 CAUSES = {
     "resource_shortage", "memory_leak", "deploy_regression", "downstream_dependency",
@@ -28,6 +32,7 @@ CAUSE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "abnormal_traffic": ("트래픽", "요청 급증", "traffic"),
     "config_error": ("설정", "configmap", "config"),
 }
+RUNBOOK_MAX = 2              # context.runbooks 런북 조각 수 (evidence 사례 3건과 별도)
 
 
 class Rejected(ValueError):
@@ -64,18 +69,19 @@ def query_causes(query: str) -> set[str]:
 
 
 class KnowledgeAgent:
-    def __init__(self, store: KnowledgeStore, ids: IdGen | None = None):
+    def __init__(self, store: KnowledgeStore, ids: IdGen | None = None, retriever: Any = None,
+                 weights: Weights | None = None):
+        """retriever: hybrid.HybridRetriever. 없으면 구조화 검색만 (구현 7단계 이전과 같은 응답)."""
         self.store = store
         self.ids = ids or IdGen("knowledge")
+        self.retriever = retriever
+        self.weights = weights or Weights()
 
-    def search_cases(self, service: str, query: str, incident_id: str | None = None,
-                     version: str | None = None, config_version: str | None = None,
-                     msg_id: str | None = None) -> dict[str, Any]:
-        started = time.perf_counter()
-        if incident_id is not None and not INCIDENT_ID.fullmatch(incident_id):
-            raise Rejected("invalid_value", "incident_id", "incident_id must match INC-YYYYMMDD-NNN")
-        words = tokens(query)
-        causes = query_causes(query)
+    def rank_cases(self, service: str, words: set[str], causes: set[str], version: str | None = None,
+                   config_version: str | None = None, similarity: dict[str, float] | None = None,
+                   weights: Weights | None = None) -> list[tuple[float, Incident, KnowledgeRecord]]:
+        """사례 점수 순위. similarity 가 없으면 구조화 검색만 (평가 스크립트도 이 함수를 쓴다)."""
+        similarity, weights = similarity or {}, weights or self.weights
         ranked: list[tuple[float, Incident, KnowledgeRecord]] = []
         for incident, record in self.store.list_cases():
             # 증상 + 원인 + 정리 자료(템플릿·전조 원문, Trace 호출 관계): 로그 문장으로 온 query도 과거 사례에 닿게
@@ -87,9 +93,30 @@ class KnowledgeAgent:
             score += 2 if record.validation_status == "validated" else 0
             score += 1.5 if version and incident.version == version else 0
             score += 0.5 if config_version and incident.config_version == config_version else 0
-            if overlap or cause_hit or incident.service_id == service:
+            meaning = similarity.get(incident.incident_id, 0.0)
+            score += weights.case_similarity * max(meaning, 0.0)
+            if overlap or cause_hit or incident.service_id == service or (similarity and meaning >= weights.case_min):
                 ranked.append((score, incident, record))
         ranked.sort(key=lambda item: item[0], reverse=True)
+        return ranked
+
+    def search_cases(self, service: str, query: str, incident_id: str | None = None,
+                     version: str | None = None, config_version: str | None = None,
+                     msg_id: str | None = None) -> dict[str, Any]:
+        started = time.perf_counter()
+        if incident_id is not None and not INCIDENT_ID.fullmatch(incident_id):
+            raise Rejected("invalid_value", "incident_id", "incident_id must match INC-YYYYMMDD-NNN")
+        words = tokens(query)
+        causes = query_causes(query)
+        vector, similarity = None, {}
+        if self.retriever is not None:
+            try:
+                vector = self.retriever.embed_query(query)
+                similarity = self.retriever.case_similarity(self.store, vector)
+            except Exception as error:  # 벡터 쪽이 실패해도 구조화 검색으로 답한다
+                log.warning("[knowledge] 벡터 검색 실패, 구조화 검색만: %r", error)
+                vector, similarity = None, {}
+        ranked = self.rank_cases(service, words, causes, version, config_version, similarity)
 
         items = []
         for _, past, record in ranked[:3]:
@@ -117,15 +144,43 @@ class KnowledgeAgent:
                 "EV-15",
             ))
 
+        runbooks = self.runbook_context(query, vector, words, causes, ranked) if vector is not None else []
         return make_card(
             msg_id=self.ids.msg_id(service), reply_to=msg_id, type="none", source="knowledge",
             incident_id=incident_id, service=service, observed_at=now_utc(), basis="case",
             context={
-                "matched": len(items), "retrieval": "structured",
+                "matched": len(items),
+                "retrieval": "hybrid" if vector is not None else "structured",
                 "latency_ms": round((time.perf_counter() - started) * 1000),
+                "runbooks": runbooks,
             },
             evidence=items,
         )
+
+    def runbook_context(self, query: str, vector: list[float], words: set[str], causes: set[str],
+                        ranked: list[tuple[float, Incident, KnowledgeRecord]]) -> list[dict[str, Any]]:
+        """context.runbooks 에 넣을 런북 조각 (최대 RUNBOOK_MAX, 문서마다 하나).
+
+        런북은 원인 판단 증거가 아니라 참고 문서라 evidence 에 넣지 않는다:
+        evidence 는 명세대로 EV-15 사례 최대 3건. RCA 는 필요하면 context.runbooks 를 읽고,
+        Knowledge 설명 생성(9·10단계)도 이걸 재료로 쓴다.
+        """
+        top = next((incident for _, incident, record in ranked if record.validation_status == "validated"), None)
+        target = causes | ({top.cause} if top else set())  # query 원인 + 1위 validated 사례 원인
+        try:
+            hits = self.retriever.runbooks(query, vector, words, target, k=RUNBOOK_MAX, weights=self.weights)
+        except Exception as error:
+            log.warning("[knowledge] 런북 검색 실패: %r", error)
+            return []
+        return [
+            {
+                "chunk_id": item.hit.chunk_id, "doc_id": item.hit.doc_id, "doc_type": item.hit.doc_type,
+                "title": item.hit.title, "section": item.hit.section, "text": item.hit.text,
+                "causes": item.hit.causes, "actions": item.hit.actions,
+                "score": item.score, "similarity": item.hit.score, "keyword": item.keyword,
+            }
+            for item in hits
+        ]
 
     def reject(self, error: Rejected, service: str | None, msg_id: str | None) -> dict[str, Any]:
         return {

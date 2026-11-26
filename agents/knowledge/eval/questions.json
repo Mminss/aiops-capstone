@@ -1,0 +1,542 @@
+{
+  "about": "Knowledge 검색 평가셋. 원인 8종 × 4개, 원인마다 dev 2 / test 2. dev 는 가중치 탐색에만, test 는 가중치를 고정한 뒤 한 번만 쓴다. service_relation: same=같은 서비스에 정답 원인 사례 있음, other=정답 사례는 다른 서비스에만(같은 서비스엔 다른 원인 사례), new=시드에 없는 서비스. expected_* 는 여러 개면 그중 하나만 맞아도 정답. expected_actions 가 빈 질문은 조치 적중률에서 뺀다.",
+  "questions": [
+    {
+      "id": "Q01",
+      "split": "dev",
+      "category": "symptom",
+      "lang": "ko",
+      "service_relation": "same",
+      "service": "ts-order-service",
+      "query": "메모리가 몇 시간째 조금씩 늘다가 컨테이너가 재시작됨",
+      "version": "v1.0.0",
+      "expected_causes": [
+        "memory_leak"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q02",
+      "split": "test",
+      "category": "log",
+      "lang": "en",
+      "service_relation": "new",
+      "service": "ts-food-service",
+      "query": "java.lang.OutOfMemoryError: Java heap space, GC overhead limit exceeded",
+      "expected_causes": [
+        "memory_leak"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q03",
+      "split": "dev",
+      "category": "situation",
+      "lang": "mixed",
+      "service_relation": "other",
+      "service": "ts-preserve-service",
+      "query": "memory usage 우상향 (30분 기울기 증가) · restart count 증가 · 최근 배포 없음",
+      "expected_causes": [
+        "memory_leak"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q04",
+      "split": "test",
+      "category": "action",
+      "lang": "ko",
+      "service_relation": "same",
+      "service": "ts-payment-service",
+      "query": "메모리 누수 같은데 이전 버전으로 되돌릴 수 없을 때 임시로 할 수 있는 조치",
+      "expected_causes": [
+        "memory_leak"
+      ],
+      "expected_doc_ids": [
+        "RB-ACTION-A3",
+        "RB-ACTION-A7",
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": [
+        "A3",
+        "A7"
+      ]
+    },
+    {
+      "id": "Q05",
+      "split": "dev",
+      "category": "symptom",
+      "lang": "ko",
+      "service_relation": "other",
+      "service": "ts-auth-service",
+      "query": "CPU 사용률이 limit에 붙어서 응답이 전반적으로 느려짐",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q06",
+      "split": "test",
+      "category": "situation",
+      "lang": "mixed",
+      "service_relation": "same",
+      "service": "ts-travel-service",
+      "query": "p99 지연 급증 · 자기 구간 span 지연 · container_cpu_cfs_throttled 증가",
+      "version": "v1.0.0",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q07",
+      "split": "dev",
+      "category": "confusing",
+      "lang": "ko",
+      "service_relation": "new",
+      "service": "ts-station-service",
+      "query": "요청이 평소의 두 배로 늘면서 메모리와 CPU가 함께 오름",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage",
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q08",
+      "split": "test",
+      "category": "action",
+      "lang": "ko",
+      "service_relation": "other",
+      "service": "ts-order-service",
+      "query": "트래픽이 몰릴 때 replica를 늘려도 되는지, 늘리면 생기는 부작용",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-ACTION-A1"
+      ],
+      "expected_actions": [
+        "A1"
+      ]
+    },
+    {
+      "id": "Q09",
+      "split": "dev",
+      "category": "situation",
+      "lang": "ko",
+      "service_relation": "same",
+      "service": "ts-auth-service",
+      "query": "새 버전 롤아웃 5분 뒤부터 5xx 비율이 올라감",
+      "version": "v2.1.0",
+      "expected_causes": [
+        "deploy_regression"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-deploy_regression"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q10",
+      "split": "test",
+      "category": "log",
+      "lang": "en",
+      "service_relation": "new",
+      "service": "ts-contacts-service",
+      "query": "NullPointerException in ContactsController.create, first seen right after the v1.3.0 rollout",
+      "expected_causes": [
+        "deploy_regression"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-deploy_regression"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q11",
+      "split": "dev",
+      "category": "action",
+      "lang": "ko",
+      "service_relation": "same",
+      "service": "ts-order-service",
+      "query": "새 버전 배포 직후 에러율이 올랐는데 롤백해도 되는 조건",
+      "expected_causes": [
+        "deploy_regression"
+      ],
+      "expected_doc_ids": [
+        "RB-ACTION-A11",
+        "RB-POLICY-action_approval"
+      ],
+      "expected_actions": [
+        "A11"
+      ]
+    },
+    {
+      "id": "Q12",
+      "split": "test",
+      "category": "action",
+      "lang": "mixed",
+      "service_relation": "other",
+      "service": "ts-travel-service",
+      "query": "rollout 진행 중인데 새 파드에서만 에러, 더 퍼지기 전에 멈추는 방법",
+      "expected_causes": [
+        "deploy_regression"
+      ],
+      "expected_doc_ids": [
+        "RB-ACTION-A12",
+        "RB-CAUSE-deploy_regression"
+      ],
+      "expected_actions": [
+        "A12"
+      ]
+    },
+    {
+      "id": "Q13",
+      "split": "dev",
+      "category": "symptom",
+      "lang": "ko",
+      "service_relation": "other",
+      "service": "ts-order-service",
+      "query": "우리 서비스 자원은 멀쩡한데 payment 호출 구간에서만 시간이 오래 걸림",
+      "expected_causes": [
+        "downstream_dependency"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-downstream_dependency"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q14",
+      "split": "test",
+      "category": "log",
+      "lang": "en",
+      "service_relation": "same",
+      "service": "ts-payment-service",
+      "query": "Read timed out while calling ts-inside-payment-service, upstream request timeout",
+      "expected_causes": [
+        "downstream_dependency"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-downstream_dependency"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q15",
+      "split": "dev",
+      "category": "confusing",
+      "lang": "mixed",
+      "service_relation": "new",
+      "service": "ts-food-service",
+      "query": "p99 상승 · 자기 CPU 정상 · 하위 ts-station-food-service span 지연 · 연결 실패 로그 증가",
+      "expected_causes": [
+        "downstream_dependency"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-downstream_dependency"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q16",
+      "split": "test",
+      "category": "action",
+      "lang": "ko",
+      "service_relation": "other",
+      "service": "ts-preserve-service",
+      "query": "하위 서비스 장애일 때 우리 서비스를 스케일 아웃하면 나아지나",
+      "expected_causes": [
+        "downstream_dependency"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-downstream_dependency",
+        "RB-ACTION-A1"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q17",
+      "split": "dev",
+      "category": "log",
+      "lang": "en",
+      "service_relation": "same",
+      "service": "ts-preserve-service",
+      "query": "HikariPool-1 - Connection is not available, request timed out after 30000ms",
+      "expected_causes": [
+        "connection_pool_exhaustion"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-connection_pool_exhaustion"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q18",
+      "split": "test",
+      "category": "symptom",
+      "lang": "ko",
+      "service_relation": "other",
+      "service": "ts-seat-service",
+      "query": "DB 연결을 기다리는 요청이 쌓이면서 지연이 늘어남",
+      "expected_causes": [
+        "connection_pool_exhaustion"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-connection_pool_exhaustion"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q19",
+      "split": "dev",
+      "category": "symptom",
+      "lang": "en",
+      "service_relation": "same",
+      "service": "ts-order-service",
+      "query": "connection pool active equals max and pending connections keep growing",
+      "config_version": "cfg-17",
+      "expected_causes": [
+        "connection_pool_exhaustion"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-connection_pool_exhaustion"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q20",
+      "split": "test",
+      "category": "confusing",
+      "lang": "ko",
+      "service_relation": "new",
+      "service": "ts-user-service",
+      "query": "replica를 늘린 뒤 DB 자체는 여유 있는데 connection pool이 max에 붙고 연결 대기가 쌓임",
+      "expected_causes": [
+        "connection_pool_exhaustion"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-connection_pool_exhaustion",
+        "RB-ACTION-A1"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q21",
+      "split": "dev",
+      "category": "symptom",
+      "lang": "ko",
+      "service_relation": "other",
+      "service": "ts-order-service",
+      "query": "같은 노드에 있는 여러 서비스가 동시에 재시작됨",
+      "expected_causes": [
+        "node_issue"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-node_issue"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q22",
+      "split": "test",
+      "category": "log",
+      "lang": "en",
+      "service_relation": "new",
+      "service": "ts-train-service",
+      "query": "The node was low on resource: memory. Pod was evicted.",
+      "expected_causes": [
+        "node_issue"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-node_issue"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q23",
+      "split": "dev",
+      "category": "situation",
+      "lang": "mixed",
+      "service_relation": "same",
+      "service": "ts-route-service",
+      "query": "worker 노드 하나가 NotReady, 파드들이 Pending 상태",
+      "expected_causes": [
+        "node_issue"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-node_issue"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q24",
+      "split": "test",
+      "category": "action",
+      "lang": "ko",
+      "service_relation": "other",
+      "service": "ts-travel-service",
+      "query": "노드 압박이 왔을 때 자동으로 처리해도 되는지",
+      "expected_causes": [
+        "node_issue"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-node_issue",
+        "RB-POLICY-action_approval"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q25",
+      "split": "dev",
+      "category": "symptom",
+      "lang": "ko",
+      "service_relation": "same",
+      "service": "ts-travel-service",
+      "query": "IP 하나에서 요청이 폭증하고 429 응답이 늘어남",
+      "expected_causes": [
+        "abnormal_traffic"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-abnormal_traffic"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q26",
+      "split": "test",
+      "category": "symptom",
+      "lang": "en",
+      "service_relation": "other",
+      "service": "ts-auth-service",
+      "query": "request rate spiked 10x from a single client with user-agent python-requests",
+      "expected_causes": [
+        "abnormal_traffic"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-abnormal_traffic"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q27",
+      "split": "dev",
+      "category": "situation",
+      "lang": "ko",
+      "service_relation": "new",
+      "service": "ts-security-service",
+      "query": "특정 IP 대역에서 엔드포인트 하나에만 요청이 몰리고 에러율이 오름",
+      "expected_causes": [
+        "abnormal_traffic"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-abnormal_traffic"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q28",
+      "split": "test",
+      "category": "action",
+      "lang": "ko",
+      "service_relation": "other",
+      "service": "ts-order-service",
+      "query": "의심 트래픽을 NetworkPolicy로 막아도 되는지",
+      "expected_causes": [
+        "abnormal_traffic"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-abnormal_traffic",
+        "RB-POLICY-action_approval"
+      ],
+      "expected_actions": [
+        "A18"
+      ]
+    },
+    {
+      "id": "Q29",
+      "split": "dev",
+      "category": "log",
+      "lang": "en",
+      "service_relation": "new",
+      "service": "ts-user-service",
+      "query": "Error creating bean: Could not resolve placeholder 'spring.datasource.url'",
+      "expected_causes": [
+        "config_error"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-config_error"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q30",
+      "split": "test",
+      "category": "symptom",
+      "lang": "ko",
+      "service_relation": "same",
+      "service": "ts-seat-service",
+      "query": "ConfigMap을 바꾼 뒤 파드가 계속 CrashLoopBackOff",
+      "config_version": "cfg-19",
+      "expected_causes": [
+        "config_error"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-config_error"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q31",
+      "split": "dev",
+      "category": "symptom",
+      "lang": "en",
+      "service_relation": "other",
+      "service": "ts-order-service",
+      "query": "pods fail at startup after an env var change and keep restarting",
+      "expected_causes": [
+        "config_error"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-config_error"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "Q32",
+      "split": "test",
+      "category": "confusing",
+      "lang": "ko",
+      "service_relation": "other",
+      "service": "ts-auth-service",
+      "query": "설정만 바꿨는데 rollout undo를 해도 고쳐지지 않음",
+      "expected_causes": [
+        "config_error"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-config_error"
+      ],
+      "expected_actions": []
+    }
+  ]
+}

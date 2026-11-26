@@ -122,8 +122,11 @@ class DocIndex:
                 conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         VectorBase.metadata.create_all(engine)
 
-    def sync(self, sections: list[Section] | None = None) -> dict[str, int]:
-        """문서 조각을 DB 에 맞춘다. 반환: 새로 넣음·고침(다시 임베딩 또는 메타데이터만)·지움·그대로 개수."""
+    def sync(self, sections: list[Section] | None = None, scope: set[str] | None = None) -> dict[str, int]:
+        """문서 조각을 DB 에 맞춘다. 반환: 새로 넣음·고침(다시 임베딩 또는 메타데이터만)·지움·그대로 개수.
+
+        scope: 이 doc_type 들만 맞춘다 (밖의 조각은 지우지 않음). 런북과 사례를 같은 테이블에 따로 맞출 때 쓴다.
+        """
         sections = load_sections() if sections is None else sections
         wanted = dict(zip(chunk_ids(sections), sections))
         hashes = {
@@ -131,7 +134,8 @@ class DocIndex:
         }
         meta = {cid: chunk_meta(s) for cid, s in wanted.items()}
         with Session(self.engine) as session:
-            existing = {row.chunk_id: row for row in session.scalars(select(DocChunk))}
+            rows = select(DocChunk) if scope is None else select(DocChunk).where(DocChunk.doc_type.in_(scope))
+            existing = {row.chunk_id: row for row in session.scalars(rows)}
             stale = [cid for cid in wanted if cid not in existing or existing[cid].text_hash != hashes[cid]]
             relabel = [cid for cid in wanted if cid not in stale
                        and any(getattr(existing[cid], key) != value for key, value in meta[cid].items())]
@@ -153,7 +157,8 @@ class DocIndex:
         return {"added": added, "updated": updated, "removed": len(removed), "kept": len(wanted) - added - updated}
 
     def search(self, query: str, k: int = 5, *, doc_types: list[str] | None = None,
-               causes: list[str] | None = None, services: list[str] | None = None) -> list[Hit]:
+               causes: list[str] | None = None, services: list[str] | None = None,
+               vector: list[float] | None = None) -> list[Hit]:
         """query 와 가까운 조각 k개. causes·services 는 걸러내기 (문서에 값이 없으면 공통 문서로 보고 남긴다).
 
         필터는 거리 순으로 읽으면서 적용하고 k개가 차면 멈춘다. 그래서 조건에 맞는 조각이 전체에서
@@ -167,7 +172,7 @@ class DocIndex:
         if k < 1:
             raise ValueError("k must be at least 1")
         filtered = bool(causes or services)
-        vector = self.embedder.embed_query(query)
+        vector = vector if vector is not None else self.embedder.embed_query(query)  # 이미 만든 query 벡터 재사용
         hits: list[Hit] = []
         with Session(self.engine) as session:
             stmt = select(DocChunk).where(DocChunk.model == self.embedder.name)
