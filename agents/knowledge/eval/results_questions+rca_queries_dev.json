@@ -3,8 +3,8 @@
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "weights": {
   "cause": 12.0,
-  "service": 5.0,
-  "case_similarity": 4.0,
+  "service": 2.0,
+  "case_similarity": 8.0,
   "case_min": 0.5,
   "keyword": 0.5,
   "cause_boost": 0.75,
@@ -14,26 +14,26 @@
  "cases": {
   "structured": {
    "top1": {
-    "hit": 34,
+    "hit": 33,
     "total": 34,
-    "rate": 1.0
+    "rate": 0.9706
    },
    "recall3": {
-    "hit": 34,
+    "hit": 33,
     "total": 34,
-    "rate": 1.0
+    "rate": 0.9706
    }
   },
   "hybrid": {
    "top1": {
-    "hit": 34,
+    "hit": 33,
     "total": 34,
-    "rate": 1.0
+    "rate": 0.9706
    },
    "recall3": {
-    "hit": 34,
+    "hit": 33,
     "total": 34,
-    "rate": 1.0
+    "rate": 0.9706
    }
   }
  },
@@ -58,16 +58,16 @@
   },
   "hybrid": {
    "recall1": {
-    "hit": 29,
+    "hit": 27,
     "total": 34,
-    "rate": 0.8529
+    "rate": 0.7941
    },
    "recall3": {
     "hit": 32,
     "total": 34,
     "rate": 0.9412
    },
-   "mrr": 0.8971,
+   "mrr": 0.8676,
    "action1": {
     "hit": 1,
     "total": 1,
@@ -77,8 +77,8 @@
  },
  "by_service_relation": {
   "new": {
-   "structured_top1": "4/4 (100%)",
-   "hybrid_top1": "4/4 (100%)"
+   "structured_top1": "3/4 (75%)",
+   "hybrid_top1": "3/4 (75%)"
   },
   "other": {
    "structured_top1": "12/12 (100%)",
@@ -94,7 +94,6 @@
    "Q01",
    "Q03",
    "Q05",
-   "Q07",
    "Q09",
    "Q11",
    "Q13",
@@ -124,7 +123,9 @@
    "R33",
    "R34"
   ],
-  "doc_only": [],
+  "doc_only": [
+   "Q07"
+  ],
   "cause_only": [
    "R29",
    "R30"
@@ -155,6 +156,29 @@
    ]
   },
   {
+   "id": "Q07",
+   "query": "요청이 평소의 두 배로 늘면서 메모리와 CPU가 함께 오름",
+   "service": "ts-station-service",
+   "relation": "new",
+   "expected_causes": [
+    "resource_shortage"
+   ],
+   "case_top3": [
+    "memory_leak",
+    "memory_leak",
+    "abnormal_traffic"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-resource_shortage",
+    "RB-CAUSE-memory_leak"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A3",
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A7"
+   ]
+  },
+  {
    "id": "Q09",
    "query": "새 버전 롤아웃 5분 뒤부터 5xx 비율이 올라감",
    "service": "ts-auth-service",
@@ -164,8 +188,7 @@
    ],
    "case_top3": [
     "deploy_regression",
-    "deploy_regression",
-    "memory_leak"
+    "deploy_regression"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-deploy_regression"
@@ -199,6 +222,28 @@
    ]
   },
   {
+   "id": "R09",
+   "query": "지연 1h 소진율 15.2배 (경계 14.4) · ts-payment-service -> ts-inside-payment-service p95 2400ms (baseline 300ms, 8.00배) · T0057 \"Read timed out <*>\" 5분 40회 (평소 1회)",
+   "service": "ts-payment-service",
+   "relation": "same",
+   "expected_causes": [
+    "downstream_dependency"
+   ],
+   "case_top3": [
+    "downstream_dependency",
+    "connection_pool_exhaustion",
+    "resource_shortage"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-downstream_dependency"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A1",
+    "RB-CAUSE-downstream_dependency",
+    "RB-CAUSE-connection_pool_exhaustion"
+   ]
+  },
+  {
    "id": "R29",
    "query": "가용성 1h 소진율 18.0배 (경계 14.4) · T0120 \"Failed to bind properties under 'spring.datasource.url' <*>\" 5분 12회 (평소 0회) · ts-seat-service-77c-k2m BackOff 5회 (처음 2026-11-25T10:05:12.000Z)",
    "service": "ts-seat-service",
@@ -207,17 +252,15 @@
     "config_error"
    ],
    "case_top3": [
-    "config_error",
-    "deploy_regression",
-    "deploy_regression"
+    "config_error"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-config_error"
    ],
    "runbook_top3": [
-    "RB-CAUSE-deploy_regression",
-    "RB-ACTION-A11",
-    "RB-ACTION-A12"
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A3",
+    "RB-CAUSE-connection_pool_exhaustion"
    ]
   },
   {
@@ -230,16 +273,16 @@
    ],
    "case_top3": [
     "config_error",
-    "deploy_regression",
-    "connection_pool_exhaustion"
+    "connection_pool_exhaustion",
+    "downstream_dependency"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-config_error"
    ],
    "runbook_top3": [
-    "RB-ACTION-A12",
     "RB-ACTION-A1",
-    "RB-CAUSE-deploy_regression"
+    "RB-CAUSE-connection_pool_exhaustion",
+    "RB-CAUSE-downstream_dependency"
    ]
   }
  ]

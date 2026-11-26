@@ -3,8 +3,8 @@
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "weights": {
   "cause": 12.0,
-  "service": 5.0,
-  "case_similarity": 4.0,
+  "service": 2.0,
+  "case_similarity": 8.0,
   "case_min": 0.5,
   "keyword": 0.5,
   "cause_boost": 0.75,
@@ -14,26 +14,26 @@
  "cases": {
   "structured": {
    "top1": {
-    "hit": 16,
+    "hit": 15,
     "total": 16,
-    "rate": 1.0
+    "rate": 0.9375
    },
    "recall3": {
-    "hit": 16,
+    "hit": 15,
     "total": 16,
-    "rate": 1.0
+    "rate": 0.9375
    }
   },
   "hybrid": {
    "top1": {
-    "hit": 16,
+    "hit": 15,
     "total": 16,
-    "rate": 1.0
+    "rate": 0.9375
    },
    "recall3": {
-    "hit": 16,
+    "hit": 15,
     "total": 16,
-    "rate": 1.0
+    "rate": 0.9375
    }
   }
  },
@@ -58,16 +58,16 @@
   },
   "hybrid": {
    "recall1": {
-    "hit": 14,
+    "hit": 13,
     "total": 16,
-    "rate": 0.875
+    "rate": 0.8125
    },
    "recall3": {
     "hit": 16,
     "total": 16,
     "rate": 1.0
    },
-   "mrr": 0.9375,
+   "mrr": 0.9062,
    "action1": {
     "hit": 1,
     "total": 1,
@@ -77,8 +77,8 @@
  },
  "by_service_relation": {
   "new": {
-   "structured_top1": "4/4 (100%)",
-   "hybrid_top1": "4/4 (100%)"
+   "structured_top1": "3/4 (75%)",
+   "hybrid_top1": "3/4 (75%)"
   },
   "other": {
    "structured_top1": "5/5 (100%)",
@@ -94,7 +94,6 @@
    "Q01",
    "Q03",
    "Q05",
-   "Q07",
    "Q09",
    "Q11",
    "Q13",
@@ -108,7 +107,9 @@
    "Q29",
    "Q31"
   ],
-  "doc_only": [],
+  "doc_only": [
+   "Q07"
+  ],
   "cause_only": [],
   "neither": []
  },
@@ -136,6 +137,29 @@
    ]
   },
   {
+   "id": "Q07",
+   "query": "요청이 평소의 두 배로 늘면서 메모리와 CPU가 함께 오름",
+   "service": "ts-station-service",
+   "relation": "new",
+   "expected_causes": [
+    "resource_shortage"
+   ],
+   "case_top3": [
+    "memory_leak",
+    "memory_leak",
+    "abnormal_traffic"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-resource_shortage",
+    "RB-CAUSE-memory_leak"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A3",
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A7"
+   ]
+  },
+  {
    "id": "Q09",
    "query": "새 버전 롤아웃 5분 뒤부터 5xx 비율이 올라감",
    "service": "ts-auth-service",
@@ -145,8 +169,7 @@
    ],
    "case_top3": [
     "deploy_regression",
-    "deploy_regression",
-    "memory_leak"
+    "deploy_regression"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-deploy_regression"

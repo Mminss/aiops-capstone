@@ -3,8 +3,8 @@
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "weights": {
   "cause": 12.0,
-  "service": 5.0,
-  "case_similarity": 4.0,
+  "service": 2.0,
+  "case_similarity": 8.0,
   "case_min": 0.5,
   "keyword": 0.5,
   "cause_boost": 0.75,
@@ -19,9 +19,9 @@
     "rate": 0.8125
    },
    "recall3": {
-    "hit": 15,
+    "hit": 16,
     "total": 16,
-    "rate": 0.9375
+    "rate": 1.0
    }
   },
   "hybrid": {
@@ -31,9 +31,9 @@
     "rate": 0.8125
    },
    "recall3": {
-    "hit": 15,
+    "hit": 16,
     "total": 16,
-    "rate": 0.9375
+    "rate": 1.0
    }
   }
  },
@@ -58,16 +58,16 @@
   },
   "hybrid": {
    "recall1": {
-    "hit": 8,
+    "hit": 7,
     "total": 16,
-    "rate": 0.5
+    "rate": 0.4375
    },
    "recall3": {
     "hit": 13,
     "total": 16,
     "rate": 0.8125
    },
-   "mrr": 0.6687,
+   "mrr": 0.6271,
    "action1": {
     "hit": 0,
     "total": 0,
@@ -92,11 +92,12 @@
  "cause_vs_doc": {
   "both": [
    "R03",
+   "R04",
    "R07",
    "R08",
    "R11",
-   "R12",
    "R15",
+   "R16",
    "R19",
    "R23",
    "R27",
@@ -104,15 +105,14 @@
    "R31"
   ],
   "doc_only": [
-   "R04",
-   "R16"
+   "R12"
   ],
   "cause_only": [
-   "R24",
-   "R32"
+   "R24"
   ],
   "neither": [
-   "R20"
+   "R20",
+   "R32"
   ]
  },
  "failures": [
@@ -147,9 +147,9 @@
     "memory_leak"
    ],
    "case_top3": [
-    "connection_pool_exhaustion",
     "memory_leak",
-    "memory_leak"
+    "memory_leak",
+    "connection_pool_exhaustion"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-memory_leak"
@@ -170,8 +170,7 @@
    ],
    "case_top3": [
     "resource_shortage",
-    "deploy_regression",
-    "memory_leak"
+    "deploy_regression"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-resource_shortage"
@@ -215,7 +214,7 @@
    "case_top3": [
     "downstream_dependency",
     "connection_pool_exhaustion",
-    "node_issue"
+    "connection_pool_exhaustion"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-downstream_dependency"
@@ -227,24 +226,24 @@
    ]
   },
   {
-   "id": "R16",
-   "query": "지연 1h 소진율 15.2배 (경계 14.4) · T0045 \"Unable to acquire JDBC Connection <*>\" 10분 37회 (평소 0회) · T0057 \"Read timed out <*>\" 5분 20회 (평소 1회) · mem_mib 410MiB → 470MiB, 20분간 우상향 · ts-payment-service -> ts-inside-payment-service p95 900ms (baseline 300ms, 3.00배)",
-   "service": "ts-payment-service",
-   "relation": "other",
+   "id": "R12",
+   "query": "지연 1h 소진율 15.2배 (경계 14.4) · ts-basic-service -> ts-price-service p95 3100ms (baseline 260ms, 11.92배) · T0070 \"I/O error on GET request for http://ts-price-service <*>\" 10분 18회 (평소 0회) · 재시작 20분간 1회 · mem_mib 300MiB → 380MiB, 20분간 우상향",
+   "service": "ts-basic-service",
+   "relation": "new",
    "expected_causes": [
-    "connection_pool_exhaustion"
+    "downstream_dependency"
    ],
    "case_top3": [
-    "downstream_dependency",
-    "connection_pool_exhaustion",
-    "connection_pool_exhaustion"
+    "memory_leak",
+    "memory_leak",
+    "downstream_dependency"
    ],
    "expected_doc_ids": [
-    "RB-CAUSE-connection_pool_exhaustion"
+    "RB-CAUSE-downstream_dependency"
    ],
    "runbook_top3": [
-    "RB-CAUSE-connection_pool_exhaustion",
-    "RB-ACTION-A1",
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A3",
     "RB-CAUSE-downstream_dependency"
    ]
   },
@@ -259,7 +258,7 @@
    "case_top3": [
     "memory_leak",
     "memory_leak",
-    "config_error"
+    "node_issue"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-node_issue"
@@ -289,7 +288,7 @@
    "runbook_top3": [
     "RB-ACTION-A1",
     "RB-CAUSE-resource_shortage",
-    "RB-CAUSE-deploy_regression"
+    "RB-CAUSE-memory_leak"
    ]
   },
   {
@@ -301,9 +300,9 @@
     "config_error"
    ],
    "case_top3": [
-    "config_error",
     "memory_leak",
-    "memory_leak"
+    "memory_leak",
+    "config_error"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-config_error"

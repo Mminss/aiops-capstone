@@ -9,8 +9,8 @@ class Weights:
     """하이브리드 점수 가중치. 값과 근거는 eval/weights.json (questions.json + rca_queries.json 개발셋 34문항에서 탐색, knowledge_agent.evaluate)."""
 
     cause: float = 12.0            # 사례: 원인 비중(0~1, query.py)에 곱한다 (초기 6 → dev 탐색 12)
-    service: float = 5.0           # 사례: 같은 서비스
-    case_similarity: float = 4.0   # 사례: 의미 유사도(0~1)에 곱해 더한다 (초기 8 → 4)
+    service: float = 2.0           # 사례: 같은 서비스 (초기 5 → 2. 원인이 같은 다른 서비스 사례가 원인이 다른 같은 서비스 사례보다 위)
+    case_similarity: float = 8.0   # 사례: 의미 유사도(0~1)에 곱해 더한다
     case_min: float = 0.5          # 사례: 단어·원인·서비스가 안 맞아도 이 이상 비슷하면 후보에 넣는다
     keyword: float = 0.5           # 런북: 단어 일치 비율(0~1)에 곱한다
     cause_boost: float = 0.75      # 런북: × 조각이 다루는 원인 중 가장 큰 query 원인 비중 (초기 0.15 → 0.75)

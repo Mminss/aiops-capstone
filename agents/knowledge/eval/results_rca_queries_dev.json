@@ -3,8 +3,8 @@
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "weights": {
   "cause": 12.0,
-  "service": 5.0,
-  "case_similarity": 4.0,
+  "service": 2.0,
+  "case_similarity": 8.0,
   "case_min": 0.5,
   "keyword": 0.5,
   "cause_boost": 0.75,
@@ -58,16 +58,16 @@
   },
   "hybrid": {
    "recall1": {
-    "hit": 15,
+    "hit": 14,
     "total": 18,
-    "rate": 0.8333
+    "rate": 0.7778
    },
    "recall3": {
     "hit": 16,
     "total": 18,
     "rate": 0.8889
    },
-   "mrr": 0.8611,
+   "mrr": 0.8333,
    "action1": {
     "hit": 0,
     "total": 0,
@@ -135,6 +135,28 @@
    ]
   },
   {
+   "id": "R09",
+   "query": "지연 1h 소진율 15.2배 (경계 14.4) · ts-payment-service -> ts-inside-payment-service p95 2400ms (baseline 300ms, 8.00배) · T0057 \"Read timed out <*>\" 5분 40회 (평소 1회)",
+   "service": "ts-payment-service",
+   "relation": "same",
+   "expected_causes": [
+    "downstream_dependency"
+   ],
+   "case_top3": [
+    "downstream_dependency",
+    "connection_pool_exhaustion",
+    "resource_shortage"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-downstream_dependency"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A1",
+    "RB-CAUSE-downstream_dependency",
+    "RB-CAUSE-connection_pool_exhaustion"
+   ]
+  },
+  {
    "id": "R29",
    "query": "가용성 1h 소진율 18.0배 (경계 14.4) · T0120 \"Failed to bind properties under 'spring.datasource.url' <*>\" 5분 12회 (평소 0회) · ts-seat-service-77c-k2m BackOff 5회 (처음 2026-11-25T10:05:12.000Z)",
    "service": "ts-seat-service",
@@ -143,17 +165,15 @@
     "config_error"
    ],
    "case_top3": [
-    "config_error",
-    "deploy_regression",
-    "deploy_regression"
+    "config_error"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-config_error"
    ],
    "runbook_top3": [
-    "RB-CAUSE-deploy_regression",
-    "RB-ACTION-A11",
-    "RB-ACTION-A12"
+    "RB-CAUSE-memory_leak",
+    "RB-ACTION-A3",
+    "RB-CAUSE-connection_pool_exhaustion"
    ]
   },
   {
@@ -166,16 +186,16 @@
    ],
    "case_top3": [
     "config_error",
-    "deploy_regression",
-    "connection_pool_exhaustion"
+    "connection_pool_exhaustion",
+    "downstream_dependency"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-config_error"
    ],
    "runbook_top3": [
-    "RB-ACTION-A12",
     "RB-ACTION-A1",
-    "RB-CAUSE-deploy_regression"
+    "RB-CAUSE-connection_pool_exhaustion",
+    "RB-CAUSE-downstream_dependency"
    ]
   }
  ]

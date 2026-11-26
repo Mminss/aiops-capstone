@@ -1,8 +1,8 @@
 {
  "weights": {
   "cause": 12.0,
-  "service": 5.0,
-  "case_similarity": 4.0,
+  "service": 2.0,
+  "case_similarity": 8.0,
   "case_min": 0.5,
   "keyword": 0.5,
   "cause_boost": 0.75,
@@ -26,9 +26,9 @@
   "cases": {
    "structured": {
     "top1": {
-     "hit": 28,
+     "hit": 32,
      "total": 34,
-     "rate": 0.8235
+     "rate": 0.9412
     },
     "recall3": {
      "hit": 33,
@@ -70,16 +70,16 @@
    },
    "hybrid": {
     "recall1": {
-     "hit": 23,
+     "hit": 22,
      "total": 34,
-     "rate": 0.6765
+     "rate": 0.6471
     },
     "recall3": {
-     "hit": 30,
+     "hit": 29,
      "total": 34,
-     "rate": 0.8824
+     "rate": 0.8529
     },
-    "mrr": 0.7941,
+    "mrr": 0.7647,
     "action1": {
      "hit": 1,
      "total": 1,
@@ -118,43 +118,43 @@
    "top": [
     {
      "cause": 12.0,
-     "service": 5.0,
-     "case_similarity": 4.0,
+     "service": 2.0,
+     "case_similarity": 8.0,
      "case_min": 0.5,
-     "top1": 34,
-     "recall3": 34
+     "top1": 33,
+     "recall3": 33
     },
     {
      "cause": 12.0,
-     "service": 5.0,
-     "case_similarity": 4.0,
+     "service": 2.0,
+     "case_similarity": 8.0,
      "case_min": 0.4,
-     "top1": 34,
-     "recall3": 34
+     "top1": 33,
+     "recall3": 33
     },
     {
      "cause": 12.0,
-     "service": 5.0,
-     "case_similarity": 4.0,
+     "service": 2.0,
+     "case_similarity": 8.0,
      "case_min": 0.6,
-     "top1": 34,
-     "recall3": 34
+     "top1": 33,
+     "recall3": 33
     },
     {
      "cause": 12.0,
-     "service": 3.5,
-     "case_similarity": 4.0,
+     "service": 2.0,
+     "case_similarity": 6.0,
      "case_min": 0.5,
-     "top1": 34,
-     "recall3": 34
+     "top1": 33,
+     "recall3": 33
     },
     {
      "cause": 12.0,
-     "service": 3.5,
-     "case_similarity": 4.0,
+     "service": 2.0,
+     "case_similarity": 6.0,
      "case_min": 0.4,
-     "top1": 34,
-     "recall3": 34
+     "top1": 33,
+     "recall3": 33
     }
    ]
   },
@@ -192,40 +192,40 @@
      "cause_boost": 0.75,
      "action_boost": 0.2,
      "runbook_min": 0.45,
-     "recall1": 29,
-     "mrr": 0.8971
+     "recall1": 27,
+     "mrr": 0.8676
     },
     {
      "keyword": 0.5,
      "cause_boost": 0.75,
      "action_boost": 0.2,
      "runbook_min": 0.35,
-     "recall1": 29,
-     "mrr": 0.8971
+     "recall1": 27,
+     "mrr": 0.8676
     },
     {
      "keyword": 0.5,
      "cause_boost": 0.75,
      "action_boost": 0.2,
      "runbook_min": 0.55,
-     "recall1": 29,
-     "mrr": 0.8971
+     "recall1": 27,
+     "mrr": 0.8676
     },
     {
      "keyword": 0.5,
      "cause_boost": 0.75,
      "action_boost": 0.1,
      "runbook_min": 0.45,
-     "recall1": 29,
-     "mrr": 0.8971
+     "recall1": 27,
+     "mrr": 0.8676
     },
     {
      "keyword": 0.5,
      "cause_boost": 0.75,
      "action_boost": 0.3,
      "runbook_min": 0.45,
-     "recall1": 29,
-     "mrr": 0.8971
+     "recall1": 27,
+     "mrr": 0.8676
     }
    ]
   }
