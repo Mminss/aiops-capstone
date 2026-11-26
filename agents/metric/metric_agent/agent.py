@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 WINDOWS = {"1h": 3600, "6h": 6 * 3600, "3d": 3 * 86400}
 LEVEL_BY_WINDOW = {"1h": 3, "6h": 2, "3d": 1}
 MAX_SERIES_S = 3600
+RESTART_WINDOW_S = 120  # 재시작 탐지 창 (kube-state-metrics 수집 간격보다 넉넉히)
 QUIET = timedelta(minutes=10)  # 같은 서비스·지표 예측 카드 중복 억제 (Log 와 같은 규칙: 10분 안엔 확률이 0.1 넘게 올라야 다시)
 NORMAL = "normal"
 
@@ -92,6 +93,7 @@ class MetricAgent:
         self.clock = clock
         self.sleep = sleep
         self._level: dict[str, int] = {}  # 서비스별 마지막으로 알린 소진율 단계
+        self._last_restart: dict[str, datetime] = {}  # 서비스별 마지막 재시작 탐지 카드 시각
         self._last_pred: dict[tuple[str, str], tuple[datetime, float]] = {}  # (서비스, 지표) → 마지막 예측 카드 (시각, 확률)
         self._verifications: set[asyncio.Task] = set()
 
@@ -123,14 +125,20 @@ class MetricAgent:
         return level, crossed
 
     async def detect(self, service: str) -> dict | None:
-        """10초마다 부른다. 경계를 처음 넘거나 더 높은 경계로 올라갈 때만 카드를 보낸다."""
+        """10초마다 부른다. 경계를 처음 넘거나 더 높은 경계로 올라갈 때, 또는 방금 재시작(OOMKilled 등)이 났을 때 카드를 보낸다.
+        재시작: 11/25 order OOM 은 소진율이 경계를 안 넘어 EV-06 이 RCA 에 갈 카드가 없었다 → 10분에 한 장."""
         at = self.clock()
         burn = await self.burn_rate(service, at)
         level, crossed = self.level_of(burn)
         prev = self._level.get(service, 0)
         self._level[service] = level  # 내려가면 기억도 내려서 다시 오를 때 보낸다
-        if level <= prev:
+        last = self._last_restart.get(service)
+        restarted = not (last and at - last < QUIET) and bool(
+            await self.source.instant(service, "restarts", RESTART_WINDOW_S, at))
+        if level <= prev and not restarted:
             return None
+        if restarted:
+            self._last_restart[service] = at
         ev = []
         for name, w, v, bound in sorted(crossed, key=lambda c: -LEVEL_BY_WINDOW[c[1]]):
             label = "가용성" if name == "availability" else "지연"

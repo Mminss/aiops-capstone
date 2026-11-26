@@ -55,6 +55,18 @@ async def test_detection_resent_after_recovery(agent, source, clock):
     assert await agent.detect(SVC)
 
 
+async def test_restart_sends_detection_card_with_ev06_once_per_10_min(agent, source, clock, rca_transport):
+    """소진율이 경계 아래여도 재시작이 나면 EV-06 탐지 카드 (11/25 order OOM: 카드 없음)."""
+    source.inject(SVC, "memory_leak", T0 - timedelta(minutes=25))      # 20분 넘으면 restarts 1
+    card = await agent.detect(SVC)
+    assert card["type"] == "detection" and "EV-06" in {e["ev_code"] for e in card["evidence"]}
+    clock.now += timedelta(minutes=5)
+    assert await agent.detect(SVC) is None                              # 10분 안엔 다시 안 보냄
+    clock.now += timedelta(minutes=6)
+    assert await agent.detect(SVC)
+    assert len(rca_transport.cards()) == 2
+
+
 async def test_prediction_only_above_floor(agent, source, rca_transport):
     source.inject(SVC, "memory_leak", T0 - timedelta(minutes=20))
     cards = await agent.predict(SVC)
