@@ -3,7 +3,7 @@ import pytest
 from aiops_common.envelope import IdGen
 
 from knowledge_agent.agent import KnowledgeAgent, word_weights
-from knowledge_agent.query import RULES, cause_shares, fragment_codes, fragments, parse, search_words
+from knowledge_agent.query import RULES, cause_score, cause_shares, fragment_codes, fragments, parse, search_words
 from knowledge_agent.store import KnowledgeStore
 
 T = "2026-11-25T10:05:12.000Z"
@@ -71,7 +71,60 @@ def test_two_required_codes_need_both_for_full_score():
 
 def test_request_surge_refutes_memory_leak():
     parsed = parse("요청이 평소의 두 배로 늘면서 메모리와 CPU가 함께 오름")
-    assert parsed.share("resource_shortage") == 1.0 and parsed.share("memory_leak") < 1.0
+    assert parsed.share("memory_leak") < 1.0                      # EV-03 반박으로 깎인다
+    assert parsed.share("memory_leak") <= parsed.share("abnormal_traffic")
+    assert parsed.share("resource_shortage") == 0.0              # 필수(p99 · 자기 구간 병목)가 없다
+
+
+# ---------- 반례: 필수 증거가 하나도 없으면 후보가 아니다 (리뷰 1번) ----------
+
+@pytest.mark.parametrize("codes, not_candidates", [
+    ({"EV-02"}, {"deploy_regression", "abnormal_traffic"}),     # 에러율만: 둘 다 보강일 뿐
+    ({"EV-06"}, {"memory_leak"}),                               # 재시작만: 메모리 누수 필수(EV-05) 없음
+    ({"EV-01"}, {"connection_pool_exhaustion"}),                # p99 만: 커넥션 풀 필수(EV-07 · EV-10) 없음
+    ({"EV-16", "EV-17"}, {"memory_leak", "deploy_regression"}),  # 전조 · 예측만
+    ({"EV-04", "EV-03"}, {"resource_shortage"}),                 # CPU · 요청 증가만: 자원 부족 필수(EV-01 · EV-12) 없음
+])
+def test_cause_without_any_required_evidence_scores_zero(codes, not_candidates):
+    shares = cause_shares(codes)
+    assert not (set(shares) & not_candidates), shares
+
+
+def test_partial_required_is_half_and_weak_evidence_is_not_inflated():
+    assert cause_score("connection_pool_exhaustion", {"EV-07", "EV-10"}) == 1.0
+    assert cause_score("connection_pool_exhaustion", {"EV-07"}) == 0.5
+    assert cause_score("config_error", {"EV-06"}) == 0.5
+    assert cause_shares({"EV-06"}) == {"config_error": 0.5}       # 약한 증거 하나가 1.0 으로 부풀지 않는다
+    assert cause_shares({"EV-05"}) == {"memory_leak": 1.0}
+    assert cause_score("memory_leak", {"EV-05", "EV-03"}) == 0.5  # 반박은 후보일 때만 깎는다
+    assert cause_score("memory_leak", {"EV-03"}) == 0.0
+    # 필수 전부가 필수 일부 + 보강보다 위 (하위 의존성 vs 자원 부족 · 커넥션 풀)
+    codes = {"EV-01", "EV-04", "EV-10", "EV-12d"}
+    assert cause_score("downstream_dependency", codes) > cause_score("resource_shortage", codes)
+    assert cause_score("downstream_dependency", codes) > cause_score("connection_pool_exhaustion", codes)
+
+
+# ---------- 반례: 같은 증거 조각이 반복돼도 점수가 늘지 않는다 (리뷰 2번) ----------
+
+def test_repeated_fragments_are_counted_once(store, tmp_path):
+    one = f"T0042 \"Connection pool exhausted <*>\" 10분 52회 (평소 3회)"
+    again = f"T0042 \"Connection pool exhausted <*>\" 10분 61회 (평소 3회)"
+    memory = "mem_mib 412MiB → 810MiB, 20분간 우상향 · OOMKilled container 1회"
+    assert fragments(f"{one} · {again} · {one}") == (one,)
+    agent = KnowledgeAgent(store, IdGen("knowledge", tmp_path / "ids.json"))
+    base = agent.search_cases("ts-order-service", f"{memory} · {one}")
+    flooded = agent.search_cases("ts-order-service", f"{memory} · " + " · ".join([one, again] * 10))
+    assert base["evidence"][0]["data"]["cause"] == flooded["evidence"][0]["data"]["cause"] == "memory_leak"
+
+
+def test_word_score_has_a_total_cap(store, tmp_path):
+    many = " · ".join(f"distinct{n} hikari pool exhausted timeouts mysql connection" for n in "abcdefghij")
+    agent = KnowledgeAgent(store, IdGen("knowledge", tmp_path / "ids.json"))
+    parsed = parse(many + " · mem_mib 412MiB → 810MiB, 20분간 우상향", "ts-payment-service")
+    scores = {inc.cause: score for score, inc, _ in agent.rank_cases("ts-payment-service", parsed)}
+    from knowledge_agent.agent import TOTAL_WORD_CAP
+    pool_only_words = scores["connection_pool_exhaustion"] - agent.weights.cause * parsed.share("connection_pool_exhaustion")
+    assert pool_only_words <= TOTAL_WORD_CAP * 3 + 2 + 0.5   # 단어(상한) + validated + 여유
 
 
 def test_cause_name_in_text_counts_and_unknown_text_gives_nothing():

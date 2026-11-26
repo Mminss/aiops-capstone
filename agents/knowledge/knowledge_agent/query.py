@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 K8S_NAME = re.compile(r"\b[a-z0-9]+(?:-[a-z0-9]+){2,}\b")   # ts-order-service, ts-order-service-7c9f-x2k
 TOKEN = re.compile(r"\w+")   # 유니코드: 한국어 2글자 핵심어("고갈", "지연")가 많아 2글자부터 쓴다
 SEPARATOR = re.compile(r"\s+·\s+|\n+")
+DIGITS = re.compile(r"\d+(?:\.\d+)?")
 
 # 에이전트 문장 틀에 늘 들어가는 말 (Metric · Log · K8s · Trace detail 형식). 증상을 구분하지 못한다.
 BOILERPLATE = {
@@ -92,7 +93,19 @@ class ParsedQuery:
 
 
 def fragments(query: str) -> tuple[str, ...]:
-    return tuple(part.strip() for part in SEPARATOR.split(query) if part.strip())
+    """증거 조각. 같은 증거가 여러 번 오면(재수집 · 여러 에이전트) 한 번만 남긴다.
+
+    같음의 기준은 소문자 · 숫자를 # 로 · 공백 정리 뒤 같은 글. "OOMKilled 2회"와 "OOMKilled 3회"는 같은 증거다.
+    """
+    seen: set[str] = set()
+    out = []
+    for part in SEPARATOR.split(query):
+        part = part.strip()
+        key = " ".join(DIGITS.sub("#", part.lower()).split())
+        if part and key not in seen:
+            seen.add(key)
+            out.append(part)
+    return tuple(out)
 
 
 def search_words(text: str) -> frozenset[str]:
@@ -119,21 +132,43 @@ def fragment_codes(fragment: str, service: str | None) -> set[str]:
     return codes
 
 
+def cause_score(cause: str, codes: set[str] | frozenset[str], named: bool = False) -> float:
+    """원인 하나의 점수.
+
+    - 필수 증거가 하나도 없으면 0 (보강 · 반박도 보지 않는다). RCA 도 필수가 없으면 후보에서 뺀다.
+    - 필수가 다 있으면 필수 점수 1.0, 일부만 있으면 0.5.
+      RCA 는 일부만 있어도 빼지만 Knowledge 는 판단이 아니라 검색이라 부분 점수를 준다:
+      사람이 쓴 짧은 질문("커넥션 풀 고갈")은 필수 증거 둘(풀 포화 + 타임아웃 로그)을 다 말하지 않는 일이 많다.
+    - 그 위에 보강 +0.5 씩, 반박 -0.5 씩. 보강 · 반박은 필수가 갖춰진 만큼(1.0 또는 0.5)만 곱해서 준다.
+      그래야 "필수 전부"(1.0)가 "필수 일부 + 보강"(0.5 + 0.25)보다 항상 위다. 0 아래로는 내려가지 않는다.
+    - 원인 이름(memory_leak 등)이 글에 그대로 있으면 필수가 다 있는 것으로 본다.
+    """
+    rule = RULES[cause]
+    required = [code for code, weight in rule.items() if weight == 1.0]
+    found = sum(code in codes for code in required)
+    if named:
+        found = len(required)
+    if not found:
+        return 0.0
+    base = 1.0 if found == len(required) else 0.5
+    extra = sum(weight for code, weight in rule.items() if weight != 1.0 and code in codes)
+    return max(base + base * extra, 0.0)
+
+
 def cause_shares(codes: set[str] | frozenset[str], text: str = "") -> dict[str, float]:
-    """증거 코드 → 원인 비중. 원인 이름(memory_leak 등)이 글에 그대로 있으면 필수 증거 하나로 친다."""
+    """증거 코드 → 원인 비중 0~1.
+
+    비중 = (원인 점수 / 가장 높은 점수) × min(가장 높은 점수, 1).
+    뒤쪽 곱은 증거가 약할 때 1.0 으로 부풀리지 않으려는 것이다. 예: 재시작(EV-06)만 있으면 설정 오류는
+    필수 일부(0.5)뿐이라 비중 0.5, 메모리 누수는 필수(EV-05)가 없어 0.
+    """
     lowered = text.lower()
-    scores = {}
-    for cause, rule in RULES.items():
-        required = [code for code, weight in rule.items() if weight == 1.0]
-        found = sum(1.0 for code in required if code in codes)
-        if found < len(required):
-            found *= 0.5
-        others = sum(weight for code, weight in rule.items() if weight != 1.0 and code in codes)
-        scores[cause] = found + others + (1.0 if cause in lowered else 0.0)
+    scores = {cause: cause_score(cause, codes, cause in lowered) for cause in RULES}
     top = max(scores.values(), default=0.0)
     if top <= 0:
         return {}
-    return {cause: round(score / top, 4) for cause, score in scores.items() if score > 0}
+    strength = min(top, 1.0)
+    return {cause: round(score / top * strength, 4) for cause, score in scores.items() if score > 0}
 
 
 def parse(query: str, service: str | None = None) -> ParsedQuery:

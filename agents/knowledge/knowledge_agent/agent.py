@@ -23,6 +23,7 @@ CAUSES = {
 }
 INCIDENT_ID = re.compile(r"^INC-\d{8}-\d{3}$")
 FRAGMENT_WORD_CAP = 3        # 사례 단어 겹침은 증거 조각마다 이만큼까지만 센다 (한 조각이 점수를 몰아가지 않게)
+TOTAL_WORD_CAP = 6           # 그리고 전체로도 이만큼까지만 (증거 조각이 많아도 단어 점수가 원인 점수를 압도하지 않게)
 RUNBOOK_MAX = 2              # context.runbooks 런북 조각 수 (evidence 사례 3건과 별도)
 
 
@@ -77,7 +78,8 @@ class KnowledgeAgent:
 
         점수 = 3 × 단어 겹침 + cause × 원인 비중(query.py) + service(같은 서비스) + validated 2
                + 버전 1.5 + 설정 버전 0.5 + case_similarity × 의미 유사도
-        단어 겹침: 조각마다 겹친 단어의 무게(IDF) 합, 조각마다 최대 FRAGMENT_WORD_CAP.
+        단어 겹침: 조각마다 겹친 단어의 무게(IDF) 합, 조각마다 최대 FRAGMENT_WORD_CAP, 전체 최대 TOTAL_WORD_CAP.
+          같은 증거 조각이 반복되면 query.fragments() 가 한 번만 남긴다.
           무게 = log(1 + N/df) / log(1 + N) — 사례 하나에만 나오는 말 1.0, 모든 사례에 나오는 말(증가 · 지연) 약 0.3.
         """
         similarity, weights = similarity or {}, weights or self.weights
@@ -87,8 +89,8 @@ class KnowledgeAgent:
         ranked: list[tuple[float, Incident, KnowledgeRecord]] = []
         for incident, record, text in cases:
             # 증상 + 원인 + 정리 자료(템플릿·전조 원문, Trace 호출 관계): 로그 문장으로 온 query도 과거 사례에 닿게
-            overlap = sum(min(sum(idf[word] for word in words if word in text), FRAGMENT_WORD_CAP)
-                          for words in query.fragment_words)
+            overlap = min(sum(min(sum(idf[word] for word in words if word in text), FRAGMENT_WORD_CAP)
+                              for words in query.fragment_words), TOTAL_WORD_CAP)
             share = query.share(incident.cause)
             cause_hit = share > 0
             score = overlap * 3 + weights.cause * share
