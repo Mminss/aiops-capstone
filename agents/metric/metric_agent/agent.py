@@ -160,13 +160,14 @@ class MetricAgent:
                 {"metric": "restarts", "value": restarts, "baseline": 0}, ev_code="EV-06",
             ))
         # ponytail: 20분 전 대비 고정 배수, 계절성 기준선(푸리에 피처) 들어오면 교체
-        for metric, unit, code, factor in (
-            ("mem_mib", "MiB", "EV-05", 1.2), ("cpu_cores", "코어", "EV-04", 1.2), ("p99_ms", "ms", "EV-01", 1.2),
-            ("rps", "rps", "EV-03", 1.5),  # 요청 수 급증 — memory_leak 반증이라 조금 높게
+        # 배수 + 최소 증가폭: 부하가 낮을 때 0→0코어, 3→5rps 같은 흔들림에 증거가 붙지 않게
+        for metric, unit, code, factor, min_delta in (
+            ("mem_mib", "MiB", "EV-05", 1.2, 30), ("cpu_cores", "코어", "EV-04", 1.2, 0.1), ("p99_ms", "ms", "EV-01", 1.2, 50),
+            ("rps", "rps", "EV-03", 1.5, 5),  # 요청 수 급증 — memory_leak 반증이라 조금 높게
         ):
             now_v = await self.source.instant(service, metric, 60, at)
             before = await self.source.instant(service, metric, 60, at - timedelta(minutes=20))
-            if now_v is None or not before or now_v < before * factor:
+            if now_v is None or not before or now_v < before * factor or now_v - before < min_delta:
                 continue
             out.append(evidence(
                 self.ids.evidence_id(),

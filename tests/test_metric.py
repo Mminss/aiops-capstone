@@ -204,6 +204,17 @@ async def test_traffic_and_restart_evidence(agent, source):
     assert {"EV-03", "EV-05", "EV-06"} <= codes
 
 
+async def test_trend_evidence_ignores_tiny_absolute_changes(rca, clock):
+    """비율은 넘어도 증가폭이 작으면 증거 없음 (11/25 INC-005·006: 3→5rps 가 EV-03 으로 memory_leak 을 기각)."""
+    class Tiny:
+        async def instant(self, service, metric, window_s, at):
+            now = at == T0
+            return {"restarts": 0, "rps": 5 if now else 3, "cpu_cores": 0.04 if now else 0.02,
+                    "mem_mib": 120 if now else 100, "p99_ms": 30 if now else 20}[metric]
+    agent = MetricAgent(Tiny(), rca, ids=IdGen("metric"), clock=clock)
+    assert await agent.trend_evidence(SVC, T0) == []
+
+
 async def test_get_series_keeps_last_hour(agent):
     res = await agent.get_series(SVC, ["cpu_cores"], to_iso(T0 - timedelta(hours=3)), to_iso(T0), 60)
     assert res["context"]["start"] == to_iso(T0 - timedelta(hours=1)) and len(res["context"]["cpu_cores"]) == 60
