@@ -910,3 +910,191 @@ def test_approve_action_rejects_unknown_incident_wrong_action_or_not_waiting(wai
     assert ok["accepted"] is True
     assert late["accepted"] is False and late["error"]["field"] == "action_id" and "verifying" in late["error"]["message"]
     assert [l["event"] for l in _approvals()] == ["requested", "reject"]
+
+
+# ---- (11/26) 예측만으로 조치: EV-05 + EV-17(확률 ≥ 0.7) → 0.8 · 원인 불명 장애의 재진단(카드·타이머) · 쪼개짐 방지 ----
+def prediction_card(msg_id, probability, horizon_min=15):
+    """Metric #38 뒤 모양: 예측 카드 한 장에 EV-17(data.value = 예측 확률) + EV-05. horizon 15분 → L1.
+    확률이 level.py forecast_prob(0.6) 아래면 장애가 안 열리므로(L0 보관) 약한 예측도 0.6 이상으로 둔다."""
+    return metric_prediction(msg_id=msg_id, horizon_min=horizon_min, probability=probability, evidence=[
+        {"id": f"{msg_id}-ev17", "ev_code": "EV-17", "detail": f"{horizon_min}분 안 SLO 위반 예측 (확률 {probability})",
+         "data": {"metric": "slo_violation_probability", "value": probability, "baseline": 0.6}},
+        {"id": f"{msg_id}-ev05", "ev_code": "EV-05", "detail": "mem_mib 412MiB → 810MiB, 20분간 우상향",
+         "data": {"metric": "mem_mib", "value": 810, "baseline": 412}}])
+
+
+def _quiet_agents(monkeypatch, log_evidence=None):
+    """Metric 은 mock fixture(get_burn_rate·get_series·start_verification — 증거 없음), Log·Trace·Knowledge 는 증거 없는 빈 응답
+    (None 이 아니라 감점 없음) → 원인 점수는 카드 증거만으로 정해진다. log_evidence(call_no) 가 있으면 log.get_evidence 가 그것을 돌려준다."""
+    from common.mocks.mock_server import MockServer
+    from rca import clients
+    calls = []
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        calls.append((agent, tool, args))
+        await asyncio.sleep(0)
+        if agent == "metric":
+            return await MockServer(agent, 0).call_tool(tool, args)
+        evidence = []
+        if (agent, tool) == ("log", "get_evidence") and log_evidence is not None:
+            evidence = log_evidence(sum(1 for a, t, _ in calls if (a, t) == ("log", "get_evidence")))
+        return {"type": "none", "source": agent, "service": "ts-order-service", "evidence": evidence, "context": {}}
+
+    monkeypatch.setattr(clients, "acall", acall)
+    return calls
+
+
+def _count(calls, agent, tool):
+    return sum(1 for a, t, _ in calls if (a, t) == (agent, tool))
+
+
+def test_strong_prediction_card_acts_at_level_1(monkeypatch, capsys):
+    """EV-05 + EV-17(0.81) 한 장(L1) → memory_leak 0.8 → A3 auto → verifying. 보강 증거가 EV-17 뿐이어도 min_to_act 에 닿는다."""
+    calls = _quiet_agents(monkeypatch)
+
+    async def main():
+        res = server.report_evidence(prediction_card("met-strong", 0.81))
+        await drain()
+        return res
+
+    res = asyncio.run(main())
+    inc = server.get_incident(incident_id=res["incident_id"])
+    assert res["level"] == 1 and inc["status"] == "verifying" and inc["cause"] == "memory_leak" and inc["confidence"] == 0.8
+    assert inc["actions"][0]["action_id"] == "A3" and inc["note"] is None and inc["previous_incident_id"] is None
+    assert _count(calls, "metric", "start_verification") == 1 and _count(calls, "knowledge", "search_cases") == 1
+    assert server.store.incidents[res["incident_id"]].rediagnose_timer is None           # 원인이 나왔으니 재진단 예약 없음
+
+
+def test_weak_prediction_stays_diagnosing_then_later_card_rediagnoses(monkeypatch, capsys):
+    """EV-17(0.65) → 0.7 신뢰도 부족 → diagnosing. 단계가 안 오른 카드는 직전 실행 60초 안이면 붙기만, 60초 지났으면 다시 진단 →
+    EV-17 중 가장 높은 확률(0.85)로 0.8 → A3 verifying. (Metric 예측 카드만 10분마다 와도 두 번째 카드로 조치가 나간다.)"""
+    from datetime import timedelta
+    calls = _quiet_agents(monkeypatch)
+
+    async def main():
+        first = server.report_evidence(prediction_card("met-weak", 0.65))
+        await drain()
+        inc = server.store.incidents[first["incident_id"]]
+        assert first["level"] == 1 and inc.status == "diagnosing" and inc.cause is None and inc.confidence == 0.7
+        assert inc.cause_reason == "신뢰도 부족" and inc.note == "원인 불명 — 추가 증거 대기"
+        assert inc.rediagnose_timer is not None and inc.diagnosing_timer is not None and inc.last_run_at is not None
+        soon = server.report_evidence(prediction_card("met-soon", 0.85))               # 60초 안 → 붙기만
+        await drain()
+        assert soon["attached"] is True and soon["level"] == 1 and inc.status == "diagnosing"
+        assert _count(calls, "knowledge", "search_cases") == 1
+        inc.last_run_at -= timedelta(seconds=server.CARD_REDIAGNOSE_GAP_S + 1)        # 직전 실행이 61초 전인 것처럼
+        later = server.report_evidence(prediction_card("met-later", 0.85))
+        assert later["attached"] is True and later["level"] == 1 and inc.pipeline_running is True
+        await drain()
+        return first, inc
+
+    first, inc = asyncio.run(main())
+    assert inc.status == "verifying" and inc.cause == "memory_leak" and inc.confidence == 0.8 and inc.level == 1
+    assert inc.actions[0]["action_id"] == "A3" and inc.rediagnose_timer is None
+    assert _count(calls, "knowledge", "search_cases") == 2 and _count(calls, "metric", "start_verification") == 1
+    out = capsys.readouterr().out
+    assert f"{first['incident_id']} 카드 붙음 — 원인 없는 diagnosing 라 다시 진단 (직전 실행 61초 전)" in out
+
+
+def test_rediagnose_timer_reruns_until_cause_is_found(monkeypatch, capsys):
+    """카드가 더 안 와도 rediagnose_s 뒤 다시 진단한다 — Log 가 뒤늦게 내놓은 EV-06 으로 0.8 → A3. 그 뒤엔 예약하지 않는다."""
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "rediagnose_s": 0.1})
+    oom = [{"id": "log-ev-9", "ev_code": "EV-06", "detail": "OOMKilled 1회", "data": {"template_id": "T0311", "count": 1, "baseline": 0}}]
+    calls = _quiet_agents(monkeypatch, log_evidence=lambda n: [] if n == 1 else oom)   # 첫 진단엔 없고 두 번째부터 보인다
+
+    async def main():
+        first = server.report_evidence(prediction_card("met-weak", 0.65))
+        await drain()
+        inc = server.store.incidents[first["incident_id"]]
+        assert inc.status == "diagnosing" and inc.cause is None and inc.rediagnose_timer is not None
+        await asyncio.sleep(0.2)
+        await drain()
+        return first, inc
+
+    first, inc = asyncio.run(main())
+    assert inc.status == "verifying" and inc.cause == "memory_leak" and inc.confidence == 0.8 and inc.actions[0]["action_id"] == "A3"
+    assert inc.rediagnose_timer is None and _count(calls, "knowledge", "search_cases") == 2
+    out = capsys.readouterr().out
+    assert f"{first['incident_id']} 재진단 (0.1초 경과, 원인 없는 diagnosing)" in out
+
+
+def test_escalated_without_cause_rediagnoses_but_still_closes_from_last_card(monkeypatch, capsys):
+    """L2 원인 없음 escalated 도 rediagnose_s 마다 다시 진단한다. 매번 원인이 없어도 닫히는 시점은 마지막 카드 + escalated_close_s 그대로."""
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "rediagnose_s": 0.1, "escalated_close_s": 0.35})
+    calls = _quiet_agents(monkeypatch)
+    ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
+
+    async def main():
+        first = server.report_evidence(metric_prediction(evidence=ev17_only))          # L2, EV-05 없음 → 원인 없음
+        await drain()
+        inc = server.store.incidents[first["incident_id"]]
+        assert inc.status == "escalated" and inc.cause is None and inc.is_open and inc.rediagnose_timer is not None
+        await asyncio.sleep(0.6)
+        await drain()
+        return first, inc
+
+    first, inc = asyncio.run(main())
+    assert inc.status == "escalated" and inc.closed_at is not None and inc.note.startswith("원인 없음")
+    assert inc.rediagnose_timer is None and inc.escalate_timer is None
+    assert 2 <= _count(calls, "knowledge", "search_cases") <= 5                          # 0.1초마다 재진단, 0.35초에 닫힘
+    out = capsys.readouterr().out
+    assert f"{first['incident_id']} 재진단 (0.1초 경과, 원인 없는 escalated)" in out
+    assert "escalated 닫음 (마지막 카드 뒤 0.35초 경과)" in out
+
+
+def test_card_on_escalated_rearms_close_and_next_incident_links_previous(monkeypatch, capsys):
+    """escalated 에 카드가 붙으면 닫기 타이머가 마지막 카드 기준으로 다시 간다. 닫힌 뒤 relink_s 안에 열린 새 장애는 previous_incident_id."""
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.3})
+    ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
+
+    async def then(inc_id):
+        inc = server.store.incidents[inc_id]
+        await asyncio.sleep(0.2)
+        tr = server.report_evidence(trace_detection())                                  # 0.2초: 카드 붙음 → 기한 0.5초로
+        assert tr["attached"] is True and inc.status == "escalated"
+        await asyncio.sleep(0.2)                                                        # 0.4초: 원래 기한은 지났지만 열려 있다
+        still_open = inc.is_open
+        await asyncio.sleep(0.25)                                                       # 0.65초: 닫힘
+        nxt = server.report_evidence(metric_prediction(msg_id="met-second-wave", evidence=ev17_only))
+        return still_open, nxt
+
+    res, (still_open, nxt), calls = _flow(monkeypatch, [metric_prediction(evidence=ev17_only)], then)
+    first = server.get_incident(incident_id=res[0]["incident_id"])
+    assert still_open is True and first["status"] == "escalated" and first["closed_at"] is not None
+    assert nxt["attached"] is False and nxt["incident_id"] != res[0]["incident_id"]
+    second = server.get_incident(incident_id=nxt["incident_id"])
+    assert second["previous_incident_id"] == res[0]["incident_id"] and first["previous_incident_id"] is None
+    out = capsys.readouterr().out
+    assert (f"{nxt['incident_id']} 카드 수신 metric prediction ts-order-service msg_id=met-second-wave "
+            f"level=2 status=received new previous={res[0]['incident_id']}") in out
+
+
+def test_diagnosing_expires_then_next_card_opens_linked_incident(monkeypatch, capsys):
+    """L1 원인 불명 diagnosing 이 diagnosing_close_s 안에 조치 단계로 못 가면 expired 로 닫힌다 → 다음 카드는 새 INC (previous 연결)."""
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "diagnosing_close_s": 0.1})
+
+    async def then(inc_id):
+        inc = server.store.incidents[inc_id]
+        assert inc.status == "diagnosing" and inc.diagnosing_timer is not None
+        await asyncio.sleep(0.3)
+        late = server.report_evidence(trace_detection())                                # 닫힌 뒤 → L0 보관
+        nxt = server.report_evidence(log_prediction(msg_id="log-second-wave"))
+        return late, nxt
+
+    res, (late, nxt), calls = _flow(monkeypatch, [log_prediction()], then)
+    first = server.get_incident(incident_id=res[0]["incident_id"])
+    assert first["status"] == "expired" and first["closed_at"] is not None and first["cause"] is None
+    assert first["note"] == "예측 뒤 추가 증거 없음 (0.1초)" and first["outcome"] is None
+    assert late["incident_id"] is None and late["level"] == 0
+    assert nxt["attached"] is False and nxt["incident_id"] != res[0]["incident_id"]
+    assert server.get_incident(incident_id=nxt["incident_id"])["previous_incident_id"] == res[0]["incident_id"]
+    assert not any((ag, t) == ("knowledge", "store_evaluation") for ag, t, _ in calls)
+    assert f"{res[0]['incident_id']} expired: 예측 뒤 추가 증거 없음 (0.1초)" in capsys.readouterr().out

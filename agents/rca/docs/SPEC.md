@@ -75,8 +75,17 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 열린(verifying) 장애에 온 `revised: true`는 보통 검증 카드와 같다.
 
 **파이프라인 escalated 의 닫힘 (11/19, #12)**: 원인 없음(L2+)·후보 없음·auto 후보 없음·승인 거절/시간 초과 뒤 남은 후보 없음·실행 실패·start_verification 확인 불가·파이프라인 실패로 `escalated`가 되면
-그 자리에서 닫지 않고(사람이 볼 시간) `policy.yaml escalated_close_s`(600초) 뒤 `closed_at`을 채운다 (note 유지, store_evaluation 없음). 그 뒤 같은 서비스 카드는 새 INC.
-그 안에 카드가 와서 파이프라인이 다시 돌면 타이머는 취소. L1 원인 불명(`diagnosing`, "추가 증거 대기")은 타이머 없이 열린 채로 둔다.
+그 자리에서 닫지 않고(사람이 볼 시간) **마지막 카드**에서 `policy.yaml escalated_close_s`(600초) 조용하면 `closed_at`을 채운다 (note 유지, store_evaluation 없음). 그 뒤 같은 서비스 카드는 새 INC.
+카드가 붙을 때마다 닫기 타이머를 다시 건다 (11/26 — 고정 600초라 카드가 계속 오는 장애가 auth 4건·route 5건으로 쪼개졌던 문제).
+그 안에 카드가 와서 파이프라인이 다시 돌면 타이머는 취소하고, 다시 `escalated`가 되면 같은 기준(마지막 카드)으로 다시 건다 — 아래 재진단이 닫힘을 미루지 않는다.
+
+**원인 불명 장애의 재진단 · 만료 (11/26)**: 원인이 없는 채 열려 있는 장애(`diagnosing`, 또는 `escalated`인데 `cause: null`)는 `policy.yaml rediagnose_s`(120초) 뒤
+파이프라인(수집 → 진단 → 계획 → 게이트)을 다시 돈다 — 반복. Metric 예측 카드가 10분에 한 장만 오므로(#38) 카드만 기다리면 Log·Trace가 뒤에 내놓은 증거(타임아웃 로그 등)를 못 보기 때문.
+단계가 안 오른 카드가 붙을 때도 직전 실행에서 60초 지났으면 바로 다시 돈다. 재진단으로 원인이 나오면 정상 흐름(계획·게이트·실행). 겹쳐 돌지 않는다(pipeline_running·rerun).
+L1 `diagnosing`("원인 불명 — 추가 증거 대기" · "조치 가능 단계 대기")은 열린 뒤 `policy.yaml diagnosing_close_s`(1800초) 안에 조치 단계로 못 가면
+`status: expired`, note `예측 뒤 추가 증거 없음 (1800초)`로 닫는다 (store_evaluation 없음). 그 뒤 같은 서비스 카드는 새 INC.
+
+**직전 장애 연결 (11/26)**: 새 장애가 열릴 때 같은 서비스의 직전 장애가 `policy.yaml relink_s`(600초) 안에 닫혔으면 `previous_incident_id`에 그 id를 둔다 (`get_incident`에 보임, 아니면 null). 증거는 이어받지 않는다.
 
 ### approve_action(incident_id, action_id, decision, approver, note?) — 인자만 (11/19, 승인 대기)
 사람(운영자·시연자)이 부른다. `decision` ∈ `approve` `reject`. 봉투가 아니라 인자만. `awaiting_approval`(아래 **승인 모드** `wait`, 또는 `recommend`에서 auto 후보가 없을 때)에만 받는다.
@@ -116,11 +125,12 @@ memory_leak의 첫 후보 A11은 `schema_changed`를 몰라 늘 `require_approva
 
 ### get_incident(incident_id?: str, service?: str) — 인자만
 ```json
-{ "found": true, "incident_id": "INC-20261109-001", "service": "ts-order-service", "status": "diagnosing",
+{ "found": true, "incident_id": "INC-20261109-001", "previous_incident_id": null, "service": "ts-order-service", "status": "diagnosing",
   "level": 2, "cause": null, "confidence": null, "actions": [], "opened_at": "...", "closed_at": null,
   "symptom": null, "outcome": null, "evaluation": null, "pending_approval": null }
 ```
-status 값: `received diagnosing planned awaiting_approval executing verifying resolved rolled_back escalated`
+status 값: `received diagnosing planned awaiting_approval executing verifying resolved rolled_back escalated expired`
+(11/26 `expired`: L1 `diagnosing`이 `diagnosing_close_s` 안에 조치 단계로 못 감 · `previous_incident_id`: 같은 서비스의 직전 장애가 `relink_s` 안에 닫힌 뒤 열렸으면 그 id, 아니면 null)
 11/19 추가(승인 대기): `pending_approval`(`awaiting_approval`일 때 `{kind: "waiting", action_id, gate, reason, requested_at, expires_at, cards_since, last_card_at}`,
 recommend 모드에서 추천만 남았으면 `{kind: "recommendation", …(expires_at 없음)}`, 아니면 null — 11/20 `kind`·`cards_since`·`last_card_at`) ·
 `gate_decisions[].approved_by`·`approved_at`(승인된 판정에만) · `actions[].gate`가 `require_approval`이면 사람이 승인해 실행된 조치.

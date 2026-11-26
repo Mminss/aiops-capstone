@@ -36,16 +36,23 @@ class Incident:
     evaluation: dict | None = None                               # knowledge.store_evaluation 응답. None = 아직 안 보냄·확인 불가
     pipeline_running: bool = False                               # 파이프라인 실행 중이면 또 돌리지 않는다
     rerun: bool = False                                          # 실행 중에 단계가 오르면 끝난 뒤 한 번 더
+    previous_incident_id: str | None = None                      # 같은 서비스의 직전 장애가 relink_s 안에 닫힌 뒤 열렸으면 그 id (쪼개진 장애 이어 보기)
+    last_card_at: datetime | None = None                         # 마지막 카드가 붙은 시각 (escalated 닫기 타이머의 기준). 처음은 opened_at
+    last_run_at: datetime | None = None                          # 마지막 pipeline.run 시작 시각 — 카드가 붙을 때 재진단할지 보는 기준
     closed_at: datetime | None = None
     cards: list[Envelope] = field(default_factory=list)
     verifications: list[Envelope] = field(default_factory=list)
     verification_timer: object = field(default=None, repr=False)  # 검증 카드 대기 asyncio.Task (pipeline 이 만들고 close 가 취소)
-    escalate_timer: object = field(default=None, repr=False)      # 파이프라인 escalated 뒤 닫기 asyncio.Task (policy escalated_close_s)
+    escalate_timer: object = field(default=None, repr=False)      # 파이프라인 escalated 뒤 닫기 asyncio.Task (policy escalated_close_s, 마지막 카드 기준)
     approval_timer: object = field(default=None, repr=False)      # 승인 대기 asyncio.Task (policy approval_wait_s) — 넘기면 다음 후보로
+    rediagnose_timer: object = field(default=None, repr=False)    # 원인 불명으로 열려 있을 때 다시 진단하는 asyncio.Task (policy rediagnose_s, server 가 만든다)
+    diagnosing_timer: object = field(default=None, repr=False)    # diagnosing 으로 열린 뒤 조치 단계로 못 가면 expired 로 닫는 asyncio.Task (policy diagnosing_close_s)
     approval_ctx: object = field(default=None, repr=False)        # 승인 대기 중 멈춘 파이프라인 자리 (pipeline._Ctx). decide 가 이어 돈다
 
     def __post_init__(self):
         self.max_level = max(self.max_level, self.level)
+        if self.last_card_at is None:
+            self.last_card_at = self.opened_at
 
     def set_level(self, level: int):
         """단계를 바꾸고 max_level 을 같이 올린다 (카드가 붙을 때마다)."""
@@ -61,7 +68,7 @@ class Incident:
         이미 닫힌 장애를 다시 부르면(revised 검증 카드) closed_at 이 지금으로 바뀐다."""
         self.status, self.note = status, note
         self.closed_at = now or datetime.now(timezone.utc)
-        for name in ("verification_timer", "escalate_timer", "approval_timer"):
+        for name in ("verification_timer", "escalate_timer", "approval_timer", "rediagnose_timer", "diagnosing_timer"):
             timer = getattr(self, name)
             if timer is not None:
                 timer.cancel()
@@ -71,6 +78,7 @@ class Incident:
         return {
             "found": True,
             "incident_id": self.incident_id,
+            "previous_incident_id": self.previous_incident_id,
             "service": self.service,
             "status": self.status,
             "level": self.level,
@@ -113,12 +121,20 @@ class IncidentStore:
     def open_for(self, service: str) -> Incident | None:
         return next((i for i in self.incidents.values() if i.service == service and i.is_open), None)
 
-    def attach_or_open(self, card: Envelope, level: int, now: datetime) -> tuple[Incident, bool] | None:
-        """(장애, attached) 또는 None(Level 0 이라 보관만)."""
+    def last_closed_for(self, service: str) -> Incident | None:
+        """같은 서비스에서 가장 최근에 닫힌 장애 (closed_at 기준). 없으면 None."""
+        closed = [i for i in self.incidents.values() if i.service == service and i.closed_at is not None]
+        return max(closed, key=lambda i: i.closed_at) if closed else None
+
+    def attach_or_open(self, card: Envelope, level: int, now: datetime,
+                       relink_s: float | None = None) -> tuple[Incident, bool] | None:
+        """(장애, attached) 또는 None(Level 0 이라 보관만). 붙을 때마다 last_card_at 을 올린다.
+        새로 열 때 같은 서비스의 직전 장애가 relink_s 초 안에 닫혔으면 previous_incident_id 에 그 id (None 이면 안 본다)."""
         inc = self.open_for(card.service)
         if inc:
             inc.cards.append(card)
             inc.set_level(level)
+            inc.last_card_at = now
             return inc, True
         if level < 1:
             self._keep(card, now)
@@ -126,6 +142,9 @@ class IncidentStore:
         inc = Incident(self.new_id(now), card.service, level, now, opened_by=card.type)
         inc.cards.extend(self._take_kept(card.service, now))
         inc.cards.append(card)
+        prev = self.last_closed_for(card.service) if relink_s is not None else None
+        if prev is not None and (now - prev.closed_at).total_seconds() <= relink_s:
+            inc.previous_incident_id = prev.incident_id
         self.incidents[inc.incident_id] = inc
         return inc, False
 

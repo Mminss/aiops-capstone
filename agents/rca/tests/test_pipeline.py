@@ -734,6 +734,8 @@ def test_approval_timeout_path_marks_pipeline_running_and_escalates_on_exception
     async def main():
         inc = await pipeline.run(incident(log_prediction(), metric_prediction()), now=NOW)
         assert inc.status == "awaiting_approval" and inc.pipeline_running is False
+        from datetime import datetime, timezone
+        inc.last_card_at = datetime.now(timezone.utc)      # 타이머 경로의 escalate 는 실제 시각 기준 — 마지막 카드(NOW, 과거)로 두면 바로 닫힌다
         await asyncio.sleep(0.4)
         return inc
 
@@ -781,3 +783,115 @@ def test_decide_when_not_waiting_is_ignored(wait_mode, monkeypatch, capsys):
     assert "승인 대기 중이 아님" in capsys.readouterr().out
     with pytest.raises(ValueError):
         asyncio.run(pipeline.decide(inc, "maybe"))
+
+
+# ---- (11/26) escalated 닫기는 "마지막 카드" 기준 · diagnosing 은 diagnosing_close_s 뒤 expired ----
+def test_escalate_close_deadline_counts_from_last_card(monkeypatch, capsys):
+    """마지막 카드가 이미 close_s 의 대부분 전이면 그만큼 뺀 뒤에 닫힌다 — 재진단으로 다시 escalated 가 돼도 닫힘이 미뤄지지 않는다."""
+    from datetime import timedelta
+    fake_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.5})
+    ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
+
+    async def main():
+        inc = incident(metric_prediction(evidence=ev17_only))
+        inc.last_card_at = NOW - timedelta(seconds=0.4)                # 마지막 카드는 0.4초 전 → 0.1초 남음
+        await pipeline.run(inc, now=NOW)
+        assert inc.status == "escalated" and inc.is_open
+        await asyncio.sleep(0.25)
+        return inc
+
+    inc = asyncio.run(main())
+    assert inc.status == "escalated" and inc.closed_at is not None
+    assert "escalated 닫음 (마지막 카드 뒤 0.5초 경과)" in capsys.readouterr().out
+
+
+def test_touch_escalated_rearms_close_timer(monkeypatch, capsys):
+    """escalated 에 카드가 붙으면(server 가 touch_escalated) 닫기까지 다시 close_s — 그 전엔 안 닫힌다."""
+    fake_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.3})
+    ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
+
+    async def main():
+        inc = await pipeline.run(incident(metric_prediction(evidence=ev17_only)), now=NOW)
+        first_timer = inc.escalate_timer
+        await asyncio.sleep(0.15)
+        pipeline.touch_escalated(inc)                                   # 카드 붙음 → 지금부터 0.3초
+        assert inc.escalate_timer is not first_timer
+        await asyncio.sleep(0.25)                                       # 원래 기한(0.3) 은 지났지만 아직 열려 있어야 한다
+        still_open = inc.is_open
+        await asyncio.sleep(0.2)
+        return inc, still_open, first_timer
+
+    inc, still_open, first_timer = asyncio.run(main())
+    assert still_open is True and inc.closed_at is not None and inc.status == "escalated" and first_timer.cancelled()
+    inc.status = "resolved"
+    pipeline.touch_escalated(inc)                                       # escalated 가 아니면 아무것도 안 한다
+    assert inc.escalate_timer is None
+
+
+def test_diagnosing_expires_after_diagnosing_close_s(monkeypatch, capsys):
+    """L1 원인 불명 diagnosing 은 열린 뒤 diagnosing_close_s 안에 조치 단계로 못 가면 expired 로 닫힌다 (store_evaluation 없음)."""
+    calls = fake_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "diagnosing_close_s": 0.1})
+
+    async def main():
+        inc = incident(log_prediction())
+        inc.level = 1
+        await pipeline.run(inc, now=NOW)
+        assert inc.status == "diagnosing" and inc.diagnosing_timer is not None and inc.escalate_timer is None
+        timer = inc.diagnosing_timer
+        await pipeline.run(inc, now=NOW)                                # 재진단으로 또 diagnosing — 타이머는 그대로 (만료를 미루지 않는다)
+        assert inc.diagnosing_timer is timer
+        await asyncio.sleep(0.3)
+        return inc
+
+    inc = asyncio.run(main())
+    assert inc.status == "expired" and inc.closed_at is not None and inc.cause is None
+    assert inc.note == "예측 뒤 추가 증거 없음 (0.1초)" and inc.diagnosing_timer is None
+    assert not any((ag, t) == ("knowledge", "store_evaluation") for ag, t, _ in calls)
+    assert f"{inc.incident_id} expired: 예측 뒤 추가 증거 없음 (0.1초)" in capsys.readouterr().out
+
+
+def test_diagnosing_timer_does_nothing_once_incident_moved_on(monkeypatch, capsys):
+    """만료 시점에 이미 조치 단계(verifying)면 그대로 둔다. 파이프라인이 도는 중이면 끝나길 기다렸다가 본다."""
+    fake_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "diagnosing_close_s": 0.1})
+
+    async def main():
+        inc = incident(log_prediction())
+        inc.level = 1
+        await pipeline.run(inc, now=NOW)                                # diagnosing + 타이머
+        inc.cards.append(parse_card(metric_prediction())[0])
+        inc.level = 2
+        inc.pipeline_running = True                                     # server 가 돌리는 중인 것처럼
+        await asyncio.sleep(0.2)                                        # 기한은 지났지만 pipeline_running 이라 기다린다
+        assert inc.is_open and inc.status == "diagnosing"
+        await settle(await pipeline.run(inc, now=NOW))                  # memory_leak → A3 verifying
+        inc.pipeline_running = False
+        await asyncio.sleep(0.4)
+        return inc
+
+    inc = asyncio.run(main())
+    assert inc.status == "verifying" and inc.is_open and inc.diagnosing_timer is None
+    assert "expired" not in capsys.readouterr().out
+
+
+def test_run_cancels_pending_rediagnose_timer_and_records_last_run_at(monkeypatch, capsys):
+    fake_agents(monkeypatch)
+    inc = incident(log_prediction())
+    inc.level = 1
+
+    async def main():
+        inc.rediagnose_timer = asyncio.get_running_loop().create_task(asyncio.sleep(10))
+        timer = inc.rediagnose_timer
+        await pipeline.run(inc, now=NOW)
+        await asyncio.sleep(0)
+        return timer
+
+    timer = asyncio.run(main())
+    assert timer.cancelled() and inc.rediagnose_timer is None and inc.last_run_at == NOW

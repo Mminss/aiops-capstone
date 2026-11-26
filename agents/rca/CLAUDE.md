@@ -11,12 +11,15 @@ RCA가 보낸 요청이 응답을 받는지만 확인한다. 규격은 `docs/SPE
 
 ```
 rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 공용, from common.envelope import ...)
-  incidents.py   장애 묶기, incident_id 발급(INC-YYYYMMDD-NNN), 상태, msg_id 중복 제거
+  incidents.py   장애 묶기, incident_id 발급(INC-YYYYMMDD-NNN), 상태, msg_id 중복 제거, last_card_at, previous_incident_id(직전 장애가 relink_s 안에 닫힘)
   level.py       품질 단계 판정기 (이미 있음, 수정하지 말 것 — 호출만)
+  logline.py     say(msg): "<UTC ms Z> [rca] msg" 를 stdout + 파일(RCA_LOG_FILE, 기본 data/rca.log) 에. 통합 날 로그는 이 파일에서 뽑는다
   server.py      RCA MCP 서버 :8105  도구 4개: report_evidence, report_verification, get_incident, approve_action
                  approve_action(incident_id, action_id, decision, approver, note) — awaiting_approval 장애에 사람이 approve|reject (인자만)
                  승인 모드 policy.yaml approval.mode (env RCA_APPROVAL_MODE 우선): recommend(기본) 추천만 기록 + auto 즉시 · wait 첫 require_approval 에서 대기
                  장애가 새로 열리거나 단계가 오르면 pipeline.run 을 뒤에서 돌린다 (awaiting_approval·executing·verifying 중엔 안 돌림)
+                 원인이 없는 채 열려 있으면(diagnosing, escalated+cause None) rediagnose_s 뒤 타이머로 다시 돌린다 · 카드가 붙을 때도 직전 실행 60초 지났으면 다시
+                 escalated 에 카드만 붙으면 pipeline.touch_escalated 로 닫기 타이머를 마지막 카드 기준으로 다시 건다
   clients.py     다른 에이전트 도구를 부르는 쪽. 주소는 환경변수(METRIC_MCP_URL …, .env.example), 기본 localhost
   adapters.py    다른 에이전트 응답 읽기 (extra="ignore"). evidence_data()로 data/case/Log 최상위 키 통일
   evidence.py    증거 모으기: 카드 evidence + 도구 6개 (get_burn_rate → log.get_evidence → log.get_k8s_reasons → trace → get_series → search_cases)
@@ -28,10 +31,12 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
                  모든 kubectl 명령에 -n $RCA_NAMESPACE(기본 default). 명령은 shlex 로 쪼개 리스트로 subprocess 에
   pipeline.py    collect → infer → plan → gate → dry-run → (RCA_EXECUTE=1 + dry-run ok True 면 execute) → metric.start_verification, incident 에 기록
                  검증 outcome −1 이면 server 가 actions[0].rollback_command 를 돌려 rolled_back (SPEC 8절)
+                 타이머: escalated 닫기(마지막 카드 + escalated_close_s) · L1 diagnosing 만료(opened_at + diagnosing_close_s → expired) · 검증 대기 · 승인 대기
 rules/
-  cause_rules.yaml  원인 8종 required/supporting/refuting   action_catalog.yaml  조치 속성   action_policy.yaml  자동/승인
-  policy.yaml       α·cooldown·approval(mode·wait_s), 점수표 초기값, 게이트 2 대체 규칙 값(impact_check), dry-run <value>(action_params)
-data/            (gitignore) scoreboard.json, score_history.jsonl, gate_decisions.jsonl — 테스트는 tmp_path 만 쓴다
+  cause_rules.yaml  원인 8종 required/supporting/refuting + confidence(strong_prediction: EV-17 확률 ≥ 0.7 이면 0.2)   action_catalog.yaml  조치 속성   action_policy.yaml  자동/승인
+  policy.yaml       α·cooldown·approval(mode·wait_s), 타이머(verification_timeout_s·escalated_close_s·rediagnose_s·diagnosing_close_s·relink_s),
+                    점수표 초기값, 게이트 2 대체 규칙 값(impact_check), dry-run <value>(action_params)
+data/            (gitignore) scoreboard.json, score_history.jsonl, gate_decisions.jsonl, rca.log — 테스트는 tmp_path 만 쓴다
 ../../common/mocks/
   mock_server.py 공통 mock 서버. 레포 루트에서 `python common/mocks/mock_server.py metric 8101` 처럼 실행
   <agent>/<tool>.json   파일 하나 = 도구 하나, 내용이 그대로 응답

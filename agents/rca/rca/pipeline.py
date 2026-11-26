@@ -37,8 +37,12 @@
 verifying 뒤에는 policy.yaml verification_timeout_s 안에 검증 카드(server.report_verification)가 와야 한다.
 안 오면 escalated "검증 응답 없음" 으로 닫는다 (incident.verification_timer).
 파이프라인 escalated(원인 없음 L2+·후보 없음·auto 후보 없음·실행 실패·start_verification 확인 불가)는 열린 채로 두되
-policy.yaml escalated_close_s(600초) 뒤 closed_at 을 채운다(note 유지, incident.escalate_timer) — 그 뒤 같은 서비스 카드는 새 INC.
-그 안에 카드가 와서 파이프라인이 다시 돌면 타이머는 취소. L1 원인 불명 diagnosing 대기는 타이머 없이 그대로.
+"마지막 카드(incident.last_card_at)" 에서 policy.yaml escalated_close_s(600초) 조용하면 closed_at 을 채운다(note 유지, incident.escalate_timer)
+— 그 뒤 같은 서비스 카드는 새 INC. 카드가 붙으면 server 가 touch_escalated 로 타이머를 다시 건다(11/26, 고정 600초라 장애가 쪼개지던 문제).
+그 안에 카드가 와서 파이프라인이 다시 돌면 타이머는 취소하고, 다시 escalated 가 되면 같은 기준(마지막 카드)으로 다시 건다 — 재진단이 닫힘을 미루지 않는다.
+L1 원인 불명·조치 단계 대기(diagnosing)는 열린 뒤 policy.yaml diagnosing_close_s(1800초) 안에 조치 단계로 못 가면
+status "expired", note "예측 뒤 추가 증거 없음 (N초)" 로 닫는다 (incident.diagnosing_timer, 처음 diagnosing 으로 끝날 때 한 번 건다).
+원인이 없는 채 열려 있는 장애의 재진단(policy rediagnose_s)은 server 가 돌린다 — run 은 시작할 때 incident.rediagnose_timer 를 취소하고 last_run_at 을 남긴다.
 
 gate.check 는 안에서 kubectl dry-run(subprocess, 최대 15초)을 돌리므로 asyncio.to_thread 로 — 이벤트 루프(다른 카드 수신)를 막지 않는다.
 """
@@ -190,14 +194,23 @@ def assumed_values(state: State, target: dict) -> list[str]:
     return out
 
 
-def escalate(inc: Incident, note: str, pol: dict | None = None) -> Incident:
-    """escalated 로 두고(닫지는 않음) policy.yaml escalated_close_s 뒤에 닫는 타이머를 건다. server 의 파이프라인 실패 경로도 쓴다."""
+def escalate(inc: Incident, note: str, pol: dict | None = None, now: datetime | None = None) -> Incident:
+    """escalated 로 두고(닫지는 않음) 마지막 카드(last_card_at)에서 policy.yaml escalated_close_s 가 지나는 시점에 닫는 타이머를 건다.
+    마지막 카드가 이미 그만큼 전이면(재진단이 다시 escalated 로 끝남) 바로 닫힌다. server 의 파이프라인 실패 경로도 쓴다."""
     inc.status, inc.note = "escalated", note
     say(f"{inc.incident_id} escalated: {note}")
     close_s = (pol or load_policy()).get("escalated_close_s")
     if close_s is not None:
-        _start_escalate_timer(inc, float(close_s))
+        elapsed = ((now or datetime.now(timezone.utc)) - inc.last_card_at).total_seconds()
+        _start_escalate_timer(inc, float(close_s), float(close_s) - elapsed)
     return inc
+
+
+def touch_escalated(inc: Incident, pol: dict | None = None) -> None:
+    """escalated 장애에 카드가 붙었다(파이프라인은 다시 안 돎) — 닫기 타이머를 지금부터 escalated_close_s 로 다시 건다 (마지막 카드 기준)."""
+    close_s = (pol or load_policy()).get("escalated_close_s")
+    if inc.status == "escalated" and inc.is_open and close_s is not None:
+        _start_escalate_timer(inc, float(close_s), float(close_s))
 
 
 async def _verification_timeout(inc: Incident, timeout_s: float):
@@ -208,13 +221,13 @@ async def _verification_timeout(inc: Incident, timeout_s: float):
         say(f"{inc.incident_id} escalated: 검증 응답 없음 ({timeout_s}초)")
 
 
-async def _escalated_close(inc: Incident, close_s: float):
-    """escalated 인 채로 close_s 지나면 closed_at 만 채운다 (note 그대로). 그 사이 상태가 바뀌었으면 아무것도 안 함."""
-    await asyncio.sleep(close_s)
+async def _escalated_close(inc: Incident, close_s: float, delay: float):
+    """escalated 인 채로 delay 뒤(= 마지막 카드 + close_s)에 closed_at 만 채운다 (note 그대로). 그 사이 상태가 바뀌었으면 아무것도 안 함."""
+    await asyncio.sleep(max(0.0, delay))
     inc.escalate_timer = None
     if inc.status == "escalated" and inc.is_open:
         inc.close("escalated", inc.note)
-        say(f"{inc.incident_id} escalated 닫음 ({close_s:g}초 경과): {inc.note}")
+        say(f"{inc.incident_id} escalated 닫음 (마지막 카드 뒤 {close_s:g}초 경과): {inc.note}")
 
 
 def _start_timer(inc: Incident, timeout_s: float):
@@ -225,19 +238,47 @@ def _start_timer(inc: Incident, timeout_s: float):
     inc.verification_timer = loop.create_task(_verification_timeout(inc, timeout_s))
 
 
-def _start_escalate_timer(inc: Incident, close_s: float):
-    _cancel_escalate_timer(inc)
+def _start_escalate_timer(inc: Incident, close_s: float, delay: float):
+    _cancel_timer(inc, "escalate_timer")
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:                # 이벤트 루프 밖(동기 테스트) — 타이머 없이 escalated 로만
         return
-    inc.escalate_timer = loop.create_task(_escalated_close(inc, close_s))
+    inc.escalate_timer = loop.create_task(_escalated_close(inc, close_s, delay))
 
 
-def _cancel_escalate_timer(inc: Incident):
-    if inc.escalate_timer is not None:
-        inc.escalate_timer.cancel()
-        inc.escalate_timer = None
+def _cancel_timer(inc: Incident, name: str):
+    """incident 의 asyncio.Task 필드(escalate_timer·approval_timer·rediagnose_timer …)를 취소하고 비운다."""
+    timer = getattr(inc, name)
+    if timer is not None:
+        timer.cancel()
+        setattr(inc, name, None)
+
+
+# ---- diagnosing 만료 (policy diagnosing_close_s): 열린 뒤 조치 단계로 못 가면 expired ----
+async def _diagnosing_expire(inc: Incident, close_s: float, delay: float):
+    """열린 뒤 close_s 가 지났는데 아직 diagnosing 이면 expired 로 닫는다. 파이프라인이 도는 중이면 끝나길 기다려 다시 본다.
+    그 사이 조치 단계(planned·verifying …)나 escalated 로 갔으면 아무것도 안 함 (각자의 닫힘 규칙을 따른다)."""
+    await asyncio.sleep(max(0.0, delay))
+    while inc.pipeline_running:
+        await asyncio.sleep(0.2)
+    inc.diagnosing_timer = None
+    if inc.status == "diagnosing" and inc.is_open:
+        inc.close("expired", f"예측 뒤 추가 증거 없음 ({close_s:g}초)")
+        say(f"{inc.incident_id} expired: {inc.note}")
+
+
+def _start_diagnosing_timer(inc: Incident, pol: dict, now: datetime):
+    """diagnosing 으로 끝난 바퀴에서 한 번만 건다 (이미 걸려 있으면 그대로 — 재진단이 만료를 미루지 않게). 기준은 opened_at."""
+    close_s = pol.get("diagnosing_close_s")
+    if close_s is None or inc.diagnosing_timer is not None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:                # 이벤트 루프 밖(동기 테스트) — 타이머 없이 diagnosing 으로만
+        return
+    delay = float(close_s) - (now - inc.opened_at).total_seconds()
+    inc.diagnosing_timer = loop.create_task(_diagnosing_expire(inc, float(close_s), delay))
 
 
 # ---- 승인 대기 타이머 (policy approval.wait_s) ----
@@ -256,7 +297,7 @@ async def _approval_timeout(inc: Incident, wait_s: float):
 
 
 def _start_approval_timer(inc: Incident, wait_s: float):
-    _cancel_approval_timer(inc)
+    _cancel_timer(inc, "approval_timer")
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:                # 이벤트 루프 밖(동기 테스트) — 타이머 없이 awaiting_approval 로만
@@ -264,17 +305,13 @@ def _start_approval_timer(inc: Incident, wait_s: float):
     inc.approval_timer = loop.create_task(_approval_timeout(inc, wait_s))
 
 
-def _cancel_approval_timer(inc: Incident):
-    if inc.approval_timer is not None:
-        inc.approval_timer.cancel()
-        inc.approval_timer = None
-
-
 async def run(inc: Incident, now: datetime | None = None) -> Incident:
     now = now or datetime.now(timezone.utc)
     pol = load_policy()
-    _cancel_escalate_timer(inc)         # escalated 로 기다리던 중 새 카드로 다시 도는 경우 — 닫기 타이머 취소
-    _cancel_approval_timer(inc)
+    _cancel_timer(inc, "escalate_timer")       # escalated 로 기다리던 중 새 카드로 다시 도는 경우 — 닫기 타이머 취소 (다시 escalated 면 다시 건다)
+    _cancel_timer(inc, "approval_timer")
+    _cancel_timer(inc, "rediagnose_timer")     # 예약된 재진단보다 먼저 돌게 됐으면(카드·단계 상승) 그 예약은 지운다 — 끝나면 server 가 다시 건다
+    inc.last_run_at = now
     inc.pending_approval, inc.approval_ctx = None, None
     inc.status, inc.note = "diagnosing", None
     inc.actions, inc.action_plan, inc.gate_decisions = [], [], []
@@ -287,20 +324,22 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     say(f"{inc.incident_id} 진단: cause={result.cause} confidence={result.confidence} "
         f"reason={result.reason} silent={es.silent_agents} uncoded={len(es.uncoded)}")
     if result.cause is None:
-        if inc.level <= WAIT_LEVEL:          # L1(예측 한 장)에서 원인이 안 나오면 사람에게 넘기지 않고 다음 카드를 기다린다
+        if inc.level <= WAIT_LEVEL:          # L1(예측 한 장)에서 원인이 안 나오면 사람에게 넘기지 않고 다음 카드·재진단을 기다린다
             inc.status, inc.note = "diagnosing", "원인 불명 — 추가 증거 대기"
             say(f"{inc.incident_id} diagnosing 유지: {inc.note} ({result.reason})")
+            _start_diagnosing_timer(inc, pol, now)
             return inc
-        return escalate(inc, f"원인 없음 ({result.reason})", pol)
+        return escalate(inc, f"원인 없음 ({result.reason})", pol, now)
 
     plan = planner.plan(result.cause, inc.level)
     inc.action_plan = [c.view() for c in plan.candidates] + [{**e, "excluded": True} for e in plan.excluded]
     if not plan.candidates:
-        if inc.level <= WAIT_LEVEL:          # L1 예측 카드 — memory_leak 조치(A11·A3·A7)는 전부 levels ≥ 2 라 여기서 끝난다
+        if inc.level <= WAIT_LEVEL:          # L1 예측 카드인데 이 단계에서 낼 조치가 없음 (카탈로그 levels) — L2 카드를 기다린다
             inc.status, inc.note = "diagnosing", f"조치 가능 단계 대기 — 단계 {inc.level}에서 낼 수 있는 조치 없음 (원인 {result.cause})"
             say(f"{inc.incident_id} diagnosing 유지: {inc.note}")
+            _start_diagnosing_timer(inc, pol, now)
             return inc
-        return escalate(inc, f"단계 {inc.level}에서 낼 수 있는 조치 후보 없음", pol)
+        return escalate(inc, f"단계 {inc.level}에서 낼 수 있는 조치 후보 없음", pol, now)
     inc.status = "planned"
 
     # Deployment 현재 값(replicas·CPU limit·메모리 한도)은 한 바퀴에 kubectl 한 번 — subprocess 라 스레드에서
@@ -336,7 +375,7 @@ async def _gate_from(inc: Incident, ctx: _Ctx, start: int, now: datetime) -> Inc
     note = f"auto 후보 없음 ({summary})" if start == 0 else f"{NO_CANDIDATE_LEFT} ({summary})"
     if start > 0 and inc.note:                               # 승인 뒤 dry-run 실패로 넘어온 경우 그 이유를 남긴다
         note += f" · {inc.note}"
-    return escalate(inc, note, ctx.pol)
+    return escalate(inc, note, ctx.pol, now)
 
 
 def _pending(kind: str, cand: ActionCandidate, d: GateDecision, now: datetime) -> dict:
@@ -377,7 +416,7 @@ async def decide(inc: Incident, decision: str, approver: str | None = None, note
         say(f"{inc.incident_id} {decision}: 승인 대기 중이 아님 (status {inc.status}) — 무시")
         return inc
     now = now or datetime.now(timezone.utc)
-    _cancel_approval_timer(inc)
+    _cancel_timer(inc, "approval_timer")
     inc.pending_approval, inc.approval_ctx = None, None
     cand, d, target = ctx.chosen
     gate.record_approval(inc.incident_id, cand.action_id, decision, approver=approver, note=note, now=now)
@@ -437,7 +476,7 @@ async def _act(inc: Incident, ctx: _Ctx, cand: ActionCandidate, d: GateDecision,
             action["executed"] = execution_view(ex, datetime.now(timezone.utc))
             say(f"{inc.incident_id} execute {cand.action_id}: ok={ex['ok']} {ex['command']} → {action['executed']['output']}")
             if ex["ok"] is not True:
-                return escalate(inc, f"실행 실패: {ex.get('reason') or action['executed']['output']}", pol)
+                return escalate(inc, f"실행 실패: {ex.get('reason') or action['executed']['output']}", pol, now)
         else:
             why = (d.dry_run or {}).get("reason", "dry-run 결과 없음")
             say(f"{inc.incident_id} execute {cand.action_id} 건너뜀 — dry-run 확인 못 함 ({why})")
@@ -453,5 +492,5 @@ async def _act(inc: Incident, ctx: _Ctx, cand: ActionCandidate, d: GateDecision,
         say(f"{inc.incident_id} verifying: {cand.action_id} t0={t0} max_wait_s={res.get('max_wait_s')} "
             f"(검증 카드 {timeout_s}초 대기)")
     else:
-        escalate(inc, f"metric.start_verification 확인 불가 ({cand.action_id} dry-run 뒤)", pol)
+        escalate(inc, f"metric.start_verification 확인 불가 ({cand.action_id} dry-run 뒤)", pol, now)
     return inc

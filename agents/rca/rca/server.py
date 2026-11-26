@@ -20,12 +20,17 @@ from rca import actuator, clients, gate, pipeline, planner, reward
 from rca.incidents import KEEP_SECONDS, Incident, IncidentStore, iso
 from rca.level import LevelJudge
 from rca.logline import say
-from rca.planner import load_policy
+from rca.planner import load_policy          # 보상 계산용. 타이머 값(rediagnose_s·relink_s·escalated_close_s)은 pipeline.load_policy 로 읽는다
 
 EVIDENCE_TYPES = {"detection", "prediction", "evidence"}
 NO_RERUN = {"awaiting_approval", "executing", "verifying"}   # 승인 대기·조치가 나간 뒤엔 카드가 더 와도 다시 돌리지 않는다
 # pipeline.run 과 pipeline.decide(approve_action 뒤·타임아웃 뒤)가 도는 동안은 inc.pipeline_running — 그 사이 온 카드는 rerun 플래그로 막고
 # 끝난 뒤(상태가 NO_RERUN 이 아니면) 한 바퀴 더. 겹쳐 돌지 않는다
+# 재진단 (11/26): 원인이 없는 채 열려 있는 장애(REDIAGNOSE_STATUSES 이고 cause None)는 파이프라인이 끝날 때 policy rediagnose_s 뒤
+# 다시 돌리는 타이머(inc.rediagnose_timer)를 건다 — Metric 예측 카드가 10분에 한 장이라 카드만 기다리면 Log·Trace 가 뒤에 내놓은 증거를 못 본다.
+# 카드가 붙을 때도 단계가 안 올랐어도 직전 실행에서 CARD_REDIAGNOSE_GAP_S 지났으면 다시 돈다 (너무 잦은 재진단 방지).
+REDIAGNOSE_STATUSES = {"diagnosing", "escalated"}
+CARD_REDIAGNOSE_GAP_S = 60
 APPROVAL_DECISIONS = {"approve": "executing", "reject": "planned"}   # approve_action decision → 응답에 돌려주는 바로 다음 status
 # 검증 카드 context.outcome → (상태, note). 세 경우 모두 closed_at 을 채운다 (SPEC 2절)
 # −1 은 RCA_EXECUTE=1 이고 조치가 실제로 적용됐고 rollback_command 가 있으면 롤백을 돌린 뒤 rolled_back(실패하면 escalated "롤백 실패")
@@ -137,7 +142,8 @@ def _report_evidence(card: dict) -> dict:
         # Trace detection 등은 단계 판정 재료가 없다 → 판정기를 건드리지 않고 기존 단계 그대로 붙이기만
         # (열린 장애가 없으면 0 → 보관)
         level = prev_level
-    hit = store.attach_or_open(env, level, now)
+    pol = pipeline.load_policy()
+    hit = store.attach_or_open(env, level, now, relink_s=pol.get("relink_s"))
     if hit is None:
         res |= {"incident_id": None, "service": env.service, "level": 0, "attached": False,
                 "note": f"kept_as_supporting_evidence_{KEEP_SECONDS}s"}
@@ -146,15 +152,51 @@ def _report_evidence(card: dict) -> dict:
         inc, attached = hit
         res |= {"incident_id": inc.incident_id, "service": env.service, "level": inc.level,
                 "attached": attached}
+        previous = f" previous={inc.previous_incident_id}" if not attached and inc.previous_incident_id else ""
         say(f"{inc.incident_id} 카드 수신 {env.source} {env.type} {env.service} msg_id={env.msg_id} "
-            f"level={inc.level} status={inc.status} {'attached' if attached else 'new'}")
+            f"level={inc.level} status={inc.status} {'attached' if attached else 'new'}{previous}")
         if attached and inc.pending_approval is not None:   # 승인 대기(또는 추천 기록) 뒤 붙은 카드 수·시각 — 사람이 급한지 보게
             inc.pending_approval["cards_since"] = inc.pending_approval.get("cards_since", 0) + 1
             inc.pending_approval["last_card_at"] = iso(now)
-        if not attached or inc.level > prev_level:      # 새로 열렸거나 단계가 올랐을 때만
+        if not attached or inc.level > prev_level:      # 새로 열렸거나 단계가 올랐을 때
             _start_pipeline(inc)
+        elif _needs_rediagnosis(inc) and _since_last_run(inc, now) >= CARD_REDIAGNOSE_GAP_S:
+            say(f"{inc.incident_id} 카드 붙음 — 원인 없는 {inc.status} 라 다시 진단 (직전 실행 {_since_last_run(inc, now):.0f}초 전)")
+            _start_pipeline(inc)
+        elif inc.status == "escalated":                 # 카드만 붙음 — 닫기 타이머는 마지막 카드 기준으로 다시
+            pipeline.touch_escalated(inc, pol)
     store.seen_msg[env.msg_id] = res
     return res
+
+
+def _needs_rediagnosis(inc: Incident) -> bool:
+    """원인이 없는 채 열려 있는 장애: diagnosing(L1 원인 불명) 또는 escalated 인데 cause None (L2+ 원인 없음·파이프라인 실패)."""
+    return inc.is_open and inc.cause is None and inc.status in REDIAGNOSE_STATUSES
+
+
+def _since_last_run(inc: Incident, now: datetime) -> float:
+    return float("inf") if inc.last_run_at is None else (now - inc.last_run_at).total_seconds()
+
+
+def _schedule_rediagnose(inc: Incident):
+    """파이프라인이 끝났는데 원인이 없으면 policy rediagnose_s 뒤 다시 돌리는 타이머. 원인이 나왔거나 닫혔으면 안 건다.
+    (load_policy 는 pipeline 모듈 것을 쓴다 — 테스트가 타이머 값을 그쪽에서 바꿔 끼운다.)"""
+    if not _needs_rediagnosis(inc):
+        return
+    wait_s = pipeline.load_policy().get("rediagnose_s")
+    if wait_s is None:
+        return
+    if inc.rediagnose_timer is not None:
+        inc.rediagnose_timer.cancel()
+    inc.rediagnose_timer = asyncio.get_running_loop().create_task(_rediagnose_later(inc, float(wait_s)))
+
+
+async def _rediagnose_later(inc: Incident, wait_s: float):
+    await asyncio.sleep(wait_s)
+    inc.rediagnose_timer = None
+    if _needs_rediagnosis(inc) and not inc.pipeline_running:
+        say(f"{inc.incident_id} 재진단 ({wait_s:g}초 경과, 원인 없는 {inc.status})")
+        _start_pipeline(inc)
 
 
 def _start_pipeline(inc: Incident):
@@ -194,6 +236,7 @@ async def _guarded(inc: Incident, first):
         pipeline.escalate(inc, f"파이프라인 실패 ({type(e).__name__}: {e})")
     finally:
         inc.pipeline_running = False
+        _schedule_rediagnose(inc)       # 원인이 없는 채 끝났으면 rediagnose_s 뒤 한 번 더 (원인이 나왔으면 안 건다)
 
 
 @mcp.tool()

@@ -55,7 +55,9 @@ T+5m 검증 카드(outcome +1)를 받으면 장애는 `resolved`로 닫히고(`c
 `kubectl`이 없으면 dry-run은 "kubectl 없음"으로 경고 통과하고 A3 메모리 한도는 `policy.yaml action_params.A3.default_value`(1Gi) 가정값을 쓴다
 (클러스터가 있으면 현재 한도 × 1.5, 최대 4Gi). 실제 적용(`execute`)은 `RCA_EXECUTE=1`이 아니면 항상 거부.
 검증 카드가 `policy.yaml verification_timeout_s`(180초) 안에 안 오면 `escalated` "검증 응답 없음"으로 닫힌다.
-파이프라인이 `escalated`로 끝난 장애(원인 불명 L2+·auto 후보 없음·실행 실패 등)는 `policy.yaml escalated_close_s`(600초) 뒤 닫힌다(note 유지) — 그 뒤 같은 서비스 카드는 새 INC.
+파이프라인이 `escalated`로 끝난 장애(원인 불명 L2+·auto 후보 없음·실행 실패 등)는 **마지막 카드**에서 `policy.yaml escalated_close_s`(600초) 조용하면 닫힌다(note 유지) — 그 뒤 같은 서비스 카드는 새 INC
+(직전 장애가 `relink_s` 안에 닫혔으면 `previous_incident_id`로 연결). 원인이 없는 채 열려 있는 장애는 `rediagnose_s`(120초)마다 다시 진단하고,
+L1 `diagnosing`은 `diagnosing_close_s`(1800초) 안에 조치 단계로 못 가면 `expired`로 닫힌다. 로그는 stdout 과 `data/rca.log`(`RCA_LOG_FILE`) 양쪽에, 시각은 UTC ms Z.
 판정 기록은 `data/gate_decisions.jsonl`, 점수표는 `data/scoreboard.json`·`score_history.jsonl` (모두 gitignore).
 점수표에 넣는 reward는 SPEC 9절 보상 공식(`rca/reward.py`, 가중치는 `rules/policy.yaml reward:`, 조치의 cost·disruption은 카탈로그) —
 로그에 `reward=+0.36 (slo … lat … res … dis … rec … pro …)`처럼 항별로 찍히고 `get_incident actions[0].reward`에도 남는다.

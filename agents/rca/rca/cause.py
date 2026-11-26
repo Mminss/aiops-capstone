@@ -6,7 +6,8 @@
     result.rejected      # [{"cause", "reason"}] — 평가 레코드의 refuted_causes
 
 원인마다 ① refuting 코드가 있으면 제외 ② required가 하나라도 없으면 제외 ③ 원인별 추가 조건
-④ 남은 후보는 supporting 매칭 수로 신뢰도를 매긴다.
+④ 남은 후보는 supporting 매칭 수로 신뢰도를 매긴다 — 보강 하나당 per_supporting. 단 confidence.strong_prediction 의 코드(EV-17)는
+   그 증거 data.value(예측 확률)가 min_probability 이상이면 weight 로 센다 (여러 장이면 가장 높은 확률 기준, 값이 없거나 숫자가 아니면 per_supporting).
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -66,6 +67,17 @@ def _parse(ts) -> datetime | None:
     return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
 
 
+def _support_weight(code: str, es: EvidenceSet, conf: dict) -> float:
+    """보강 증거 하나의 점수. strong_prediction 코드는 data.value(확률) 최대값이 min_probability 이상이면 weight, 아니면 per_supporting."""
+    sp = conf.get("strong_prediction")
+    if sp and code == sp["code"]:
+        probs = [i.data.get("value") for i in es.by_code(code)]
+        probs = [float(p) for p in probs if isinstance(p, (int, float)) and not isinstance(p, bool)]
+        if probs and max(probs) >= sp["min_probability"]:
+            return float(sp["weight"])
+    return float(conf["per_supporting"])
+
+
 def infer(es: EvidenceSet, incident: Incident, rules: dict | None = None) -> CauseResult:
     rules = rules or load_rules()
     conf = rules["confidence"]
@@ -87,7 +99,7 @@ def infer(es: EvidenceSet, incident: Incident, rules: dict | None = None) -> Cau
         support = [c for c in rule["supporting"] if c in codes and c != "EV-15"]
         if name in case_causes:
             support.append("EV-15")
-        score = min(conf["base"] + conf["per_supporting"] * len(support), conf["cap"])
+        score = min(conf["base"] + sum(_support_weight(c, es, conf) for c in support), conf["cap"])
         score -= conf["per_silent_agent"] * len(es.silent_agents)
         candidates.append(Candidate(name, round(score, 4), support))
 
