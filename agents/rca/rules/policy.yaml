@@ -8,8 +8,13 @@ approval:               # 승인 대기 (pipeline.py). 환경변수 RCA_APPROVAL
                         # wait:      첫 require_approval 에서 멈춰 승인 대기 (approve_action 또는 wait_s 초과까지)
   wait_s: 600           # 사람 승인을 기다리는 최대 시간 (옛 키 approval_wait_s 도 읽힌다)
 verification_timeout_s: 180   # metric.start_verification 뒤 검증 카드를 기다리는 최대 시간. 넘기면 escalated "검증 응답 없음" + 닫음
-escalated_close_s: 600        # 파이프라인 escalated(원인 불명 L2+·auto 후보 없음·실행 실패 등) 뒤 이만큼 지나면 closed_at 을 채운다 (note 유지)
-                              # → 그 뒤 같은 서비스 카드는 새 INC. L1 원인 불명 diagnosing 대기에는 적용 안 함. null 이면 안 닫음
+escalated_close_s: 600        # 파이프라인 escalated(원인 불명 L2+·auto 후보 없음·실행 실패 등) 뒤 "마지막 카드"에서 이만큼 조용하면 closed_at 을 채운다 (note 유지)
+                              # 카드가 붙을 때마다 타이머를 다시 건다 (11/26 — 고정 600초라 장애가 쪼개지던 문제). → 그 뒤 같은 서비스 카드는 새 INC.
+                              # L1 원인 불명 diagnosing 대기에는 적용 안 함(diagnosing_close_s). null 이면 안 닫음
+rediagnose_s: 120             # 원인이 없는 채 열려 있는 장애(diagnosing, 또는 escalated 인데 cause null)는 이만큼 뒤 pipeline.run 을 다시 돌린다 (반복).
+                              # Metric 예측 카드가 10분에 한 장이라 카드만 기다리면 Log·Trace 가 뒤에 내놓은 증거(타임아웃 로그 등)를 못 본다. null 이면 안 함
+diagnosing_close_s: 1800      # diagnosing 으로 열린 뒤 이 동안 조치 단계로 못 가면 status expired, note "예측 뒤 추가 증거 없음 (N초)" 로 닫는다. null 이면 안 닫음
+relink_s: 600                 # 새 장애가 열릴 때 같은 서비스의 직전 장애가 이 안에 닫혔으면 previous_incident_id 에 기록 (get_incident 에 보임)
 
 scoreboard_init:        # 점수표 초기값: main_actions 순서대로 top, top-step, top-2·step …
   top: 1.0

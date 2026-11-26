@@ -19,6 +19,7 @@ def isolated_data_and_no_kubectl(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(planner, "_default", None)
     monkeypatch.setattr(actuator.shutil, "which", lambda name: None)
+    monkeypatch.setenv("RCA_LOG_FILE", str(tmp_path / "rca.log"))     # say() 의 파일 로그도 data/rca.log 가 아니라 tmp_path 로
     monkeypatch.delenv("RCA_EXECUTE", raising=False)
     monkeypatch.delenv("RCA_KILL_SWITCH", raising=False)
     monkeypatch.delenv("RCA_APPROVAL_MODE", raising=False)      # 승인 모드는 policy.yaml 기본(recommend). wait 는 테스트가 setenv

@@ -21,12 +21,16 @@ confidence:
   per_silent_agent: 0.1     # 응답 안 한 에이전트(확인 불가) 하나당 감점
   min_to_act: 0.8           # 이 아래면 조치 후보를 내지 않고 escalated (action_policy min_confidence와 같은 값)
   tie_margin: 0.05          # 1·2위 점수 차가 이 안이면 "원인 불명" → escalated
+  strong_prediction:        # (11/26) EV-17(SLO 위반 예측)은 data.value(예측 확률)가 min_probability 이상이면 per_supporting 대신 weight 로 센다.
+    code: EV-17             # Metric 이 예측 카드를 10분에 한 장만 보내면(#38) OOM 전에 올 수 있는 보강 증거가 EV-17 뿐이라,
+    min_probability: 0.7    # EV-05 + 확신 있는 EV-17 만으로 0.6 + 0.2 = 0.8(min_to_act) 에 닿게 한다. 확률이 낮거나 값이 없으면 0.1 그대로
+    weight: 0.2
 
 causes:
   resource_shortage:
     ko: 서비스 자원 부족
-    required: [EV-01, EV-12]          # p99 급증 + 해당 서비스 구간 병목
-    supporting: [EV-04, EV-03]
+    required: [EV-01, EV-04]          # p99 급증 + CPU 포화 (11/26: EV-12 를 보강으로 — 지연 장애(EV-01+EV-12)만으로 자원 부족이 되던 오판 수정)
+    supporting: [EV-12, EV-03]        # 설계서 원문: required [EV-01, EV-12], supporting [EV-04, EV-03]
     refuting: []
     refuting_notes: ["병목이 하위 서비스 구간이면 downstream_dependency — EV-12 data.callee가 다른 서비스면 제외 (1차 구현)"]
     main_actions: [A1, A2, A4]

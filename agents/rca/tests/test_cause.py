@@ -125,3 +125,40 @@ def test_case_with_other_cause_does_not_support():
     assert "EV-15" not in other.candidates[0].supporting
     assert other.confidence == none.confidence
     assert round(same.confidence - other.confidence, 4) == CONF["per_supporting"]
+
+
+# ---- (11/26) 보강 EV-17 은 예측 확률(data.value)이 strong_prediction.min_probability 이상이면 weight 로 ----
+def test_strong_prediction_weight_depends_on_ev17_probability():
+    sp = CONF["strong_prediction"]
+    assert sp == {"code": "EV-17", "min_probability": 0.7, "weight": 0.2}
+    strong = cause.infer(evset("EV-05", "EV-17", data={"EV-17": {"metric": "slo_violation_probability", "value": 0.81}}), incident())
+    weak = cause.infer(evset("EV-05", "EV-17", data={"EV-17": {"metric": "slo_violation_probability", "value": 0.5}}), incident())
+    no_value = cause.infer(evset("EV-05", "EV-17"), incident())
+    text_value = cause.infer(evset("EV-05", "EV-17", data={"EV-17": {"value": "0.9"}}), incident())
+    assert strong.cause == "memory_leak" and strong.confidence == round(CONF["base"] + sp["weight"], 4) == 0.8
+    assert weak.cause is None and weak.reason == "신뢰도 부족" and weak.confidence == round(CONF["base"] + CONF["per_supporting"], 4) == 0.7
+    assert no_value.confidence == text_value.confidence == 0.7        # 값이 없거나 숫자가 아니면 기본 0.1
+    assert cause.infer(evset("EV-05", "EV-17", data={"EV-17": {"value": 0.7}}), incident()).confidence == 0.8   # 경계값 포함
+
+
+def test_strong_prediction_uses_highest_probability_among_ev17_items():
+    es = EvidenceSet()
+    es.add("metric", "met-ev-1", "EV-05", "메모리 우상향", {"metric": "mem_mib", "value": 810})
+    es.add("metric", "met-ev-2", "EV-17", "예측 0.5", {"metric": "slo_violation_probability", "value": 0.5})
+    es.add("metric", "met-ev-3", "EV-17", "예측 0.85", {"metric": "slo_violation_probability", "value": 0.85})
+    r = cause.infer(es, incident())
+    assert r.cause == "memory_leak" and r.confidence == 0.8 and r.candidates[0].supporting == ["EV-17"]   # 두 장이라도 한 번만 센다
+
+
+# ---- (11/26) resource_shortage 는 CPU 포화(EV-04)가 필수 — 지연 장애(EV-01+EV-12)만으로는 원인 없음 ----
+def test_resource_shortage_requires_cpu_saturation():
+    rule = RULES["causes"]["resource_shortage"]
+    assert rule["required"] == ["EV-01", "EV-04"] and rule["supporting"] == ["EV-12", "EV-03"]
+    latency_only = cause.infer(evset("EV-01", "EV-12", data={"EV-12": {"caller": SERVICE, "callee": SERVICE}}), incident())
+    assert latency_only.cause is None and latency_only.candidates == [] and latency_only.reason == "원인 불명"
+    assert reasons(latency_only)["resource_shortage"] == "필수 EV-04 없음"
+    assert reasons(latency_only)["downstream_dependency"] == "필수 EV-10 없음"
+    with_cpu = cause.infer(evset("EV-01", "EV-04", "EV-12", "EV-03", data={"EV-12": {"caller": SERVICE, "callee": SERVICE}}), incident())
+    assert with_cpu.cause == "resource_shortage" and with_cpu.confidence == 0.8
+    assert sorted(with_cpu.candidates[0].supporting) == ["EV-03", "EV-12"]
+    assert cause.infer(evset("EV-01", "EV-04"), incident()).confidence == CONF["base"]   # 필수만 → 0.6 신뢰도 부족

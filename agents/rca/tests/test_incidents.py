@@ -32,3 +32,28 @@ def test_level_zero_returns_none_and_is_kept():
     assert s.incidents == {}
     inc, _ = s.attach_or_open(Envelope(**metric_prediction()), 2, NOW + timedelta(seconds=60))
     assert [c.source for c in inc.cards] == ["log", "metric"]
+
+
+def test_last_card_at_follows_attached_cards():
+    s = IncidentStore()
+    inc, _ = s.attach_or_open(Envelope(**log_prediction()), 1, NOW)
+    assert inc.last_card_at == inc.opened_at == NOW
+    s.attach_or_open(Envelope(**metric_prediction()), 2, NOW + timedelta(seconds=90))
+    assert inc.last_card_at == NOW + timedelta(seconds=90) and inc.opened_at == NOW
+
+
+def test_previous_incident_id_links_incident_closed_within_relink_s():
+    """같은 서비스의 직전 장애가 relink_s 안에 닫힌 뒤 새로 열리면 previous_incident_id. 더 오래됐거나 relink_s 가 None 이면 안 잇는다."""
+    s = IncidentStore()
+    first, _ = s.attach_or_open(Envelope(**log_prediction()), 1, NOW)
+    first.close("escalated", "원인 없음", NOW + timedelta(seconds=600))
+    second, attached = s.attach_or_open(Envelope(**metric_prediction()), 2, NOW + timedelta(seconds=700), relink_s=600)
+    assert attached is False and second.previous_incident_id == first.incident_id
+    assert second.view()["previous_incident_id"] == first.incident_id and first.view()["previous_incident_id"] is None
+    second.close("expired", "예측 뒤 추가 증거 없음 (1800초)", NOW + timedelta(seconds=1000))
+    third, _ = s.attach_or_open(Envelope(**metric_prediction(msg_id="met-3")), 2, NOW + timedelta(seconds=1601), relink_s=600)
+    assert third.previous_incident_id is None                                             # 601초 뒤 → 안 잇는다
+    third.close("resolved", None, NOW + timedelta(seconds=1700))
+    fourth, _ = s.attach_or_open(Envelope(**metric_prediction(msg_id="met-4")), 2, NOW + timedelta(seconds=1710))
+    assert fourth.previous_incident_id is None                                            # relink_s 없음 → 안 본다
+    assert s.last_closed_for("ts-order-service") is third and s.last_closed_for("ts-payment-service") is None

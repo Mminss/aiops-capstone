@@ -682,3 +682,60 @@ outcome 0이면 이득 항 0, −1이면 −1 고정. `store_evaluation actions[
 - L1 "조치 가능 단계 대기" 는 타이머 없이 열린 채로 있다(원인 불명 L1 과 같게). L2 카드가 끝내 안 오면 언제 닫을지는 팀 결정.
 - `rules/action_catalog.yaml` 의 levels 는 그대로 — A3(levels [2,3])를 L1 에서도 낼지는 팀 결정 대기.
 - `[card]`·`[approve]` 줄에도 시각을 붙일지(지금은 새 `[rca]` 줄이 대신한다).
+
+## 2026-11-26 (목) — 11/25 실환경 통합 테스트에서 나온 문제 수정 (브랜치 rca/fix-integ-1125)
+
+### 시킨 것
+11/25 실환경 통합 테스트 결과를 보고 다섯 가지. 커밋은 팀장이 직접.
+1. 원인이 안 나온 장애 재진단(`rediagnose_s`) + 상한(`diagnosing_close_s` → `expired`)
+2. 장애 쪼개짐 — `escalated_close_s` 를 "마지막 카드 기준"으로 + `previous_incident_id`(`relink_s`)
+3. 예측만으로 신뢰도 0.7 에서 멈춤 — `confidence.strong_prediction` (EV-17 확률 ≥ 0.7 이면 0.2)
+4. route 지연을 resource_shortage 0.9 로 오판 — required `[EV-01, EV-04]`
+5. 로그 — 시각 UTC ms Z, `say()` 가 파일(`RCA_LOG_FILE`, 기본 `data/rca.log`)에도. `서버_운영.md` 는 그 파일 기준으로
+하지 말 것: level.py · gate.py 판정 로직 · action_catalog · 줄끝 · 새 라이브러리 — 지킴. 지연 장애용 새 원인은 넣지 않음(정답 라벨 팀 결정 대기).
+
+### 왜 — 11/25 통합 결과 요약
+장애 3개(order·auth·route)에 RCA 장애 **10건**, 원인 맞힌 것 **0**, 조치 **0**. RCA 로그에 예외·거절 카드는 0건 — 배관은 됐고 판단 규칙과 장애 수명 관리가 문제였다.
+
+| 현상 | 원인 (코드) |
+|---|---|
+| order INC-001: 첫 진단(Log 무응답)에서 원인 불명 → 끝까지 `diagnosing` | pipeline.run 은 새 장애·단계 상승 때만 돌았다. Log 가 뒤에 살아나도 다시 안 봄 |
+| route INC-007: `escalated` 뒤 타임아웃 로그(EV-10)가 왔지만 다시 진단 안 함 | 같은 이유. 단계가 안 오른 카드는 붙기만 |
+| auth 4건 · route 5건으로 쪼개짐, INC-008~010 은 "EV-12 없음"으로 되돌아감 | `escalated` 가 고정 600초 뒤 닫히고 다음 카드가 새 장애를 열어 앞 장애의 증거를 잃음 |
+| mem 예측 카드(Metric #38 뒤 EV-05 + EV-17 한 장)가 0.6 + 0.1 = 0.7 < min_to_act 0.8 | OOM 전에 올 수 있는 보강 증거가 EV-17 뿐인데 0.1 로만 셌다 |
+| route 지연(p99 급증 + 구간 지연)이 resource_shortage 0.9 | required 가 `[EV-01, EV-12]` 라 지연 장애만으로 자원 부족이 됐다 |
+| 로그를 못 뽑음 | tmux 화면 기록 2000줄이 httpx·uvicorn 줄에 밀려 `[rca]` 줄이 잘렸다. 시각도 로컬 오프셋이라 다른 에이전트 로그와 바로 안 맞았다 |
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| ① 재진단 | `server._guarded` 가 끝날 때(finally) `_schedule_rediagnose`: 열려 있고 `cause None` 이고 status ∈ {diagnosing, escalated} 면 `policy rediagnose_s`(120) 뒤 `_start_pipeline` 을 부르는 `inc.rediagnose_timer`(반복 — 원인이 나오거나 닫히면 끝). 카드가 붙었는데 단계가 안 올랐어도 같은 조건이고 `last_run_at`(run 시작 시각) 에서 `CARD_REDIAGNOSE_GAP_S`(60) 지났으면 바로 다시. `pipeline.run` 은 시작할 때 예약된 재진단을 취소(겹침은 기존 `pipeline_running`·rerun 으로 막힘). 재진단으로 원인이 나오면 정상 흐름(계획·게이트·실행) |
+| ① 상한 | `pipeline.run` 이 diagnosing 으로 끝나는 두 분기(원인 불명·조치 단계 대기)에서 `_start_diagnosing_timer`: `opened_at + diagnosing_close_s`(1800) 에 아직 `diagnosing` 이면 `close("expired", "예측 뒤 추가 증거 없음 (1800초)")`. 한 번만 걸고(재진단이 만료를 미루지 않게) 파이프라인이 도는 중이면 끝나길 기다려 다시 본다. 조치 단계나 escalated 로 갔으면 아무것도 안 함. SPEC 3절 status 에 `expired` |
+| ② 마지막 카드 기준 | `Incident.last_card_at`(attach 마다 갱신, 처음은 opened_at). `escalate()` 는 `now − last_card_at` 만큼 뺀 뒤 닫는 타이머를 건다 → 재진단이 다시 escalated 로 끝나도 기한이 안 밀린다(마지막 카드 + 600). 카드만 붙으면(파이프라인 안 돎) server 가 `pipeline.touch_escalated` 로 지금부터 600 으로 다시. 로그 `escalated 닫음 (마지막 카드 뒤 600초 경과)` |
+| ② 직전 장애 | `IncidentStore.attach_or_open(…, relink_s)`: 새로 열 때 같은 서비스에서 가장 최근에 닫힌 장애(`last_closed_for`)가 `relink_s`(600) 안이면 `previous_incident_id`. `get_incident` 에 노출, "카드 수신 … new previous=INC-…" 로그. 증거는 이어받지 않음 |
+| ③ | `cause_rules.yaml confidence.strong_prediction: {code: EV-17, min_probability: 0.7, weight: 0.2}`. `cause._support_weight`: 그 코드는 `es.by_code` 항목들의 `data.value` 중 숫자 최대값이 min_probability 이상이면 weight, 아니면(값 없음·문자열·낮음) per_supporting. 여러 장이라도 한 번만 센다 |
+| ④ | `resource_shortage: required [EV-01, EV-04], supporting [EV-12, EV-03]` (설계서 원문 값은 주석에). `_extra_reject` 의 callee 조건은 그대로(EV-12 가 있을 때만 본다) |
+| ⑤ | `logline.stamp()` → UTC `%Y-%m-%dT%H:%M:%S.mmmZ`. `say()` 는 stdout 뒤에 `RCA_LOG_FILE`(없으면 `data/rca.log`)에 append, 디렉터리 없으면 만들고, 실패는 무시. conftest 가 `RCA_LOG_FILE=tmp_path/rca.log`. `서버_운영.md` 4절 `tail -f data/rca.log`, 7절은 그 파일 grep 기준(재진단·expired·escalated 닫음 줄 추가) |
+| policy.yaml | `rediagnose_s: 120` · `diagnosing_close_s: 1800` · `relink_s: 600`, `escalated_close_s` 주석을 마지막 카드 기준으로 |
+| 테스트 | cause: EV-17 0.81 → 0.8 / 0.5 → 0.7 "신뢰도 부족" / 값 없음·문자열 → 0.7 / 경계 0.7 / 두 장 중 최대 · EV-01+EV-12 만 → 원인 없음("필수 EV-04 없음") · EV-01+EV-04+EV-12+EV-03 → 0.8. incidents: last_card_at · previous_incident_id(600 안 ○ / 601 ✕ / relink_s None ✕). logline: stdout=파일 · 스탬프 형식 · 기본 경로 · 쓰기 실패 무시. pipeline: 마지막 카드 기준 기한 · touch_escalated 재장전 · diagnosing 만료 expired · 조치 단계로 갔으면 만료 안 함(pipeline_running 대기) · run 이 재진단 예약 취소 + last_run_at. server: EV-17(0.81) L1 → A3 verifying · 0.65 → diagnosing 0.7 → 60초 안 카드는 붙기만 → 61초 뒤 카드(0.85)로 재진단 → A3 · 타이머 재진단(Log 가 두 번째부터 EV-06) → A3 · L2 escalated 가 0.1초마다 재진단해도 0.35초에 닫힘 · escalated 에 카드 → 기한 연장 → 닫힌 뒤 새 INC 에 previous · diagnosing expired → 다음 카드 새 INC + previous. 기존 1개(`test_approval_timeout_path_…`)는 마지막 카드가 NOW(과거)라 바로 닫히는 게 맞아 `last_card_at` 을 지금으로 두는 한 줄 추가 |
+
+### 결과
+- `pytest` **244 passed** (225 → +19, 두 번 돌려 타이밍 흔들림 없음).
+- mock 4개 + `python tests/run_scenario.py --inproc` exit 0 — ③ 으로 memory_leak 신뢰도 0.9 → **0.95**(EV-17 0.78 ≥ 0.7 → 0.2, cap). A11 추천 + A3 즉시, resolved, store_evaluation KN-0032. 로그 시각이 Z 로 바뀌었고 `RCA_LOG_FILE` 에 같은 줄이 쌓였다:
+```
+2026-11-26T06:40:27.945Z [rca] INC-20261126-001 카드 수신 log prediction ts-order-service msg_id=log-… level=1 status=received new
+2026-11-26T06:40:28.675Z [rca] INC-20261126-001 카드 수신 metric prediction ts-order-service msg_id=met-… level=2 status=diagnosing attached
+2026-11-26T06:40:47.655Z [rca] INC-20261126-001 진단: cause=memory_leak confidence=0.95 reason=None silent=[] uncoded=0
+2026-11-26T06:40:48.812Z [rca] INC-20261126-001 start_verification 보냄 action=A3 t0=2026-11-26T06:40:37.941Z
+2026-11-26T06:40:50.465Z [rca] INC-20261126-001 store_evaluation 보냄 status=resolved reward=0.364
+   cause = memory_leak (0.95) OK · actions = ['A3'] OK · status = resolved OK · approval= 승인 대기 없음 — A11 추천만 (recommend 모드)
+```
+- `python tests/run_scenario.py --inproc --approve` exit 0 — A11 승인 대기 → approve → 승인 뒤 dry-run 확인 못 함(이 PC 의 kind 꺼짐, 경고 통과) → verifying A11 → resolved. actions = ['A11'] OK.
+- 대본의 중간 `escalated: 원인 없음 (신뢰도 부족)` 은 11/23 과 같은 경로(Log 카드 한 바퀴 중 Metric 카드가 붙어 L2 가 된 채 끝남 → rerun) — ①의 타이머와 무관하게 바로 다시 돈다.
+
+### 남은 것
+- 재진단 간격 60초(카드)·120초(타이머)·만료 1800초는 제안값 — 다음 실환경 통합에서 Log·Trace 가 증거를 내놓는 데 걸리는 시간을 보고 조정.
+- 쪼개진 장애는 `previous_incident_id` 로 잇기만 한다. 앞 장애의 증거를 새 장애에 이어받을지(INC-008~010 처럼 "EV-12 없음"으로 돌아가는 것)는 팀 결정.
+- 지연 장애(EV-01 + EV-12, CPU 포화 없음)는 이제 "원인 없음" 이다 — 정답 라벨이 정해지면 그 원인을 cause_rules 에 추가.
+- EV-17 의 `data.value` 가 예측 확률이라는 전제 — Metric #38 카드의 실제 모양으로 확인 필요 (없거나 숫자가 아니면 0.1 로 세니 안전하긴 함).
+- `[card]`·`[approve]` 줄은 여전히 stdout 만 (같은 정보가 `[rca]` 줄로 파일에 간다).
