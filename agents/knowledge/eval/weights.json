@@ -1,24 +1,24 @@
 {
  "weights": {
-  "cause": 12.0,
-  "service": 2.0,
-  "case_similarity": 8.0,
+  "evidence": 9.0,
+  "service": 3.5,
+  "case_similarity": 4.0,
   "case_min": 0.5,
   "keyword": 0.5,
-  "cause_boost": 0.75,
+  "evidence_boost": 0.5,
   "action_boost": 0.2,
   "runbook_min": 0.45
  },
  "chosen_on": "dev",
- "date": "2026-11-24",
+ "date": "2026-11-27",
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "initial_weights": {
-  "cause": 6.0,
+  "evidence": 6.0,
   "service": 5.0,
   "case_similarity": 8.0,
   "case_min": 0.5,
   "keyword": 0.5,
-  "cause_boost": 0.15,
+  "evidence_boost": 0.5,
   "action_boost": 0.2,
   "runbook_min": 0.45
  },
@@ -26,42 +26,60 @@
   "cases": {
    "structured": {
     "top1": {
-     "hit": 32,
-     "total": 34,
-     "rate": 0.9412
+     "hit": 30,
+     "total": 38,
+     "rate": 0.7895
     },
     "recall3": {
-     "hit": 33,
-     "total": 34,
-     "rate": 0.9706
+     "hit": 38,
+     "total": 38,
+     "rate": 1.0
     }
    },
    "hybrid": {
     "top1": {
      "hit": 27,
-     "total": 34,
-     "rate": 0.7941
+     "total": 38,
+     "rate": 0.7105
     },
     "recall3": {
-     "hit": 33,
-     "total": 34,
-     "rate": 0.9706
+     "hit": 36,
+     "total": 38,
+     "rate": 0.9474
     }
    }
   },
   "runbooks": {
    "vector": {
     "recall1": {
-     "hit": 7,
-     "total": 34,
-     "rate": 0.2059
+     "hit": 9,
+     "total": 38,
+     "rate": 0.2368
     },
-    "recall3": {
-     "hit": 16,
-     "total": 34,
-     "rate": 0.4706
+    "recall2": {
+     "hit": 17,
+     "total": 38,
+     "rate": 0.4474
     },
-    "mrr": 0.4101,
+    "mrr": 0.3421,
+    "action1": {
+     "hit": 1,
+     "total": 1,
+     "rate": 1.0
+    }
+   },
+   "hybrid_no_ev": {
+    "recall1": {
+     "hit": 19,
+     "total": 38,
+     "rate": 0.5
+    },
+    "recall2": {
+     "hit": 25,
+     "total": 38,
+     "rate": 0.6579
+    },
+    "mrr": 0.5789,
     "action1": {
      "hit": 1,
      "total": 1,
@@ -70,16 +88,16 @@
    },
    "hybrid": {
     "recall1": {
-     "hit": 22,
-     "total": 34,
-     "rate": 0.6471
+     "hit": 27,
+     "total": 38,
+     "rate": 0.7105
     },
-    "recall3": {
-     "hit": 29,
-     "total": 34,
-     "rate": 0.8529
+    "recall2": {
+     "hit": 32,
+     "total": 38,
+     "rate": 0.8421
     },
-    "mrr": 0.7647,
+    "mrr": 0.7763,
     "action1": {
      "hit": 1,
      "total": 1,
@@ -91,10 +109,10 @@
  "search": {
   "case": {
    "grid": {
-    "cause": [
+    "evidence": [
+     3.0,
      6.0,
-     9.0,
-     12.0
+     9.0
     ],
     "service": [
      2.0,
@@ -117,61 +135,57 @@
    "order": "top1 → recall3 → 시작값과 가까움 → 합이 작음",
    "top": [
     {
-     "cause": 12.0,
-     "service": 2.0,
-     "case_similarity": 8.0,
+     "evidence": 9.0,
+     "service": 3.5,
+     "case_similarity": 4.0,
      "case_min": 0.5,
-     "top1": 33,
-     "recall3": 33
+     "top1": 31,
+     "recall3": 38
     },
     {
-     "cause": 12.0,
+     "evidence": 9.0,
      "service": 2.0,
-     "case_similarity": 8.0,
+     "case_similarity": 6.0,
+     "case_min": 0.5,
+     "top1": 31,
+     "recall3": 38
+    },
+    {
+     "evidence": 9.0,
+     "service": 3.5,
+     "case_similarity": 4.0,
      "case_min": 0.4,
-     "top1": 33,
-     "recall3": 33
+     "top1": 31,
+     "recall3": 38
     },
     {
-     "cause": 12.0,
-     "service": 2.0,
-     "case_similarity": 8.0,
+     "evidence": 9.0,
+     "service": 3.5,
+     "case_similarity": 4.0,
      "case_min": 0.6,
-     "top1": 33,
-     "recall3": 33
+     "top1": 31,
+     "recall3": 38
     },
     {
-     "cause": 12.0,
-     "service": 2.0,
-     "case_similarity": 6.0,
-     "case_min": 0.5,
-     "top1": 33,
-     "recall3": 33
-    },
-    {
-     "cause": 12.0,
+     "evidence": 9.0,
      "service": 2.0,
      "case_similarity": 6.0,
      "case_min": 0.4,
-     "top1": 33,
-     "recall3": 33
+     "top1": 31,
+     "recall3": 38
     }
    ]
   },
   "runbook": {
    "grid": {
     "keyword": [
-     0.25,
      0.5,
      0.75,
      1.0
     ],
-    "cause_boost": [
-     0.15,
-     0.3,
-     0.5,
-     0.75,
-     1.0
+    "evidence_boost": [
+     0.25,
+     0.5
     ],
     "action_boost": [
      0.1,
@@ -184,48 +198,48 @@
      0.55
     ]
    },
-   "tried": 180,
+   "tried": 54,
    "order": "recall1 → mrr → 시작값과 가까움 → 합이 작음",
    "top": [
     {
      "keyword": 0.5,
-     "cause_boost": 0.75,
+     "evidence_boost": 0.5,
      "action_boost": 0.2,
      "runbook_min": 0.45,
      "recall1": 27,
-     "mrr": 0.8676
+     "mrr": 0.7763
     },
     {
      "keyword": 0.5,
-     "cause_boost": 0.75,
+     "evidence_boost": 0.5,
      "action_boost": 0.2,
      "runbook_min": 0.35,
      "recall1": 27,
-     "mrr": 0.8676
+     "mrr": 0.7763
     },
     {
      "keyword": 0.5,
-     "cause_boost": 0.75,
+     "evidence_boost": 0.5,
      "action_boost": 0.2,
      "runbook_min": 0.55,
      "recall1": 27,
-     "mrr": 0.8676
+     "mrr": 0.7763
     },
     {
      "keyword": 0.5,
-     "cause_boost": 0.75,
-     "action_boost": 0.1,
-     "runbook_min": 0.45,
-     "recall1": 27,
-     "mrr": 0.8676
-    },
-    {
-     "keyword": 0.5,
-     "cause_boost": 0.75,
+     "evidence_boost": 0.5,
      "action_boost": 0.3,
      "runbook_min": 0.45,
      "recall1": 27,
-     "mrr": 0.8676
+     "mrr": 0.7763
+    },
+    {
+     "keyword": 0.5,
+     "evidence_boost": 0.5,
+     "action_boost": 0.1,
+     "runbook_min": 0.45,
+     "recall1": 27,
+     "mrr": 0.7763
     }
    ]
   }

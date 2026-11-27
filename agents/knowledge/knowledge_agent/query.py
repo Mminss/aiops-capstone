@@ -1,28 +1,27 @@
-"""Query Understanding: RCA query → 증거 조각 · 증거 코드 · 원인 비중 · 검색어.
+"""Query Understanding: RCA query → 증거 조각 · 증거 종류(EV) · 검색어. 원인은 추측하지 않는다.
 
 RCA 는 search_cases query 를 짧은 질문이 아니라 받은 증거 detail 을 " · " 로 이어 붙여 보낸다
 (agents/rca/rca/evidence.py collect). 예:
   "지연 1h 소진율 15.2배 (경계 14.4) · mem_mib 412MiB → 810MiB, 20분간 우상향 · T0042 \"Connection pool exhausted <*>\" 10분 52회 (평소 3회)"
-조각마다 가리키는 원인이 다르고(증거가 섞임), 에이전트 문장 틀(20분간 · 우상향 · 평소 · 숫자)이 모든 조각에 들어간다.
-그래서 "원인 단어가 있나/없나"로 점수를 매기면 섞인 증거에서 엉뚱한 원인이 1위가 된다.
+증거가 섞여 오고, 에이전트 문장 틀(20분간 · 우상향 · 평소 · 숫자)이 모든 조각에 들어간다.
 
-여기서는 RCA 가 원인을 판단하는 방식을 따라간다.
-1. 조각마다 증거 코드(EV)를 알아본다. 형식은 각 에이전트 코드 기준:
+Knowledge 는 원인을 판단하지 않는다. RCA 는 Knowledge validated 사례(EV-15)를 "과거에 증상이 닮은 일이 있었다"는
+보강 증거로 쓴다(agents/rca/rca/cause.py: 사례 원인과 같은 후보에 보강 1개 +0.1). 여기서 RCA 원인 규칙으로 원인을 추측해
+그 원인 사례를 고르면 검색 결과가 RCA 의 원인 가설에 끌려가 독립된 증거가 아니게 된다.
+그래서 query 를 사실로만 나누고, 과거 사례도 같은 방법으로 나눠 사실끼리 비교한다.
+1. 조각으로 나누고 같은 증거가 반복되면 한 번만 남긴다. 증상이 아닌 조각(잡음)은 뺀다.
+2. 조각마다 증거 종류(EV 코드)를 알아본다. "이 문장은 메모리 추세다"처럼 문장의 종류를 나누는 것이지 원인 판단이 아니다.
+   형식은 각 에이전트 코드 기준:
    Metric "{metric} a → b, 20분간 우상향" · "재시작 20분간 N회" · "가용성/지연 {w} 소진율" · "N분 안 SLO 위반 예측",
    Log "{template_id} \"{text}\" N분 M회 (평소 B회)" · K8s "{pod} {reason} N회 (처음 t)",
-   Trace "{caller} -> {callee} p95 …" (callee 가 요청 서비스면 자기 구간 병목 = 자원 부족 쪽, 다른 서비스면 하위 의존성 쪽).
-   사람이 쓴 짧은 질문("메모리 누수 같은데 …")도 같은 표로 알아본다.
-2. 원인 규칙(rca/rules/cause_rules.yaml 2026-11-09)대로 증거 코드마다 원인에 점수를 준다:
-   필수 1.0 · 보강 0.5 · 반박 -0.5. 같은 증거 코드는 여러 조각에 있어도 한 번만 센다 (RCA 도 있음/없음으로 본다).
-   필수 증거가 둘인 원인(예: 설정 오류 = 설정 로그 + 재시작)은 둘 다 있어야 필수 점수를 다 받고, 일부만 있으면 절반이다.
-   (재시작 하나만으로 설정 오류가 노드 문제와 같은 점수가 되지 않게. RCA 는 필수가 모자라면 아예 후보에서 뺀다)
-3. 원인 비중 = 점수 / 가장 높은 점수 (0~1). 가장 많이 가리킨 원인이 1.0 이다.
-4. 검색어(words)에서 숫자가 든 말과 에이전트 문장 틀 말을 뺀다. 어느 조각에나 들어가서 사례 점수를 부풀리기 때문이다.
+   Trace "{caller} -> {callee} p95 …" (callee 가 요청 서비스면 자기 구간 EV-12s, 다른 서비스면 하위 구간 EV-12d).
+   사람이 쓴 짧은 질문도 같은 표로 나눈다. 과거 사례 증상 문장도 같은 표로 나눠 evidence_overlap 으로 비교한다.
+3. 검색어(words)에서 숫자가 든 말과 에이전트 문장 틀 말을 뺀다. 어느 조각에나 들어가서 사례 점수를 부풀리기 때문이다.
 """
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 K8S_NAME = re.compile(r"\b[a-z0-9]+(?:-[a-z0-9]+){2,}\b")   # ts-order-service, ts-order-service-7c9f-x2k
 TOKEN = re.compile(r"\w+")   # 유니코드: 한국어 2글자 핵심어("고갈", "지연")가 많아 2글자부터 쓴다
@@ -66,38 +65,16 @@ TREND = re.compile(r"(\d+(?:\.\d+)?)\s*[^\d\s→]*\s*→\s*(\d+(?:\.\d+)?)\s*[^\
 TRACE_SEGMENT = re.compile(r"(?P<caller>[\w.-]+)\s*->\s*(?P<callee>[\w.-]+)")
 DOWNSTREAM_WORDS = re.compile(r"하위|downstream|dependency|의존|호출 구간|upstream timeout")
 
-# 원인 규칙 (agents/rca/rules/cause_rules.yaml version 2026-11-09). 필수 1.0 · 보강 0.5 · 반박 -0.5.
-# EV-12 는 Trace 구간 지연인데 caller -> callee 의 callee 로 둘로 나눈다: 자기 구간(EV-12s) / 하위 구간(EV-12d).
-RULES: dict[str, dict[str, float]] = {
-    "resource_shortage":          {"EV-01": 1.0, "EV-12s": 1.0, "EV-04": 0.5, "EV-03": 0.5},
-    "memory_leak":                {"EV-05": 1.0, "EV-06": 0.5, "EV-14": 0.5, "EV-16": 0.5, "EV-17": 0.5, "EV-03": -0.5},
-    "deploy_regression":          {"EV-14": 1.0, "EV-09": 0.5, "EV-02": 0.5, "EV-16": 0.5},
-    "downstream_dependency":      {"EV-12d": 1.0, "EV-10": 1.0, "EV-13": 0.5},
-    "connection_pool_exhaustion": {"EV-07": 1.0, "EV-10": 1.0, "EV-01": 0.5},
-    "node_issue":                 {"EV-08": 1.0},
-    "abnormal_traffic":           {"EV-03": 1.0, "EV-18": 1.0, "EV-02": 0.5},
-    "config_error":               {"EV-11": 1.0, "EV-06": 1.0, "EV-14": 0.5},
-}
-CAUSES = set(RULES)
-
 
 @dataclass(frozen=True)
 class ParsedQuery:
     text: str
     fragments: tuple[str, ...]
     ev_codes: frozenset[str]                      # 조각들에서 알아본 증거 코드 (EV-12 는 EV-12s/EV-12d)
-    causes: dict[str, float] = field(default_factory=dict)   # 원인 → 비중 0~1 (0 보다 큰 것만)
     words: frozenset[str] = frozenset()           # 검색어 (숫자 · 문장 틀 말 뺌)
     fragment_words: tuple[frozenset[str], ...] = ()
     fragment_codes: tuple[frozenset[str], ...] = ()   # 조각마다 증거 코드 (임베딩 가중치에 씀)
     noise: tuple[str, ...] = ()                   # 증상이 아니라서 뺀 조각 (is_noise)
-
-    def share(self, cause: str) -> float:
-        return self.causes.get(cause, 0.0)
-
-    def dominant(self, threshold: float = 0.75) -> set[str]:
-        """비중이 threshold 이상인 원인 (런북 원인 가점 대상)."""
-        return {cause for cause, share in self.causes.items() if share >= threshold}
 
 
 def fragments(query: str) -> tuple[str, ...]:
@@ -149,48 +126,17 @@ def fragment_codes(fragment: str, service: str | None) -> set[str]:
     return codes
 
 
-def cause_score(cause: str, codes: set[str] | frozenset[str], named: bool = False) -> float:
-    """원인 하나의 점수.
+def evidence_overlap(query_codes: set[str] | frozenset[str], case_codes: set[str] | frozenset[str]) -> float:
+    """과거 사례 증거 종류 중 지금 query 에도 있는 비율 0~1. 사례 쪽 종류가 없으면 0.
 
-    - 필수 증거가 하나도 없으면 0 (보강 · 반박도 보지 않는다). RCA 도 필수가 없으면 후보에서 뺀다.
-    - 필수가 다 있으면 필수 점수 1.0, 일부만 있으면 0.5.
-      RCA 는 일부만 있어도 빼지만 Knowledge 는 판단이 아니라 검색이라 부분 점수를 준다:
-      사람이 쓴 짧은 질문("커넥션 풀 고갈")은 필수 증거 둘(풀 포화 + 타임아웃 로그)을 다 말하지 않는 일이 많다.
-    - 그 위에 보강 +0.5 씩, 반박 -0.5 씩. 보강 · 반박은 필수가 갖춰진 만큼(1.0 또는 0.5)만 곱해서 준다.
-      그래야 "필수 전부"(1.0)가 "필수 일부 + 보강"(0.5 + 0.25)보다 항상 위다. 0 아래로는 내려가지 않는다.
-    - 원인 이름(memory_leak 등)이 글에 그대로 있으면 필수가 다 있는 것으로 본다.
+    "과거 그 장애에서 보였던 증거가 지금도 보이나"를 센다. 어떤 종류가 어떤 원인을 뜻하는지는 보지 않는다.
     """
-    rule = RULES[cause]
-    required = [code for code, weight in rule.items() if weight == 1.0]
-    found = sum(code in codes for code in required)
-    if named:
-        found = len(required)
-    if not found:
-        return 0.0
-    base = 1.0 if found == len(required) else 0.5
-    extra = sum(weight for code, weight in rule.items() if weight != 1.0 and code in codes)
-    return max(base + base * extra, 0.0)
-
-
-def cause_shares(codes: set[str] | frozenset[str], text: str = "") -> dict[str, float]:
-    """증거 코드 → 원인 비중 0~1.
-
-    비중 = (원인 점수 / 가장 높은 점수) × min(가장 높은 점수, 1).
-    뒤쪽 곱은 증거가 약할 때 1.0 으로 부풀리지 않으려는 것이다. 예: 재시작(EV-06)만 있으면 설정 오류는
-    필수 일부(0.5)뿐이라 비중 0.5, 메모리 누수는 필수(EV-05)가 없어 0.
-    """
-    lowered = text.lower()
-    scores = {cause: cause_score(cause, codes, cause in lowered) for cause in RULES}
-    top = max(scores.values(), default=0.0)
-    if top <= 0:
-        return {}
-    strength = min(top, 1.0)
-    return {cause: round(score / top * strength, 4) for cause, score in scores.items() if score > 0}
+    return len(query_codes & case_codes) / len(case_codes) if case_codes else 0.0
 
 
 def parse(query: str, service: str | None = None) -> ParsedQuery:
-    """조각으로 나누고, 증상이 아닌 조각은 빼고(noise 에 남김), 남은 조각으로 증거 코드 · 원인 비중 · 검색어를 만든다.
-    조각이 전부 잡음이면 원인 비중 · 검색어가 비고, 사례 점수는 서비스 · 버전 · 의미 유사도로만 정해진다."""
+    """조각으로 나누고, 증상이 아닌 조각은 빼고(noise 에 남김), 남은 조각으로 증거 종류 · 검색어를 만든다.
+    조각이 전부 잡음이면 증거 종류 · 검색어가 비고, 사례 점수는 서비스 · 버전 · 의미 유사도로만 정해진다."""
     every = fragments(query) or (query,)
     noise = tuple(part for part in every if is_noise(part))
     parts = tuple(part for part in every if part not in noise)
@@ -198,7 +144,7 @@ def parse(query: str, service: str | None = None) -> ParsedQuery:
     codes = frozenset().union(*per_part)
     kept = " · ".join(parts)
     return ParsedQuery(
-        text=query, fragments=parts, ev_codes=codes, causes=cause_shares(codes, kept),
+        text=query, fragments=parts, ev_codes=codes,
         words=search_words(kept), fragment_words=tuple(search_words(part) for part in parts),
         fragment_codes=per_part, noise=noise,
     )

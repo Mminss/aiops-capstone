@@ -42,7 +42,7 @@ def test_metrics_accept_any_of_several_answers_and_show_counts():
     cases = case_metrics({"1": ["x", "y"], "2": ["x", "z", "y"]}, qs)
     assert (cases["top1"].hit, cases["recall3"].hit) == (1, 2)
     books = runbook_metrics({"1": [("D2", ["A1"]), ("D9", [])], "2": [("D9", []), ("D8", []), ("D7", []), ("D3", [])]}, qs)
-    assert (books["recall1"].hit, books["recall3"].hit, books["mrr"]) == (1, 1, round((1 + 1 / 4) / 2, 4))
+    assert (books["recall1"].hit, books["recall2"].hit, books["mrr"]) == (1, 1, round((1 + 1 / 4) / 2, 4))
     assert str(books["action1"]) == "1/1 (100%)"   # expected_actions 가 빈 질문은 조치 적중률에서 뺀다
     assert str(Score(13, 16)) == "13/16 (81%)"
 
@@ -60,7 +60,7 @@ def test_tune_searches_case_then_runbook_within_grid(tmp_path):
     best, why = tune(ev, prepared)
     for key, values in {**CASE_GRID, **RUNBOOK_GRID}.items():
         assert getattr(best, key) in values
-    assert why["case"]["tried"] == 3 * 3 * 4 * 3 and why["runbook"]["tried"] == 4 * 5 * 3 * 3
+    assert why["case"]["tried"] == 3 * 3 * 4 * 3 and why["runbook"]["tried"] == 3 * 2 * 3 * 3
 
 
 def test_cli_writes_results_with_counts(tmp_path):

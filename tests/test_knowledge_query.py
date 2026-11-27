@@ -1,9 +1,9 @@
-"""Knowledge Query Understanding: RCA query(증거 detail 이어 붙임) → 증거 코드 · 원인 비중 · 검색어."""
+"""Knowledge Query Understanding: RCA query(증거 detail 이어 붙임) → 증거 종류 · 검색어. 원인은 추측하지 않는다."""
 import pytest
 from aiops_common.envelope import IdGen
 
 from knowledge_agent.agent import KnowledgeAgent, word_weights
-from knowledge_agent.query import RULES, cause_score, cause_shares, fragment_codes, fragments, parse, search_words
+from knowledge_agent.query import ParsedQuery, evidence_overlap, fragment_codes, fragments, parse, search_words
 from knowledge_agent.store import KnowledgeStore
 
 T = "2026-11-25T10:05:12.000Z"
@@ -69,9 +69,9 @@ def test_rising_trend_and_real_exceptions_are_kept():
         assert parse(fragment).noise == ()
 
 
-def test_all_noise_query_gives_no_cause():
+def test_all_noise_query_gives_no_evidence():
     parsed = parse('cpu_cores 0코어 → 0코어, 20분간 우상향 · T0072 "at <*>" 23분 13회 (평소 0회)')
-    assert parsed.fragments == () and parsed.causes == {} and parsed.words == frozenset()
+    assert parsed.fragments == () and parsed.ev_codes == frozenset() and parsed.words == frozenset()
 
 
 def test_memory_pressure_is_node_not_memory_leak():
@@ -79,57 +79,40 @@ def test_memory_pressure_is_node_not_memory_leak():
     assert "EV-08" in codes and "EV-05" not in codes
 
 
-# ---------- 원인 비중 (rca/rules/cause_rules.yaml) ----------
+# ---------- 원인을 추측하지 않는다 (사실 ↔ 사실 비교만) ----------
 
-def test_mixed_evidence_majority_wins():
-    """11/24 로컬 RCA 대본에서 실제로 받은 query: 메모리 증거 셋 + 커넥션 풀 하나 → memory_leak."""
-    query = ('OutOfMemory 경고 증가 (전조 패턴) · 10분 안 SLO 위반 예측 (확률 0.78) · mem_mib 412MiB → 810MiB, 20분간 우상향'
+def test_query_has_no_cause_guess():
+    """RCA 는 사례(EV-15)를 독립 증거로 센다. Knowledge 가 원인을 추측하면 RCA 가 같은 증거를 두 번 센다."""
+    assert not any("cause" in name for name in ParsedQuery.__dataclass_fields__)
+    import knowledge_agent.query as query
+    assert not hasattr(query, "RULES") and not hasattr(query, "cause_shares")
+
+
+def test_case_score_does_not_depend_on_past_cause(store, tmp_path):
+    """과거 사례의 원인 이름을 바꿔도 점수 · 순위가 그대로다: 증상 · 증거 종류 · 서비스로만 비교한다."""
+    query = ('OutOfMemory 경고 증가 (전조 패턴) · mem_mib 412MiB → 810MiB, 20분간 우상향'
              ' · T0042 "Connection pool exhausted <*>" 10분 52회 (평소 3회) · T0311 "OOMKilled container <*>" 10분 1회 (평소 0회)')
+    agent = KnowledgeAgent(store, IdGen("knowledge", tmp_path / "ids.json"))
     parsed = parse(query, "ts-order-service")
-    assert parsed.share("memory_leak") == 1.0
-    assert parsed.share("connection_pool_exhaustion") < 1.0
-    assert len(parsed.fragments) == 5
+    before = [(round(score, 6), inc.incident_id) for score, inc, _ in agent.rank_cases("ts-order-service", parsed)]
+    cases = store.list_cases()
+    for incident, _ in cases:
+        incident.cause = "node_issue"
+
+    class Relabeled:
+        def list_cases(self):
+            return cases
+
+    agent.store = Relabeled()
+    after = [(round(score, 6), inc.incident_id) for score, inc, _ in agent.rank_cases("ts-order-service", parsed)]
+    assert before == after
 
 
-def test_two_required_codes_need_both_for_full_score():
-    assert cause_shares({"EV-11", "EV-06"})["config_error"] == 1.0
-    only_restart = cause_shares({"EV-06", "EV-08"})
-    assert only_restart["node_issue"] == 1.0 and only_restart["config_error"] < 1.0   # 재시작만으로 설정 오류 아님
-
-
-def test_request_surge_refutes_memory_leak():
-    parsed = parse("요청이 평소의 두 배로 늘면서 메모리와 CPU가 함께 오름")
-    assert parsed.share("memory_leak") < 1.0                      # EV-03 반박으로 깎인다
-    assert parsed.share("memory_leak") <= parsed.share("abnormal_traffic")
-    assert parsed.share("resource_shortage") == 0.0              # 필수(p99 · 자기 구간 병목)가 없다
-
-
-# ---------- 반례: 필수 증거가 하나도 없으면 후보가 아니다 (리뷰 1번) ----------
-
-@pytest.mark.parametrize("codes, not_candidates", [
-    ({"EV-02"}, {"deploy_regression", "abnormal_traffic"}),     # 에러율만: 둘 다 보강일 뿐
-    ({"EV-06"}, {"memory_leak"}),                               # 재시작만: 메모리 누수 필수(EV-05) 없음
-    ({"EV-01"}, {"connection_pool_exhaustion"}),                # p99 만: 커넥션 풀 필수(EV-07 · EV-10) 없음
-    ({"EV-16", "EV-17"}, {"memory_leak", "deploy_regression"}),  # 전조 · 예측만
-    ({"EV-04", "EV-03"}, {"resource_shortage"}),                 # CPU · 요청 증가만: 자원 부족 필수(EV-01 · EV-12) 없음
-])
-def test_cause_without_any_required_evidence_scores_zero(codes, not_candidates):
-    shares = cause_shares(codes)
-    assert not (set(shares) & not_candidates), shares
-
-
-def test_partial_required_is_half_and_weak_evidence_is_not_inflated():
-    assert cause_score("connection_pool_exhaustion", {"EV-07", "EV-10"}) == 1.0
-    assert cause_score("connection_pool_exhaustion", {"EV-07"}) == 0.5
-    assert cause_score("config_error", {"EV-06"}) == 0.5
-    assert cause_shares({"EV-06"}) == {"config_error": 0.5}       # 약한 증거 하나가 1.0 으로 부풀지 않는다
-    assert cause_shares({"EV-05"}) == {"memory_leak": 1.0}
-    assert cause_score("memory_leak", {"EV-05", "EV-03"}) == 0.5  # 반박은 후보일 때만 깎는다
-    assert cause_score("memory_leak", {"EV-03"}) == 0.0
-    # 필수 전부가 필수 일부 + 보강보다 위 (하위 의존성 vs 자원 부족 · 커넥션 풀)
-    codes = {"EV-01", "EV-04", "EV-10", "EV-12d"}
-    assert cause_score("downstream_dependency", codes) > cause_score("resource_shortage", codes)
-    assert cause_score("downstream_dependency", codes) > cause_score("connection_pool_exhaustion", codes)
+def test_evidence_overlap_counts_past_case_kinds_seen_now():
+    assert evidence_overlap({"EV-05", "EV-06", "EV-07"}, {"EV-05", "EV-06"}) == 1.0
+    assert evidence_overlap({"EV-05"}, {"EV-05", "EV-06"}) == 0.5
+    assert evidence_overlap({"EV-05"}, {"EV-08"}) == 0.0
+    assert evidence_overlap({"EV-05"}, set()) == 0.0          # 사례 쪽 종류를 못 나누면 0 (단어 · 의미로만)
 
 
 # ---------- 반례: 같은 증거 조각이 반복돼도 점수가 늘지 않는다 (리뷰 2번) ----------
@@ -151,15 +134,8 @@ def test_word_score_has_a_total_cap(store, tmp_path):
     parsed = parse(many + " · mem_mib 412MiB → 810MiB, 20분간 우상향", "ts-payment-service")
     scores = {inc.cause: score for score, inc, _ in agent.rank_cases("ts-payment-service", parsed)}
     from knowledge_agent.agent import TOTAL_WORD_CAP
-    pool_only_words = scores["connection_pool_exhaustion"] - agent.weights.cause * parsed.share("connection_pool_exhaustion")
-    assert pool_only_words <= TOTAL_WORD_CAP * 3 + 2 + 0.5   # 단어(상한) + validated + 여유
-
-
-def test_cause_name_in_text_counts_and_unknown_text_gives_nothing():
-    assert cause_shares(set(), "memory_leak 사례 찾기") == {"memory_leak": 1.0}
-    assert parse("아무 관련 없는 문장").causes == {}
-    assert set(RULES) == {"resource_shortage", "memory_leak", "deploy_regression", "downstream_dependency",
-                          "connection_pool_exhaustion", "node_issue", "abnormal_traffic", "config_error"}
+    # 다른 서비스 사례: 단어(상한) + 증거 종류(최대 evidence) + validated + 여유
+    assert scores["connection_pool_exhaustion"] <= TOTAL_WORD_CAP * 3 + agent.weights.evidence + 2 + 0.5
 
 
 # ---------- 검색어 ----------

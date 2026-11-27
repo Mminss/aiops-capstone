@@ -2,12 +2,12 @@
  "split": "test",
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "weights": {
-  "cause": 12.0,
-  "service": 2.0,
-  "case_similarity": 8.0,
+  "evidence": 9.0,
+  "service": 3.5,
+  "case_similarity": 4.0,
   "case_min": 0.5,
   "keyword": 0.5,
-  "cause_boost": 0.75,
+  "evidence_boost": 0.5,
   "action_boost": 0.2,
   "runbook_min": 0.45
  },
@@ -44,12 +44,30 @@
     "total": 16,
     "rate": 0.5
    },
-   "recall3": {
-    "hit": 13,
+   "recall2": {
+    "hit": 11,
     "total": 16,
-    "rate": 0.8125
+    "rate": 0.6875
    },
-   "mrr": 0.6792,
+   "mrr": 0.5938,
+   "action1": {
+    "hit": 4,
+    "total": 4,
+    "rate": 1.0
+   }
+  },
+  "hybrid_no_ev": {
+   "recall1": {
+    "hit": 9,
+    "total": 16,
+    "rate": 0.5625
+   },
+   "recall2": {
+    "hit": 11,
+    "total": 16,
+    "rate": 0.6875
+   },
+   "mrr": 0.625,
    "action1": {
     "hit": 4,
     "total": 4,
@@ -58,20 +76,20 @@
   },
   "hybrid": {
    "recall1": {
-    "hit": 11,
+    "hit": 12,
     "total": 16,
-    "rate": 0.6875
+    "rate": 0.75
    },
-   "recall3": {
+   "recall2": {
     "hit": 15,
     "total": 16,
     "rate": 0.9375
    },
-   "mrr": 0.8073,
+   "mrr": 0.8438,
    "action1": {
-    "hit": 3,
+    "hit": 4,
     "total": 4,
-    "rate": 0.75
+    "rate": 1.0
    }
   }
  },
@@ -107,11 +125,11 @@
    "Q30"
   ],
   "doc_only": [
-   "Q08"
+   "Q32"
   ],
   "cause_only": [],
   "neither": [
-   "Q32"
+   "Q08"
   ]
  },
  "failures": [
@@ -132,8 +150,7 @@
    ],
    "runbook_top3": [
     "RB-ACTION-A3",
-    "RB-CAUSE-memory_leak",
-    "RB-ACTION-A7"
+    "RB-CAUSE-memory_leak"
    ]
   },
   {
@@ -153,31 +170,8 @@
     "RB-ACTION-A1"
    ],
    "runbook_top3": [
-    "RB-CAUSE-abnormal_traffic",
     "RB-CAUSE-resource_shortage",
-    "RB-ACTION-A1"
-   ]
-  },
-  {
-   "id": "Q10",
-   "query": "NullPointerException in ContactsController.create, first seen right after the v1.3.0 rollout",
-   "service": "ts-contacts-service",
-   "relation": "new",
-   "expected_causes": [
-    "deploy_regression"
-   ],
-   "case_top3": [
-    "deploy_regression",
-    "deploy_regression",
-    "memory_leak"
-   ],
-   "expected_doc_ids": [
-    "RB-CAUSE-deploy_regression"
-   ],
-   "runbook_top3": [
-    "RB-ACTION-A12",
-    "RB-CAUSE-deploy_regression",
-    "RB-ACTION-A11"
+    "RB-CAUSE-abnormal_traffic"
    ]
   },
   {
@@ -191,13 +185,12 @@
    "case_top3": [
     "downstream_dependency",
     "connection_pool_exhaustion",
-    "connection_pool_exhaustion"
+    "memory_leak"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-downstream_dependency"
    ],
    "runbook_top3": [
-    "RB-ACTION-A1",
     "RB-CAUSE-connection_pool_exhaustion",
     "RB-CAUSE-downstream_dependency"
    ]
@@ -212,16 +205,15 @@
    ],
    "case_top3": [
     "deploy_regression",
-    "deploy_regression",
-    "config_error"
+    "config_error",
+    "deploy_regression"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-config_error"
    ],
    "runbook_top3": [
     "RB-ACTION-A11",
-    "RB-CAUSE-deploy_regression",
-    "RB-ACTION-A12"
+    "RB-CAUSE-config_error"
    ]
   }
  ]

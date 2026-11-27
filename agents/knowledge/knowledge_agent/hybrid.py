@@ -1,9 +1,9 @@
 """하이브리드 검색 (구현 8단계): 구조화 조건 검색 + 벡터 유사도.
 
 search_cases 가 쓰는 두 가지:
-1. 사례 의미 유사도: 과거 사례 문장(증상·원인·정리 자료)을 임베딩해 두고 query 와의 코사인 유사도를 준다.
-   agent.py 가 기존 단어·원인·서비스 점수에 더한다 → 표현이 달라도(한국어 query ↔ 영어 증상) 사례에 닿는다.
-2. 런북 조각: 벡터 유사도 + 단어 일치 + 메타데이터 가점으로 다시 매겨 문서마다 하나씩 최대 k개.
+1. 사례 의미 유사도: 과거 사례 문장(증상·정리 자료)을 임베딩해 두고 query 와의 코사인 유사도를 준다.
+   agent.py 가 단어·증거 종류·서비스 점수에 더한다 → 표현이 달라도(한국어 query ↔ 영어 증상) 사례에 닿는다.
+2. 런북 조각: 벡터 유사도 + 단어 일치 + 증거 종류 적합도 + 조치 가점으로 다시 매겨 문서마다 하나씩 최대 k개.
    벡터만으로는 "롤백해도 되는 조건"처럼 핵심 단어 하나가 중요한 짧은 질문을 놓쳐서 단어·조치 가점으로 보완한다.
 
 KNOWLEDGE_RETRIEVAL
@@ -41,17 +41,29 @@ ACTION_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+def document_fit(query_codes: set[str] | frozenset[str], doc_codes: list[str]) -> float:
+    """query 증거 종류 중 문서가 다루는 것(문서 머리말 ev_codes)의 비율 0~1.
+
+    문서 relevance 다. 원인을 추측하지 않는다. query 의 EV-12s/EV-12d 는 문서 표기(EV-12)에 맞춰 하나로 본다.
+    Dice(양쪽 크기)는 증거 종류를 많이 적은 원인 문서를 깎아, 종류가 둘뿐인 조치 문서(A3)가 원인 문서보다 위로 갔다 (dev 비교).
+    """
+    query = {"EV-12" if code.startswith("EV-12") else code for code in query_codes}
+    return len(query & set(doc_codes)) / len(query) if query and doc_codes else 0.0
+
+
 def query_actions(query: str) -> set[str]:
     text = query.lower()
     return {action for action, words in ACTION_KEYWORDS.items() if any(word in text for word in words)}
 
 
 def case_section(incident, record) -> Section:
-    """과거 사례 하나를 임베딩할 문장으로. 증상 + 원인 + 조치 + 정리 자료(템플릿·전조·호출 관계)."""
+    """과거 사례 하나를 임베딩할 문장으로. 증상 + 정리 자료(템플릿·전조·호출 관계).
+
+    원인 이름은 넣지 않는다: query(지금 증상)와 사실끼리만 비교한다. 원인은 메타데이터로만 둔다.
+    """
     actions = [action.action_id for action in incident.actions]
     text = " · ".join(part for part in (
         incident.symptom or "",
-        incident.cause.replace("_", " "),
         record_search_text(record.content),
     ) if part.strip())
     return Section(incident.incident_id, "사례", text, {
@@ -75,6 +87,7 @@ class Candidate:
     hit: Hit
     keyword: float                                  # 단어 일치 비율 0~1
     actions: set[str] = field(default_factory=set)  # query 가 말한 조치 중 이 조각과 겹치는 것
+    evidence: float = 0.0                           # 증거 종류 적합도 0~1 (document_fit)
 
 
 class HybridRetriever:
@@ -113,29 +126,29 @@ class HybridRetriever:
         hits = self.index.search("", k=10_000, doc_types=[CASE_TYPE], vector=vector)
         return {hit.doc_id: hit.score for hit in hits}
 
-    def candidates(self, query: str, vector: list[float], words: set[str]) -> list[Candidate]:
-        """벡터로 가까운 런북 조각 RUNBOOK_POOL 개와 각자의 단어 일치·조치 일치."""
+    def candidates(self, query: str, vector: list[float], words: set[str],
+                   codes: set[str] | frozenset[str] = frozenset()) -> list[Candidate]:
+        """벡터로 가까운 런북 조각 RUNBOOK_POOL 개와 각자의 단어 일치·조치 일치·증거 종류 적합도."""
         actions = query_actions(query)
         found = []
         for hit in self.index.search(query, k=RUNBOOK_POOL, doc_types=sorted(RUNBOOK_TYPES), vector=vector):
             text = hit.text.lower()
             keyword = sum(word in text for word in words) / len(words) if words else 0.0
-            found.append(Candidate(hit, keyword, actions & set(hit.actions)))
+            found.append(Candidate(hit, keyword, actions & set(hit.actions), document_fit(codes, hit.ev_codes)))
         return found
 
     @staticmethod
-    def rank(candidates: list[Candidate], causes: dict[str, float] | set[str], weights: Weights,
-             k: int | None = 2) -> list[RunbookHit]:
-        """점수 = 벡터 + 가중치 × 단어 일치 + 원인·조치 가점. 기준값 미만은 빼고 문서마다 하나, 최대 k개 (None 이면 전부).
+    def rank(candidates: list[Candidate], weights: Weights, k: int | None = 2) -> list[RunbookHit]:
+        """점수 = 벡터 + 가중치 × 단어 일치 + 가중치 × 증거 종류 적합도 + 조치 가점.
+        기준값 미만은 빼고 문서마다 하나, 최대 k개 (None 이면 전부).
 
-        원인 가점 = cause_boost × (조각이 다루는 원인 중 가장 큰 원인 비중). 여러 원인에 걸친 조치 문서(A1 등)가
-        원인 하나만 겹쳐도 원인 문서와 같은 가점을 받지 않게 비중으로 준다. causes 가 set 이면 모두 1.0.
+        원인 가점은 없다: query 에서 원인을 추측하지 않는다. 증거 종류 적합도는 "지금 증거 종류를 다루는 문서인가"다.
+        문서 ev_codes 는 사람이 RCA 규칙을 보고 적은 목록이라 규칙이 일부 들어오지만, RCA 는 런북(context.runbooks)을
+        읽지 않으므로 RCA 판단에는 영향이 없다 (11/27 결정). 사례 점수에는 쓰지 않는다.
         """
-        shares = causes if isinstance(causes, dict) else {cause: 1.0 for cause in causes}
         ranked = []
         for c in candidates:
-            score = c.hit.score + weights.keyword * c.keyword
-            score += weights.cause_boost * max((shares.get(cause, 0.0) for cause in c.hit.causes), default=0.0)
+            score = c.hit.score + weights.keyword * c.keyword + weights.evidence_boost * c.evidence
             score += weights.action_boost if c.actions else 0
             ranked.append(RunbookHit(c.hit, round(score, 4), round(c.keyword, 4)))
         ranked.sort(key=lambda item: (-item.score, item.hit.chunk_id))
@@ -148,10 +161,11 @@ class HybridRetriever:
                 break
         return picked
 
-    def runbooks(self, query: str, vector: list[float], words: set[str], causes: dict[str, float] | set[str],
-                 k: int = 2, weights: Weights | None = None) -> list[RunbookHit]:
+    def runbooks(self, query: str, vector: list[float], words: set[str],
+                 codes: set[str] | frozenset[str] = frozenset(), k: int = 2,
+                 weights: Weights | None = None) -> list[RunbookHit]:
         """런북 조각 최대 k개, 문서마다 하나."""
-        return self.rank(self.candidates(query, vector, words), causes, weights or Weights(), k)
+        return self.rank(self.candidates(query, vector, words, codes), weights or Weights(), k)
 
 
 def build_retriever(store: KnowledgeStore) -> HybridRetriever | None:

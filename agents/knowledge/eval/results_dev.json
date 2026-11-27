@@ -2,26 +2,26 @@
  "split": "dev",
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "weights": {
-  "cause": 12.0,
-  "service": 2.0,
-  "case_similarity": 8.0,
+  "evidence": 9.0,
+  "service": 3.5,
+  "case_similarity": 4.0,
   "case_min": 0.5,
   "keyword": 0.5,
-  "cause_boost": 0.75,
+  "evidence_boost": 0.5,
   "action_boost": 0.2,
   "runbook_min": 0.45
  },
  "cases": {
   "structured": {
    "top1": {
-    "hit": 15,
+    "hit": 14,
     "total": 16,
-    "rate": 0.9375
+    "rate": 0.875
    },
    "recall3": {
-    "hit": 15,
+    "hit": 16,
     "total": 16,
-    "rate": 0.9375
+    "rate": 1.0
    }
   },
   "hybrid": {
@@ -31,9 +31,9 @@
     "rate": 0.9375
    },
    "recall3": {
-    "hit": 15,
+    "hit": 16,
     "total": 16,
-    "rate": 0.9375
+    "rate": 1.0
    }
   }
  },
@@ -44,12 +44,30 @@
     "total": 16,
     "rate": 0.4375
    },
-   "recall3": {
+   "recall2": {
+    "hit": 10,
+    "total": 16,
+    "rate": 0.625
+   },
+   "mrr": 0.5312,
+   "action1": {
+    "hit": 1,
+    "total": 1,
+    "rate": 1.0
+   }
+  },
+  "hybrid_no_ev": {
+   "recall1": {
+    "hit": 9,
+    "total": 16,
+    "rate": 0.5625
+   },
+   "recall2": {
     "hit": 12,
     "total": 16,
     "rate": 0.75
    },
-   "mrr": 0.6126,
+   "mrr": 0.6562,
    "action1": {
     "hit": 1,
     "total": 1,
@@ -62,12 +80,12 @@
     "total": 16,
     "rate": 0.8125
    },
-   "recall3": {
-    "hit": 16,
+   "recall2": {
+    "hit": 15,
     "total": 16,
-    "rate": 1.0
+    "rate": 0.9375
    },
-   "mrr": 0.9062,
+   "mrr": 0.875,
    "action1": {
     "hit": 1,
     "total": 1,
@@ -77,7 +95,7 @@
  },
  "by_service_relation": {
   "new": {
-   "structured_top1": "3/4 (75%)",
+   "structured_top1": "2/4 (50%)",
    "hybrid_top1": "3/4 (75%)"
   },
   "other": {
@@ -94,10 +112,9 @@
    "Q01",
    "Q03",
    "Q05",
+   "Q07",
    "Q09",
    "Q11",
-   "Q13",
-   "Q15",
    "Q17",
    "Q19",
    "Q21",
@@ -108,9 +125,11 @@
    "Q31"
   ],
   "doc_only": [
-   "Q07"
+   "Q15"
   ],
-  "cause_only": [],
+  "cause_only": [
+   "Q13"
+  ],
   "neither": []
  },
  "failures": [
@@ -132,52 +151,49 @@
    ],
    "runbook_top3": [
     "RB-ACTION-A3",
-    "RB-CAUSE-memory_leak",
-    "RB-ACTION-A7"
+    "RB-CAUSE-memory_leak"
    ]
   },
   {
-   "id": "Q07",
-   "query": "요청이 평소의 두 배로 늘면서 메모리와 CPU가 함께 오름",
-   "service": "ts-station-service",
+   "id": "Q13",
+   "query": "우리 서비스 자원은 멀쩡한데 payment 호출 구간에서만 시간이 오래 걸림",
+   "service": "ts-order-service",
+   "relation": "other",
+   "expected_causes": [
+    "downstream_dependency"
+   ],
+   "case_top3": [
+    "downstream_dependency",
+    "connection_pool_exhaustion",
+    "memory_leak"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-downstream_dependency"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A1",
+    "RB-CAUSE-resource_shortage"
+   ]
+  },
+  {
+   "id": "Q15",
+   "query": "p99 상승 · 자기 CPU 정상 · 하위 ts-station-food-service span 지연 · 연결 실패 로그 증가",
+   "service": "ts-food-service",
    "relation": "new",
    "expected_causes": [
-    "resource_shortage"
+    "downstream_dependency"
    ],
    "case_top3": [
-    "memory_leak",
-    "memory_leak",
-    "abnormal_traffic"
+    "resource_shortage",
+    "downstream_dependency",
+    "connection_pool_exhaustion"
    ],
    "expected_doc_ids": [
+    "RB-CAUSE-downstream_dependency"
+   ],
+   "runbook_top3": [
     "RB-CAUSE-resource_shortage",
-    "RB-CAUSE-memory_leak"
-   ],
-   "runbook_top3": [
-    "RB-ACTION-A3",
-    "RB-CAUSE-memory_leak",
-    "RB-ACTION-A7"
-   ]
-  },
-  {
-   "id": "Q09",
-   "query": "새 버전 롤아웃 5분 뒤부터 5xx 비율이 올라감",
-   "service": "ts-auth-service",
-   "relation": "same",
-   "expected_causes": [
-    "deploy_regression"
-   ],
-   "case_top3": [
-    "deploy_regression",
-    "deploy_regression"
-   ],
-   "expected_doc_ids": [
-    "RB-CAUSE-deploy_regression"
-   ],
-   "runbook_top3": [
-    "RB-ACTION-A12",
-    "RB-CAUSE-deploy_regression",
-    "RB-ACTION-A11"
+    "RB-CAUSE-downstream_dependency"
    ]
   }
  ]

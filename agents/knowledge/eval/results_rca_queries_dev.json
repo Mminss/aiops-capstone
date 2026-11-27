@@ -2,38 +2,38 @@
  "split": "dev",
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "weights": {
-  "cause": 12.0,
-  "service": 2.0,
-  "case_similarity": 8.0,
+  "evidence": 9.0,
+  "service": 3.5,
+  "case_similarity": 4.0,
   "case_min": 0.5,
   "keyword": 0.5,
-  "cause_boost": 0.75,
+  "evidence_boost": 0.5,
   "action_boost": 0.2,
   "runbook_min": 0.45
  },
  "cases": {
   "structured": {
    "top1": {
-    "hit": 20,
+    "hit": 16,
     "total": 22,
-    "rate": 0.9091
+    "rate": 0.7273
    },
    "recall3": {
-    "hit": 21,
+    "hit": 22,
     "total": 22,
-    "rate": 0.9545
+    "rate": 1.0
    }
   },
   "hybrid": {
    "top1": {
-    "hit": 20,
+    "hit": 16,
     "total": 22,
-    "rate": 0.9091
+    "rate": 0.7273
    },
    "recall3": {
-    "hit": 21,
+    "hit": 22,
     "total": 22,
-    "rate": 0.9545
+    "rate": 1.0
    }
   }
  },
@@ -44,12 +44,30 @@
     "total": 22,
     "rate": 0.0909
    },
-   "recall3": {
-    "hit": 8,
+   "recall2": {
+    "hit": 7,
     "total": 22,
-    "rate": 0.3636
+    "rate": 0.3182
    },
-   "mrr": 0.3246,
+   "mrr": 0.2045,
+   "action1": {
+    "hit": 0,
+    "total": 0,
+    "rate": 0.0
+   }
+  },
+  "hybrid_no_ev": {
+   "recall1": {
+    "hit": 10,
+    "total": 22,
+    "rate": 0.4545
+   },
+   "recall2": {
+    "hit": 13,
+    "total": 22,
+    "rate": 0.5909
+   },
+   "mrr": 0.5227,
    "action1": {
     "hit": 0,
     "total": 0,
@@ -58,16 +76,16 @@
   },
   "hybrid": {
    "recall1": {
+    "hit": 14,
+    "total": 22,
+    "rate": 0.6364
+   },
+   "recall2": {
     "hit": 17,
     "total": 22,
     "rate": 0.7727
    },
-   "recall3": {
-    "hit": 20,
-    "total": 22,
-    "rate": 0.9091
-   },
-   "mrr": 0.8333,
+   "mrr": 0.7045,
    "action1": {
     "hit": 0,
     "total": 0,
@@ -77,66 +95,66 @@
  },
  "by_service_relation": {
   "other": {
-   "structured_top1": "7/7 (100%)",
-   "hybrid_top1": "7/7 (100%)"
+   "structured_top1": "5/7 (71%)",
+   "hybrid_top1": "5/7 (71%)"
   },
   "same": {
-   "structured_top1": "13/15 (87%)",
-   "hybrid_top1": "13/15 (87%)"
+   "structured_top1": "11/15 (73%)",
+   "hybrid_top1": "11/15 (73%)"
   }
  },
  "cause_vs_doc": {
   "both": [
    "R01",
-   "R02",
    "R05",
    "R06",
-   "R09",
-   "R10",
    "R13",
    "R14",
    "R17",
    "R18",
    "R21",
-   "R22",
    "R25",
    "R26",
-   "R33",
-   "R34",
    "R35",
    "R36"
   ],
   "doc_only": [
+   "R10",
+   "R33",
+   "R34",
    "R37",
    "R38"
   ],
   "cause_only": [
+   "R09",
+   "R22",
    "R29",
    "R30"
   ],
-  "neither": []
+  "neither": [
+   "R02"
+  ]
  },
  "failures": [
   {
-   "id": "R01",
-   "query": "10분 안 SLO 위반 예측 (확률 0.81) · mem_mib 412MiB → 810MiB, 20분간 우상향 · 재시작 20분간 3회 · ts-order-service-7c9f-x2k OOMKilled 2회 (처음 2026-11-25T10:05:12.000Z)",
-   "service": "ts-order-service",
-   "relation": "same",
+   "id": "R02",
+   "query": "지연 1h 소진율 15.2배 (경계 14.4) · mem_mib 380MiB → 760MiB, 20분간 우상향 · T0518 \"java.lang.OutOfMemoryError: Java heap space\" 10분 6회 (평소 0회) · T0057 \"Read timed out <*>\" 5분 40회 (평소 1회) · ts-route-service-5d8c-q7m BackOff 3회 (처음 2026-11-25T10:05:12.000Z)",
+   "service": "ts-route-service",
+   "relation": "other",
    "expected_causes": [
     "memory_leak"
    ],
    "case_top3": [
-    "memory_leak",
-    "memory_leak",
-    "deploy_regression"
+    "downstream_dependency",
+    "connection_pool_exhaustion",
+    "memory_leak"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-memory_leak"
    ],
    "runbook_top3": [
-    "RB-ACTION-A3",
-    "RB-CAUSE-memory_leak",
-    "RB-ACTION-A7"
+    "RB-ACTION-A1",
+    "RB-CAUSE-connection_pool_exhaustion"
    ]
   },
   {
@@ -157,8 +175,49 @@
    ],
    "runbook_top3": [
     "RB-ACTION-A1",
+    "RB-CAUSE-connection_pool_exhaustion"
+   ]
+  },
+  {
+   "id": "R10",
+   "query": "지연 1h 소진율 15.2배 (경계 14.4) · p99_ms 240ms → 1180ms, 20분간 우상향 · ts-route-service -> ts-station-service p95 1800ms (baseline 150ms, 12.00배) · T0063 \"Connection refused: ts-station-service:12345\" 10분 25회 (평소 0회) · cpu_cores 1코어 → 2코어, 20분간 우상향",
+   "service": "ts-route-service",
+   "relation": "other",
+   "expected_causes": [
+    "downstream_dependency"
+   ],
+   "case_top3": [
+    "resource_shortage",
+    "downstream_dependency",
+    "connection_pool_exhaustion"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-downstream_dependency"
+   ],
+   "runbook_top3": [
     "RB-CAUSE-downstream_dependency",
     "RB-CAUSE-connection_pool_exhaustion"
+   ]
+  },
+  {
+   "id": "R22",
+   "query": "가용성 1h 소진율 18.0배 (경계 14.4) · 지연 1h 소진율 15.2배 (경계 14.4) · rps 150rps → 1400rps, 20분간 우상향 · T0710 \"429 Too Many Requests from 198.51.100.23 <*>\" 10분 600회 (평소 0회) · cpu_cores 1코어 → 2코어, 20분간 우상향",
+   "service": "ts-order-service",
+   "relation": "other",
+   "expected_causes": [
+    "abnormal_traffic"
+   ],
+   "case_top3": [
+    "abnormal_traffic",
+    "resource_shortage",
+    "connection_pool_exhaustion"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-abnormal_traffic"
+   ],
+   "runbook_top3": [
+    "RB-CAUSE-resource_shortage",
+    "RB-ACTION-A1"
    ]
   },
   {
@@ -170,15 +229,16 @@
     "config_error"
    ],
    "case_top3": [
-    "config_error"
+    "config_error",
+    "memory_leak",
+    "memory_leak"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-config_error"
    ],
    "runbook_top3": [
-    "RB-CAUSE-memory_leak",
-    "RB-ACTION-A3",
-    "RB-CAUSE-connection_pool_exhaustion"
+    "RB-CAUSE-deploy_regression",
+    "RB-CAUSE-memory_leak"
    ]
   },
   {
@@ -192,15 +252,56 @@
    "case_top3": [
     "config_error",
     "connection_pool_exhaustion",
-    "downstream_dependency"
+    "memory_leak"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-config_error"
    ],
    "runbook_top3": [
-    "RB-ACTION-A1",
+    "RB-ACTION-A6",
+    "RB-CAUSE-memory_leak"
+   ]
+  },
+  {
+   "id": "R33",
+   "query": "OutOfMemory 경고 증가 (전조 패턴) · T0042 \"Connection pool exhausted <*>\" 10분 52회 (평소 3회) · T0311 \"OOMKilled container <*>\" 10분 1회 (평소 0회) · ts-order-service-7c9f-x2k BackOff 3회 (처음 2026-11-03T05:18:42.000Z) · ts-order-service -> ts-payment-service p95 latency 증가 (고정 Mock 샘플)",
+   "service": "ts-order-service",
+   "relation": "same",
+   "expected_causes": [
+    "memory_leak"
+   ],
+   "case_top3": [
+    "connection_pool_exhaustion",
+    "memory_leak",
+    "memory_leak"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-memory_leak"
+   ],
+   "runbook_top3": [
     "RB-CAUSE-connection_pool_exhaustion",
-    "RB-CAUSE-downstream_dependency"
+    "RB-CAUSE-memory_leak"
+   ]
+  },
+  {
+   "id": "R34",
+   "query": "OutOfMemory 경고 증가 (전조 패턴) · 10분 안 SLO 위반 예측 (확률 0.78) · mem_mib 412MiB → 810MiB, 20분간 우상향 · T0042 \"Connection pool exhausted <*>\" 10분 52회 (평소 3회) · T0311 \"OOMKilled container <*>\" 10분 1회 (평소 0회) · ts-order-service-7c9f-x2k BackOff 3회 (처음 2026-11-03T05:18:42.000Z) · ts-order-service -> ts-payment-service p95 latency 증가 (고정 Mock 샘플)",
+   "service": "ts-order-service",
+   "relation": "same",
+   "expected_causes": [
+    "memory_leak"
+   ],
+   "case_top3": [
+    "connection_pool_exhaustion",
+    "memory_leak",
+    "memory_leak"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-memory_leak"
+   ],
+   "runbook_top3": [
+    "RB-CAUSE-memory_leak",
+    "RB-CAUSE-connection_pool_exhaustion"
    ]
   },
   {
@@ -213,16 +314,15 @@
    ],
    "case_top3": [
     "connection_pool_exhaustion",
-    "resource_shortage",
-    "downstream_dependency"
+    "downstream_dependency",
+    "resource_shortage"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-resource_shortage"
    ],
    "runbook_top3": [
-    "RB-CAUSE-resource_shortage",
-    "RB-ACTION-A1",
-    "RB-CAUSE-connection_pool_exhaustion"
+    "RB-CAUSE-downstream_dependency",
+    "RB-CAUSE-resource_shortage"
    ]
   },
   {
@@ -235,14 +335,13 @@
    ],
    "case_top3": [
     "connection_pool_exhaustion",
-    "connection_pool_exhaustion",
-    "downstream_dependency"
+    "downstream_dependency",
+    "resource_shortage"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-resource_shortage"
    ],
    "runbook_top3": [
-    "RB-ACTION-A1",
     "RB-CAUSE-connection_pool_exhaustion",
     "RB-CAUSE-resource_shortage"
    ]
