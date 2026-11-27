@@ -106,8 +106,9 @@ class HybridRetriever:
     def embed_query(self, query: str | ParsedQuery) -> list[float]:
         """query 벡터. 증거 조각이 여럿이면(RCA query) 조각마다 임베딩해 평균한다.
 
-        통째로 넣으면 모델이 앞 128토큰 근처에서 잘라 뒤쪽 증거를 버린다. 증거 코드가 없는 조각
-        (소진율 · SLO 예측처럼 어느 장애에나 붙는 것)은 절반 무게로 넣는다.
+        통째로 넣으면 모델이 앞 128토큰 근처에서 잘라 뒤쪽 증거를 버린다. 증거 코드를 못 알아본 조각
+        (사람이 쓴 질문의 일반적인 말 등)은 절반 무게로 넣는다. 소진율 조각은 Metric 이 EV-01 · EV-02 로 보내고
+        query.py 도 같게 읽으므로 절반 무게가 아니다. Metric 예측 조각은 EV-17 이다.
         """
         parsed = query if isinstance(query, ParsedQuery) else parse(query)
         embedder = self.index.embedder

@@ -3,7 +3,7 @@ import pytest
 from aiops_common.envelope import IdGen
 
 from knowledge_agent.agent import KnowledgeAgent, word_weights
-from knowledge_agent.query import ParsedQuery, evidence_overlap, fragment_codes, fragments, parse, search_words
+from knowledge_agent.query import ParsedQuery, evidence_overlap, fragment_codes, fragments, parse, search_words, text_codes
 from knowledge_agent.store import KnowledgeStore
 
 T = "2026-11-25T10:05:12.000Z"
@@ -33,10 +33,35 @@ def store(tmp_path):
     ('T0121 "APPLICATION FAILED TO START <*>" 5분 8회 (평소 0회)', "EV-11"),
     ("ts-auth-service 이미지 v2.3.1 → v2.4.0 롤아웃 (장애 4분 전)", "EV-14"),
     ("10분 안 SLO 위반 예측 (확률 0.81)", "EV-17"),
+    ("mem_mib 15분 안 기준 초과 확률 1.00", "EV-17"),                                # Metric 예측 실제 형식 (#38)
+    ("rps 4rps → 20rps, 60~20분 전 최고 대비 급증", "EV-03"),                        # Metric rps (#42)
     ('T0712 "rate limit exceeded client=203.0.113.7 <*>" 10분 950회 (평소 4회)', "EV-18"),
 ])
 def test_agent_detail_formats_map_to_evidence_codes(fragment, code):
     assert code in fragment_codes(fragment, "ts-order-service")
+
+
+def test_metric_prediction_is_ev17_only_not_memory_or_latency():
+    """Metric 이 EV-17 로 보내는 예측 조각은 지표 이름이 있어도 메모리(EV-05) · 지연(EV-01) 추세로 세지 않는다."""
+    assert fragment_codes("mem_mib 15분 안 기준 초과 확률 1.00", "ts-order-service") == {"EV-17"}
+    assert fragment_codes("p99_ms 10분 안 기준 초과 확률 0.81", "ts-auth-service") == {"EV-17"}
+    # 같은 카드의 메모리 상승 조각은 Metric 이 EV-05 로 보낸다 ("확률" 없음)
+    assert fragment_codes("mem_mib 412MiB → 810MiB, 상승 중 + 기준 초과 예측", "ts-order-service") == {"EV-05"}
+
+
+def test_burn_rate_fragments_match_metric_codes():
+    """Metric 은 소진율을 지연 → EV-01, 가용성 → EV-02 로 보낸다 (metric_agent/agent.py). 같게 읽는다."""
+    assert fragment_codes("지연 1h 소진율 15.2배 (경계 14.4)", "ts-auth-service") == {"EV-01"}
+    assert fragment_codes("가용성 1h 소진율 18.0배 (경계 14.4)", "ts-auth-service") == {"EV-02"}
+
+
+def test_case_text_codes_are_split_by_fragment_and_skip_noise():
+    """RCA 가 저장한 사례 증상은 query 전체다. 예측 조각이 있어도 다른 조각의 종류가 살아 있고, 잡음은 빠진다."""
+    symptom = ("mem_mib 15분 안 기준 초과 확률 1.00 · mem_mib 412MiB → 810MiB, 20분간 우상향"
+               ' · T0311 "OOMKilled container <*>" 10분 1회 (평소 0회)'
+               ' · T0071 "[otel.javaagent <TIME>] timeout" 23분 1회 (평소 0회)')
+    assert text_codes(symptom, "ts-order-service") == {"EV-17", "EV-05", "EV-06", "EV-09"}
+    assert text_codes("", "ts-order-service") == set()
 
 
 def test_trace_segment_splits_self_bottleneck_from_downstream():
