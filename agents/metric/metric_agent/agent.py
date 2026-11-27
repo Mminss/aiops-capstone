@@ -23,7 +23,8 @@ log = logging.getLogger(__name__)
 WINDOWS = {"1h": 3600, "6h": 6 * 3600, "3d": 3 * 86400}
 LEVEL_BY_WINDOW = {"1h": 3, "6h": 2, "3d": 1}
 MAX_SERIES_S = 3600
-RESTART_WINDOW_S = 120  # 재시작 탐지 창 (kube-state-metrics 수집 간격보다 넉넉히)
+RESTART_WINDOW_S = 120
+STRONG_PRED = 0.7  # 이 확률 이상이면 한 분만이어도 예측 카드를 보냄 (RCA cause_rules strong_prediction 과 같은 값)  # 재시작 탐지 창 (kube-state-metrics 수집 간격보다 넉넉히)
 QUIET = timedelta(minutes=10)  # 같은 서비스·지표 예측 카드 중복 억제 (Log 와 같은 규칙: 10분 안엔 확률이 0.1 넘게 올라야 다시)
 NORMAL = "normal"
 
@@ -94,6 +95,7 @@ class MetricAgent:
         self.sleep = sleep
         self._level: dict[str, int] = {}  # 서비스별 마지막으로 알린 소진율 단계
         self._last_restart: dict[str, datetime] = {}  # 서비스별 마지막 재시작 탐지 카드 시각
+        self._prev_prob: dict[tuple[str, str], float] = {}  # (서비스, 지표) → 직전 1분 예측 확률
         self._last_pred: dict[tuple[str, str], tuple[datetime, float]] = {}  # (서비스, 지표) → 마지막 예측 카드 (시각, 확률)
         self._verifications: set[asyncio.Task] = set()
 
@@ -174,19 +176,26 @@ class MetricAgent:
             ("rps", "rps", "EV-03", 1.5, 5),  # 요청 수 급증 — memory_leak 반증이라 조금 높게
         ):
             now_v = await self.source.instant(service, metric, 60, at)
-            before = await self.source.instant(service, metric, 60, at - timedelta(minutes=20))
+            if metric == "rps":
+                # 11/26 INC-001: 평소 사인파 부하(30분 주기)가 오르는 구간에서 4→12rps 가 EV-03 → memory_leak 기각.
+                # 60~20분 전 40분 구간의 최고값과 비교: 한 주기가 들어 있어 평소 고점은 넘지 않고, 진짜 급증만 넘는다
+                past = await self.source.series(service, metric, at - timedelta(minutes=60), at - timedelta(minutes=20), 60)
+                before = max((v for v in past if v is not None), default=None)
+            else:
+                before = await self.source.instant(service, metric, 60, at - timedelta(minutes=20))
             if now_v is None or not before or now_v < before * factor or now_v - before < min_delta:
                 continue
             out.append(evidence(
                 self.ids.evidence_id(),
-                f"{metric} {before:.0f}{unit} → {now_v:.0f}{unit}, 20분간 우상향",
+                f"{metric} {before:.0f}{unit} → {now_v:.0f}{unit}, "
+                + ("60~20분 전 최고 대비 급증" if metric == "rps" else "20분간 우상향"),
                 {"metric": metric, "value": round(now_v, 2), "baseline": round(before, 2)},
                 ev_code=code,
             ))
         return out
 
     async def predict(self, service: str) -> list[dict]:
-        """1분마다 부른다. 확률이 전송 하한(0.3) 이상인 것만 보낸다.
+        """1분마다 부른다. 확률이 전송 하한(0.3) 이상인 것만 보낸다. 0.7 미만이면 2분 연속일 때만.
         중복 억제: 같은 지표는 10분 안에 다시 안 보냄, 단 확률이 0.1 넘게 오르면 보냄."""
         at = self.clock()
         floor = self.policy["send_floor"]["metric_prediction"]
@@ -197,7 +206,12 @@ class MetricAgent:
             log.info("예측 %s %s %d분 확률 %.3f (하한 %.2f) %s%s", service, p.metric, p.horizon_min, p.probability, floor,
                      p.model_ver, " 회복 중 → 카드 안 보냄" if p.recovering else "")
             last = self._last_pred.get((service, p.metric))
-            if p.probability >= floor and not p.recovering and not (last and at - last[0] < QUIET and p.probability <= last[1] + 0.1):
+            prev = self._prev_prob.get((service, p.metric), 0.0)
+            self._prev_prob[(service, p.metric)] = p.probability
+            # 11/26 INC-006: 요청이 적은 auth 에서 확률이 한 분만 0.406·0.616 으로 튐 → 오탐.
+            # 0.7 (RCA strong_prediction) 미만은 2분 연속 하한 이상일 때만 보낸다
+            steady = p.probability >= STRONG_PRED or prev >= floor
+            if p.probability >= floor and steady and not p.recovering and not (last and at - last[0] < QUIET and p.probability <= last[1] + 0.1):
                 preds.append(p)
         if not preds:
             return cards

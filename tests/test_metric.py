@@ -223,6 +223,9 @@ async def test_trend_evidence_ignores_tiny_absolute_changes(rca, clock):
             now = at == T0
             return {"restarts": 0, "rps": 5 if now else 3, "cpu_cores": 0.04 if now else 0.02,
                     "mem_mib": 120 if now else 100, "p99_ms": 30 if now else 20}[metric]
+
+        async def series(self, service, metric, start, end, step_s):
+            return [3, None, 3]
     agent = MetricAgent(Tiny(), rca, ids=IdGen("metric"), clock=clock)
     assert await agent.trend_evidence(SVC, T0) == []
 
@@ -255,12 +258,12 @@ async def test_mem_prediction_carries_ev17_and_early_ev05(source, rca, clock):
 
 
 async def test_prediction_card_quiet_10_min_unless_prob_rises(source, rca, clock, rca_transport):
-    pred = MemPredictor(0.6)
+    pred = MemPredictor(0.7)
     agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=pred)
     assert len(await agent.predict(SVC)) == 1
     clock.now += timedelta(minutes=5)
     assert await agent.predict(SVC) == []          # 10분 안, 같은 확률 → 안 보냄
-    pred.prob = 0.75
+    pred.prob = 0.85
     assert len(await agent.predict(SVC)) == 1      # 0.1 넘게 오름 → 보냄
     clock.now += timedelta(minutes=11)
     assert len(await agent.predict(SVC)) == 1      # 10분 지나면 다시
@@ -310,3 +313,42 @@ async def test_prometheus_series_rate_window_at_least_60s(monkeypatch):
     monkeypatch.setattr(src.http, "get", get)
     await src.series(SVC, "cpu_cores", T0, T0 + timedelta(minutes=1), 5)
     assert "[60s]" in seen[0] and "[5s]" not in seen[0]
+
+
+async def test_weak_prediction_needs_two_minutes_in_a_row(source, rca, clock, rca_transport):
+    """11/26 INC-006: 0.7 미만 확률이 한 분만 튀면 안 보냄, 2분 연속이면 보냄. 0.7 이상은 바로."""
+    pred = MemPredictor(0.406)
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=pred)
+    assert await agent.predict(SVC) == []          # 한 분만 0.406
+    pred.prob = 0.05
+    clock.now += timedelta(minutes=1)
+    assert await agent.predict(SVC) == []
+    pred.prob = 0.616
+    clock.now += timedelta(minutes=1)
+    assert await agent.predict(SVC) == []          # 앞 분이 0.05 → 안 보냄
+    clock.now += timedelta(minutes=1)
+    assert len(await agent.predict(SVC)) == 1      # 2분 연속 0.616 → 보냄
+    other = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=MemPredictor(1.0))
+    assert len(await other.predict(SVC)) == 1      # 0.7 이상은 첫 분에 바로 (11/26 order 19:41 1.0)
+
+
+async def test_rps_evidence_compares_with_recent_hour_peak(rca, clock):
+    """11/26 INC-001: 평소 사인파 부하의 오르막(4→12rps)은 EV-03 아님. 60~20분 전 최고(12)의 1.5배를 넘어야 붙음."""
+    class Sine:
+        def __init__(self, now_rps):
+            self.now_rps = now_rps
+
+        async def instant(self, service, metric, window_s, at):
+            if metric == "rps":
+                return self.now_rps if at == T0 else 4
+            return 0
+
+        async def series(self, service, metric, start, end, step_s):
+            assert metric == "rps" and end - start == timedelta(minutes=40)
+            return [4, 8, 12, 8, 4, None]
+
+    def codes(src):
+        return MetricAgent(src, rca, ids=IdGen("metric"), clock=clock).trend_evidence(SVC, T0)
+
+    assert [e["ev_code"] for e in await codes(Sine(12))] == []
+    assert [e["ev_code"] for e in await codes(Sine(20))] == ["EV-03"]
