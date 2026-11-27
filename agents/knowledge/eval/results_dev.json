@@ -2,36 +2,38 @@
  "split": "dev",
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "weights": {
-  "case_similarity": 8.0,
+  "evidence": 9.0,
+  "service": 3.5,
+  "case_similarity": 4.0,
   "case_min": 0.5,
-  "keyword": 1.0,
-  "cause_boost": 0.15,
+  "keyword": 0.5,
+  "evidence_boost": 0.5,
   "action_boost": 0.2,
   "runbook_min": 0.45
  },
  "cases": {
   "structured": {
    "top1": {
-    "hit": 13,
-    "total": 16,
-    "rate": 0.8125
-   },
-   "recall3": {
-    "hit": 15,
-    "total": 16,
-    "rate": 0.9375
-   }
-  },
-  "hybrid": {
-   "top1": {
     "hit": 14,
     "total": 16,
     "rate": 0.875
    },
    "recall3": {
+    "hit": 16,
+    "total": 16,
+    "rate": 1.0
+   }
+  },
+  "hybrid": {
+   "top1": {
     "hit": 15,
     "total": 16,
     "rate": 0.9375
+   },
+   "recall3": {
+    "hit": 16,
+    "total": 16,
+    "rate": 1.0
    }
   }
  },
@@ -42,12 +44,30 @@
     "total": 16,
     "rate": 0.4375
    },
-   "recall3": {
+   "recall2": {
+    "hit": 10,
+    "total": 16,
+    "rate": 0.625
+   },
+   "mrr": 0.5312,
+   "action1": {
+    "hit": 1,
+    "total": 1,
+    "rate": 1.0
+   }
+  },
+  "hybrid_no_ev": {
+   "recall1": {
+    "hit": 9,
+    "total": 16,
+    "rate": 0.5625
+   },
+   "recall2": {
     "hit": 12,
     "total": 16,
     "rate": 0.75
    },
-   "mrr": 0.623,
+   "mrr": 0.6562,
    "action1": {
     "hit": 1,
     "total": 1,
@@ -56,14 +76,14 @@
   },
   "hybrid": {
    "recall1": {
-    "hit": 12,
+    "hit": 13,
     "total": 16,
-    "rate": 0.75
+    "rate": 0.8125
    },
-   "recall3": {
-    "hit": 16,
+   "recall2": {
+    "hit": 15,
     "total": 16,
-    "rate": 1.0
+    "rate": 0.9375
    },
    "mrr": 0.875,
    "action1": {
@@ -79,8 +99,8 @@
    "hybrid_top1": "3/4 (75%)"
   },
   "other": {
-   "structured_top1": "4/5 (80%)",
-   "hybrid_top1": "4/5 (80%)"
+   "structured_top1": "5/5 (100%)",
+   "hybrid_top1": "5/5 (100%)"
   },
   "same": {
    "structured_top1": "7/7 (100%)",
@@ -92,23 +112,24 @@
    "Q01",
    "Q03",
    "Q05",
+   "Q07",
    "Q09",
    "Q11",
-   "Q13",
-   "Q15",
    "Q17",
    "Q19",
    "Q21",
    "Q23",
    "Q25",
    "Q27",
-   "Q29"
-  ],
-  "doc_only": [
-   "Q07",
+   "Q29",
    "Q31"
   ],
-  "cause_only": [],
+  "doc_only": [
+   "Q15"
+  ],
+  "cause_only": [
+   "Q13"
+  ],
   "neither": []
  },
  "failures": [
@@ -130,30 +151,6 @@
    ],
    "runbook_top3": [
     "RB-ACTION-A3",
-    "RB-CAUSE-memory_leak",
-    "RB-ACTION-A7"
-   ]
-  },
-  {
-   "id": "Q07",
-   "query": "요청이 평소의 두 배로 늘면서 메모리와 CPU가 함께 오름",
-   "service": "ts-station-service",
-   "relation": "new",
-   "expected_causes": [
-    "resource_shortage"
-   ],
-   "case_top3": [
-    "memory_leak",
-    "resource_shortage",
-    "memory_leak"
-   ],
-   "expected_doc_ids": [
-    "RB-CAUSE-resource_shortage",
-    "RB-CAUSE-memory_leak"
-   ],
-   "runbook_top3": [
-    "RB-ACTION-A3",
-    "RB-CAUSE-resource_shortage",
     "RB-CAUSE-memory_leak"
    ]
   },
@@ -167,16 +164,15 @@
    ],
    "case_top3": [
     "downstream_dependency",
-    "memory_leak",
-    "connection_pool_exhaustion"
+    "connection_pool_exhaustion",
+    "memory_leak"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-downstream_dependency"
    ],
    "runbook_top3": [
     "RB-ACTION-A1",
-    "RB-CAUSE-downstream_dependency",
-    "RB-POLICY-action_approval"
+    "RB-CAUSE-resource_shortage"
    ]
   },
   {
@@ -188,8 +184,8 @@
     "downstream_dependency"
    ],
    "case_top3": [
-    "downstream_dependency",
     "resource_shortage",
+    "downstream_dependency",
     "connection_pool_exhaustion"
    ],
    "expected_doc_ids": [
@@ -197,30 +193,7 @@
    ],
    "runbook_top3": [
     "RB-CAUSE-resource_shortage",
-    "RB-CAUSE-downstream_dependency",
-    "RB-CAUSE-connection_pool_exhaustion"
-   ]
-  },
-  {
-   "id": "Q31",
-   "query": "pods fail at startup after an env var change and keep restarting",
-   "service": "ts-order-service",
-   "relation": "other",
-   "expected_causes": [
-    "config_error"
-   ],
-   "case_top3": [
-    "deploy_regression",
-    "connection_pool_exhaustion",
-    "node_issue"
-   ],
-   "expected_doc_ids": [
-    "RB-CAUSE-config_error"
-   ],
-   "runbook_top3": [
-    "RB-CAUSE-config_error",
-    "RB-ACTION-A12",
-    "RB-ACTION-A7"
+    "RB-CAUSE-downstream_dependency"
    ]
   }
  ]

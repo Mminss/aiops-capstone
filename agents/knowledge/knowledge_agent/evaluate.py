@@ -1,20 +1,29 @@
-"""검색 평가: 구조화·벡터·하이브리드를 같은 질문·정답(eval/questions.json)으로 잰다.
+"""검색 평가: 구조화·벡터·하이브리드를 같은 질문·정답으로 잰다.
 
-  개발셋에서 가중치 탐색 (test 는 보지 않는다):
-    PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.evaluate --split dev --tune
-  고른 가중치를 고정해 테스트셋 한 번:
+질문셋 두 개 (둘 다 dev / test):
+  eval/questions.json     사람이 쓴 짧은 질문 32개 (증상 · 로그 · 상황 · 조치 · 헷갈리는 질문)
+  eval/rca_queries.json   RCA 가 실제로 보내는 모양 38개 (증거 detail 을 " · " 로 이어 붙임, 원인 8종 · 증거 섞임)
+
+  두 질문셋의 dev 를 합쳐 가중치 탐색 (test 는 보지 않는다):
+    PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.evaluate --split dev --tune \
+        --questions agents/knowledge/eval/questions.json agents/knowledge/eval/rca_queries.json
+  고른 가중치를 고정해 질문셋마다 테스트셋 한 번:
     PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.evaluate --split test --weights agents/knowledge/eval/weights.json
+    PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.evaluate --split test --weights agents/knowledge/eval/weights.json \
+        --questions agents/knowledge/eval/rca_queries.json
 
 비교 대상은 작업마다 따로 둔다 (구조화 검색은 런북을 내지 않으므로 하나의 숫자로 섞지 않는다).
   사례 검색  구조화  vs 하이브리드   Top-1 원인 정확도, Recall@3 (상위 3건 안에 정답 원인)
-  런북 검색  벡터만  vs 하이브리드   Recall@1, Recall@3, MRR (정답 문서), 조치 질문은 1위 조각의 조치 적중
+             원인은 점수에 쓰지 않는다. 증상이 닮은 사례를 찾았을 때 그 사례의 실제 원인이 정답과 같은지로 잰다.
+  런북 검색  벡터만  vs 하이브리드   Recall@1, Recall@2, MRR (정답 문서), 조치 질문은 1위 조각의 조치 적중
+             search_cases 가 내는 런북 수(agent.RUNBOOK_MAX = 2)까지만 순위로 본다 — 응답에 없는 3위는 세지 않는다.
 정답이 여러 개면 그중 하나만 맞아도 정답. 결과에는 비율과 함께 맞은 수/전체를 적는다.
 
 가중치 탐색 규칙 (미리 고정):
-  - 사례 가중치와 런북 가중치는 따로 찾는다 (사례 먼저 고정 → 그 사례 1위 원인으로 런북 원인 가점).
+  - 사례 가중치와 런북 가중치는 따로 찾는다 (서로 영향을 주지 않는다).
   - 사례: Top-1 → Recall@3 순으로 높은 것. 런북: Recall@1 → MRR 순으로 높은 것.
   - 그래도 같으면 시작값(weights.INITIAL, 탐색 전에 손으로 정한 값)에 가까운 조합 → 가중치 합이 작은 조합.
-  - 항목마다 후보 3~4개 (16문항에 촘촘히 찾으면 과적합).
+  - 항목마다 후보 3~4개 (dev 문항이 적어 촘촘히 찾으면 과적합).
 """
 from __future__ import annotations
 
@@ -28,20 +37,25 @@ from pathlib import Path
 from typing import Any
 
 
-from .agent import KnowledgeAgent, query_causes, tokens
+from .agent import RUNBOOK_MAX, KnowledgeAgent
 from .documents import load_sections
 from .embedding import Embedder, build_embedder
 from .hybrid import RUNBOOK_POOL, RUNBOOK_TYPES, Candidate, HybridRetriever
 from .store import KnowledgeStore
 from .vectors import DocIndex
+from .query import ParsedQuery, parse
 from .weights import INITIAL, Weights
 
 EVAL_DIR = Path(__file__).resolve().parents[1] / "eval"
 QUESTIONS = EVAL_DIR / "questions.json"
+RCA_QUESTIONS = EVAL_DIR / "rca_queries.json"   # RCA 가 실제로 보내는 모양 (증거 detail 이어 붙임)
 WEIGHTS_FILE = EVAL_DIR / "weights.json"
-CASE_GRID = {"case_similarity": [4.0, 6.0, 8.0, 10.0], "case_min": [0.4, 0.5, 0.6]}
+CASE_GRID = {"evidence": [3.0, 6.0, 9.0], "service": [2.0, 3.5, 5.0],
+             "case_similarity": [4.0, 6.0, 8.0, 10.0], "case_min": [0.4, 0.5, 0.6]}
 RUNBOOK_GRID = {
-    "keyword": [0.25, 0.5, 0.75, 1.0], "cause_boost": [0.1, 0.15, 0.25],
+    # EV 가점은 보조 신호: 벡터 유사도(보통 0.5~0.8)보다 작게(0.5 상한), 단어 가중치는 시작값(0.5) 아래로 내리지 않는다
+    # (EV 가점이 단어 일치를 대신하면 "롤백해도 되는 조건"처럼 증거 종류가 없는 질문에서 조치 문서를 놓친다)
+    "keyword": [0.5, 0.75, 1.0], "evidence_boost": [0.25, 0.5],
     "action_boost": [0.1, 0.2, 0.3], "runbook_min": [0.35, 0.45, 0.55],
 }
 REQUIRED = ("id", "split", "service", "query", "expected_causes", "expected_doc_ids", "expected_actions")
@@ -88,14 +102,14 @@ def case_metrics(results: dict[str, list[str]], questions: list[dict]) -> dict[s
 
 
 def runbook_metrics(results: dict[str, list[tuple[str, list[str]]]], questions: list[dict]) -> dict[str, Any]:
-    """results: 질문 id → [(doc_id, 그 조각의 actions)] 순위 목록 (문서마다 하나)."""
+    """results: 질문 id → [(doc_id, 그 조각의 actions)] 순위 목록 (문서마다 하나, 응답에 나가는 만큼만)."""
     ranks = [rank_of([doc for doc, _ in results[q["id"]]], q["expected_doc_ids"]) for q in questions]
     action_qs = [q for q in questions if q["expected_actions"]]
     action_hits = sum(bool(results[q["id"]]) and bool(set(results[q["id"]][0][1]) & set(q["expected_actions"]))
                       for q in action_qs)
     return {
         "recall1": Score(sum(r == 1 for r in ranks), len(ranks)),
-        "recall3": Score(sum(r is not None and r <= 3 for r in ranks), len(ranks)),
+        "recall2": Score(sum(r is not None and r <= 2 for r in ranks), len(ranks)),
         "mrr": round(sum(1 / r for r in ranks if r) / len(ranks), 4) if ranks else 0.0,
         "action1": Score(action_hits, len(action_qs)),
     }
@@ -106,8 +120,7 @@ def runbook_metrics(results: dict[str, list[tuple[str, list[str]]]], questions: 
 @dataclass
 class Prepared:
     question: dict[str, Any]
-    words: set[str]
-    causes: set[str]
+    parsed: ParsedQuery                         # 증거 종류 · 검색어 (query.py)
     similarity: dict[str, float]
     candidates: list[Candidate]                 # 하이브리드 런북 재료
     vector_docs: list[tuple[str, list[str]]]    # 벡터만: 가까운 순 문서 (문서마다 첫 조각)
@@ -127,23 +140,23 @@ class Evaluator:
     def prepare(self, questions: list[dict]) -> list[Prepared]:
         prepared = []
         for q in questions:
-            vector = self.retriever.embed_query(q["query"])
-            words = tokens(q["query"])
+            parsed = parse(q["query"], q["service"])
+            vector = self.retriever.embed_query(parsed)
             hits = self.retriever.index.search(q["query"], k=RUNBOOK_POOL, doc_types=sorted(RUNBOOK_TYPES), vector=vector)
             vector_docs: list[tuple[str, list[str]]] = []
             for hit in hits:
                 if hit.doc_id not in {doc for doc, _ in vector_docs}:
                     vector_docs.append((hit.doc_id, hit.actions))
             prepared.append(Prepared(
-                q, words, query_causes(q["query"]), self.retriever.case_similarity(self.store, vector),
-                self.retriever.candidates(q["query"], vector, words), vector_docs,
+                q, parsed, self.retriever.case_similarity(self.store, vector),
+                self.retriever.candidates(q["query"], vector, set(parsed.words), parsed.ev_codes), vector_docs,
             ))
         return prepared
 
     def case_ranking(self, p: Prepared, weights: Weights | None) -> list[tuple[str, str]]:
         """[(원인, validation_status)] 순위. weights 가 None 이면 구조화 검색만."""
         q = p.question
-        ranked = self.agent.rank_cases(q["service"], p.words, p.causes, q.get("version"), q.get("config_version"),
+        ranked = self.agent.rank_cases(q["service"], p.parsed, q.get("version"), q.get("config_version"),
                                        p.similarity if weights else None, weights or Weights())
         return [(incident.cause, record.validation_status) for _, incident, record in ranked]
 
@@ -151,16 +164,15 @@ class Evaluator:
         return {p.question["id"]: [cause for cause, _ in self.case_ranking(p, weights)] for p in prepared}
 
     def runbooks(self, prepared: list[Prepared], weights: Weights) -> dict[str, list[tuple[str, list[str]]]]:
-        """하이브리드: 서비스 응답과 같은 원인 가점(query 원인 + 1위 validated 사례 원인)으로 다시 매긴 문서 순위."""
+        """하이브리드: 서비스 응답과 같은 규칙 · 같은 개수(agent.runbook_context, RUNBOOK_MAX)로 다시 매긴 문서 순위."""
         out = {}
         for p in prepared:
-            top = next((cause for cause, status in self.case_ranking(p, weights) if status == "validated"), None)
-            ranked = HybridRetriever.rank(p.candidates, p.causes | ({top} if top else set()), weights, k=None)
+            ranked = HybridRetriever.rank(p.candidates, weights, k=RUNBOOK_MAX)
             out[p.question["id"]] = [(item.hit.doc_id, item.hit.actions) for item in ranked]
         return out
 
     def vector_runbooks(self, prepared: list[Prepared]) -> dict[str, list[tuple[str, list[str]]]]:
-        return {p.question["id"]: p.vector_docs for p in prepared}
+        return {p.question["id"]: p.vector_docs[:RUNBOOK_MAX] for p in prepared}
 
 
 # ---------- 가중치 탐색 ----------
@@ -213,12 +225,13 @@ def report(ev: Evaluator, prepared: list[Prepared], weights: Weights) -> dict[st
     hybrid_cases = ev.cases(prepared, weights)
     vector_rb = ev.vector_runbooks(prepared)
     hybrid_rb = ev.runbooks(prepared, weights)
+    no_ev_rb = ev.runbooks(prepared, replace(weights, evidence_boost=0.0))   # EV 가점 전후 비교용
     failures = []
     cross = {"both": [], "doc_only": [], "cause_only": [], "neither": []}
     for q in questions:
         cause_rank = rank_of(hybrid_cases[q["id"]], q["expected_causes"])
         doc_rank = rank_of([doc for doc, _ in hybrid_rb[q["id"]]], q["expected_doc_ids"])
-        cause_ok, doc_ok = cause_rank == 1, doc_rank is not None and doc_rank <= 3
+        cause_ok, doc_ok = cause_rank == 1, doc_rank is not None   # 응답에 나간 런북(최대 2개) 안에 있으면 적중
         cross["both" if cause_ok and doc_ok else "doc_only" if doc_ok else "cause_only" if cause_ok else "neither"].append(q["id"])
         if cause_rank != 1 or doc_rank != 1:
             failures.append({
@@ -235,7 +248,9 @@ def report(ev: Evaluator, prepared: list[Prepared], weights: Weights) -> dict[st
         }
     return {
         "cases": {"structured": case_metrics(structured, questions), "hybrid": case_metrics(hybrid_cases, questions)},
-        "runbooks": {"vector": runbook_metrics(vector_rb, questions), "hybrid": runbook_metrics(hybrid_rb, questions)},
+        "runbooks": {"vector": runbook_metrics(vector_rb, questions),
+                     "hybrid_no_ev": runbook_metrics(no_ev_rb, questions),
+                     "hybrid": runbook_metrics(hybrid_rb, questions)},
         "by_service_relation": by_relation,
         "cause_vs_doc": cross,
         "failures": failures,
@@ -253,12 +268,16 @@ def to_markdown(split: str, result: dict[str, Any], weights: Weights, model: str
         f"| 구조화 | {c['structured']['top1']} | {c['structured']['recall3']} |",
         f"| 하이브리드 | {c['hybrid']['top1']} | {c['hybrid']['recall3']} |", "",
         "## 런북 검색 (정답 문서)", "",
-        "| 방식 | Recall@1 | Recall@3 | MRR | 조치 질문 1위 적중 |", "|---|---|---|---|---|",
-        f"| 벡터만 | {r['vector']['recall1']} | {r['vector']['recall3']} | {r['vector']['mrr']} | {r['vector']['action1']} |",
-        f"| 하이브리드 | {r['hybrid']['recall1']} | {r['hybrid']['recall3']} | {r['hybrid']['mrr']} | {r['hybrid']['action1']} |", "",
+        f"search_cases 응답과 같이 상위 {RUNBOOK_MAX}개 문서만 본다.", "",
+        "| 방식 | Recall@1 | Recall@2 | MRR | 조치 질문 1위 적중 |", "|---|---|---|---|---|",
+        f"| 벡터만 | {r['vector']['recall1']} | {r['vector']['recall2']} | {r['vector']['mrr']} | {r['vector']['action1']} |",
+        f"| 하이브리드 (EV 가점 없음) | {r['hybrid_no_ev']['recall1']} | {r['hybrid_no_ev']['recall2']} | {r['hybrid_no_ev']['mrr']} "
+        f"| {r['hybrid_no_ev']['action1']} |",
+        f"| 하이브리드 | {r['hybrid']['recall1']} | {r['hybrid']['recall2']} | {r['hybrid']['mrr']} | {r['hybrid']['action1']} |", "",
+        "EV 가점: query 증거 종류 중 런북 머리말 `ev_codes`가 다루는 비율 × evidence_boost. 랭킹 보조 신호로만 쓴다 (원인 추측 아님).", "",
         "## 원인 정확도와 문서 적중 따로 보기 (하이브리드)", "",
         "정답 문서가 여러 개면 하나만 찾아도 문서 적중이라, 문서는 맞고 원인은 틀린 경우를 따로 센다.", "",
-        "| 원인 Top-1 | 문서 Hit@3 | 문항 수 | 질문 |", "|---|---|---|---|",
+        "| 원인 Top-1 | 문서 Hit@2 | 문항 수 | 질문 |", "|---|---|---|---|",
         *[f"| {cause} | {doc} | {len(result['cause_vs_doc'][key])}/{c['hybrid']['top1'].total} "
           f"| {', '.join(result['cause_vs_doc'][key]) or '-'} |"
           for key, cause, doc in (("both", "맞음", "맞음"), ("doc_only", "틀림", "맞음"),
@@ -298,7 +317,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--split", choices=["dev", "test"], required=True)
     parser.add_argument("--tune", action="store_true", help="dev 에서 가중치 탐색 후 --out-weights 에 저장")
     parser.add_argument("--weights", type=Path, help="고정 가중치 파일 (없으면 Weights() 기본값)")
-    parser.add_argument("--questions", type=Path, default=QUESTIONS)
+    parser.add_argument("--questions", type=Path, nargs="+", default=[QUESTIONS],
+                        help="질문셋 파일 (여러 개면 합쳐서 잰다. 탐색은 두 질문셋 dev 를 합쳐서)")
     parser.add_argument("--out-weights", type=Path, default=WEIGHTS_FILE)
     parser.add_argument("--out-dir", type=Path, default=EVAL_DIR)
     parser.add_argument("--embed", help="임베딩 모델 (기본 KNOWLEDGE_EMBED_MODEL 또는 MiniLM, 테스트용 hash)")
@@ -310,7 +330,7 @@ def main(argv: list[str] | None = None) -> None:
 
     embedder = build_embedder(args.embed)
     ev = Evaluator(embedder)
-    prepared = ev.prepare(load_questions(args.questions, args.split))
+    prepared = ev.prepare([q for path in args.questions for q in load_questions(path, args.split)])
     weights = load_weights(args.weights) if args.weights else Weights()
     why = None
     if args.tune:
@@ -325,11 +345,13 @@ def main(argv: list[str] | None = None) -> None:
         print(f"가중치 저장: {args.out_weights}")
     result = report(ev, prepared, weights)
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    (args.out_dir / f"results_{args.split}.json").write_text(
+    stems = [path.stem for path in args.questions]
+    prefix = "results" if stems == [QUESTIONS.stem] else "results_" + "+".join(stems)
+    (args.out_dir / f"{prefix}_{args.split}.json").write_text(
         json.dumps({"split": args.split, "model": embedder.name, "weights": asdict(weights), **jsonable(result)},
                    ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     markdown = to_markdown(args.split, result, weights, embedder.name)
-    (args.out_dir / f"results_{args.split}.md").write_text(markdown, encoding="utf-8")
+    (args.out_dir / f"{prefix}_{args.split}.md").write_text(markdown, encoding="utf-8")
     print(markdown)
 
 

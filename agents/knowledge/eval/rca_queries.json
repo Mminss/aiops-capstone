@@ -1,0 +1,613 @@
+{
+  "about": "RCA 모양 평가셋: RCA evidence.py 가 만드는 query 그대로(증거 detail 을 ' · ' 로 이어 붙임). 조각 형식은 Log(템플릿 '{id} \"{text}\" N분 M회 (평소 B회)', K8s '{pod} {reason} N회 (처음 t)'), Metric(소진율 · '{metric} a → b, 20분간 우상향' · '재시작 20분간 N회' · SLO 위반 예측), Trace('{caller} -> {callee} p95 …') 코드 기준. 원인 8종 × 4 (dev 2 / test 2, clean 1 · mixed 1 씩). mixed = 다른 원인 증거 1~2 조각 섞임(다수는 정답 원인). R33·R34 = 11/24 로컬 RCA 대본(run_scenario.py)에서 실제로 잡은 query (dev). EV-14(배포) 조각은 아직 내는 에이전트가 없어 형식을 가정했다. test 는 점수 방식을 고칠 때 보지 않는다. R35~R38 = 11/25 통합 테스트에서 RCA 가 실제로 보낸 query (장애 구간 안의 것만: auth INC-002, route INC-006~008). 주입한 장애는 서비스 자체 지연이라 8종 중 resource_shortage(자기 구간 병목)를 정답으로 둔다. 잡음 조각(OTel 전송 로그 · 스택 줄 · 값이 안 오른 시계열)을 거르는 규칙을 만들 때 보았으므로 dev 다.",
+  "questions": [
+    {
+      "id": "R01",
+      "split": "dev",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-order-service",
+      "query": "10분 안 SLO 위반 예측 (확률 0.81) · mem_mib 412MiB → 810MiB, 20분간 우상향 · 재시작 20분간 3회 · ts-order-service-7c9f-x2k OOMKilled 2회 (처음 2026-11-25T10:05:12.000Z)",
+      "expected_causes": [
+        "memory_leak"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R02",
+      "split": "dev",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-route-service",
+      "query": "지연 1h 소진율 15.2배 (경계 14.4) · mem_mib 380MiB → 760MiB, 20분간 우상향 · T0518 \"java.lang.OutOfMemoryError: Java heap space\" 10분 6회 (평소 0회) · T0057 \"Read timed out <*>\" 5분 40회 (평소 1회) · ts-route-service-5d8c-q7m BackOff 3회 (처음 2026-11-25T10:05:12.000Z)",
+      "expected_causes": [
+        "memory_leak"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R03",
+      "split": "test",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-payment-service",
+      "query": "mem_mib 500MiB → 980MiB, 20분간 우상향 · T0311 \"OOMKilled container <*>\" 10분 1회 (평소 0회) · 재시작 20분간 4회 · 10분 안 SLO 위반 예측 (확률 0.81)",
+      "expected_causes": [
+        "memory_leak"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R04",
+      "split": "test",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "new",
+      "service": "ts-food-service",
+      "query": "p99_ms 240ms → 1180ms, 20분간 우상향 · mem_mib 300MiB → 690MiB, 20분간 우상향 · cpu_cores 1코어 → 2코어, 20분간 우상향 · ts-food-service-9a1-c3d OOMKilled 1회 (처음 2026-11-25T10:05:12.000Z) · T0042 \"Connection pool exhausted <*>\" 10분 12회 (평소 3회)",
+      "expected_causes": [
+        "memory_leak"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R05",
+      "split": "dev",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-travel-service",
+      "query": "지연 1h 소진율 15.2배 (경계 14.4) · p99_ms 240ms → 1180ms, 20분간 우상향 · cpu_cores 1코어 → 2코어, 20분간 우상향 · ts-ui-dashboard -> ts-travel-service p95 1900ms (baseline 220ms, 8.64배)",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R06",
+      "split": "dev",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-auth-service",
+      "query": "지연 1h 소진율 15.2배 (경계 14.4) · cpu_cores 2코어 → 4코어, 20분간 우상향 · rps 180rps → 310rps, 20분간 우상향 · ts-ui-dashboard -> ts-auth-service p95 1500ms (baseline 180ms, 8.33배) · 재시작 20분간 1회",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R07",
+      "split": "test",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-auth-service",
+      "query": "p99_ms 240ms → 1180ms, 20분간 우상향 · ts-ui-dashboard -> ts-auth-service p95 2100ms (baseline 190ms, 11.05배) · cpu_cores 1코어 → 3코어, 20분간 우상향 · 10분 안 SLO 위반 예측 (확률 0.81)",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R08",
+      "split": "test",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "new",
+      "service": "ts-contacts-service",
+      "query": "지연 1h 소진율 15.2배 (경계 14.4) · rps 150rps → 260rps, 20분간 우상향 · cpu_cores 1코어 → 2코어, 20분간 우상향 · ts-ui-dashboard -> ts-contacts-service p95 1200ms (baseline 160ms, 7.50배) · T0057 \"Read timed out <*>\" 5분 9회 (평소 1회)",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R09",
+      "split": "dev",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-payment-service",
+      "query": "지연 1h 소진율 15.2배 (경계 14.4) · ts-payment-service -> ts-inside-payment-service p95 2400ms (baseline 300ms, 8.00배) · T0057 \"Read timed out <*>\" 5분 40회 (평소 1회)",
+      "expected_causes": [
+        "downstream_dependency"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-downstream_dependency"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R10",
+      "split": "dev",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-route-service",
+      "query": "지연 1h 소진율 15.2배 (경계 14.4) · p99_ms 240ms → 1180ms, 20분간 우상향 · ts-route-service -> ts-station-service p95 1800ms (baseline 150ms, 12.00배) · T0063 \"Connection refused: ts-station-service:12345\" 10분 25회 (평소 0회) · cpu_cores 1코어 → 2코어, 20분간 우상향",
+      "expected_causes": [
+        "downstream_dependency"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-downstream_dependency"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R11",
+      "split": "test",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-route-service",
+      "query": "p99_ms 240ms → 1180ms, 20분간 우상향 · ts-route-service -> ts-station-service p95 2600ms (baseline 140ms, 18.57배) · T0057 \"Read timed out <*>\" 5분 33회 (평소 1회) · 10분 안 SLO 위반 예측 (확률 0.81)",
+      "expected_causes": [
+        "downstream_dependency"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-downstream_dependency"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R12",
+      "split": "test",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "new",
+      "service": "ts-basic-service",
+      "query": "지연 1h 소진율 15.2배 (경계 14.4) · ts-basic-service -> ts-price-service p95 3100ms (baseline 260ms, 11.92배) · T0070 \"I/O error on GET request for http://ts-price-service <*>\" 10분 18회 (평소 0회) · 재시작 20분간 1회 · mem_mib 300MiB → 380MiB, 20분간 우상향",
+      "expected_causes": [
+        "downstream_dependency"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-downstream_dependency"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R13",
+      "split": "dev",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-order-service",
+      "query": "지연 1h 소진율 15.2배 (경계 14.4) · p99_ms 240ms → 1180ms, 20분간 우상향 · T0042 \"HikariPool-1 - Connection is not available, request timed out after 30000ms\" 10분 52회 (평소 3회)",
+      "expected_causes": [
+        "connection_pool_exhaustion"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-connection_pool_exhaustion"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R14",
+      "split": "dev",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-preserve-service",
+      "query": "지연 1h 소진율 15.2배 (경계 14.4) · T0042 \"Connection pool exhausted <*>\" 10분 61회 (평소 2회) · T0057 \"Read timed out <*>\" 5분 14회 (평소 1회) · rps 120rps → 190rps, 20분간 우상향",
+      "expected_causes": [
+        "connection_pool_exhaustion"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-connection_pool_exhaustion"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R15",
+      "split": "test",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "new",
+      "service": "ts-consign-service",
+      "query": "p99_ms 240ms → 1180ms, 20분간 우상향 · T0042 \"HikariPool-1 - Connection is not available, request timed out after 30000ms\" 10분 44회 (평소 1회) · 10분 안 SLO 위반 예측 (확률 0.81)",
+      "expected_causes": [
+        "connection_pool_exhaustion"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-connection_pool_exhaustion"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R16",
+      "split": "test",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-payment-service",
+      "query": "지연 1h 소진율 15.2배 (경계 14.4) · T0045 \"Unable to acquire JDBC Connection <*>\" 10분 37회 (평소 0회) · T0057 \"Read timed out <*>\" 5분 20회 (평소 1회) · mem_mib 410MiB → 470MiB, 20분간 우상향 · ts-payment-service -> ts-inside-payment-service p95 900ms (baseline 300ms, 3.00배)",
+      "expected_causes": [
+        "connection_pool_exhaustion"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-connection_pool_exhaustion"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R17",
+      "split": "dev",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-route-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · ts-route-service-5d8c-q7m Evicted 4회 (처음 2026-11-25T10:05:12.000Z) · ts-route-service-5d8c-z1k NodeNotReady 1회 (처음 2026-11-25T10:05:12.000Z)",
+      "expected_causes": [
+        "node_issue"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-node_issue"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R18",
+      "split": "dev",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-order-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · ts-order-service-7c9f-x2k Evicted 2회 (처음 2026-11-25T10:05:12.000Z) · 재시작 20분간 2회 · ts-order-service-7c9f-m4n BackOff 2회 (처음 2026-11-25T10:05:12.000Z) · p99_ms 240ms → 1180ms, 20분간 우상향",
+      "expected_causes": [
+        "node_issue"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-node_issue"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R19",
+      "split": "test",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "new",
+      "service": "ts-train-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · ts-train-service-6b2-p9q Preempting 3회 (처음 2026-11-25T10:05:12.000Z) · ts-train-service-6b2-p9q Evicted 3회 (처음 2026-11-25T10:05:12.000Z)",
+      "expected_causes": [
+        "node_issue"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-node_issue"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R20",
+      "split": "test",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-seat-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · 10분 안 SLO 위반 예측 (확률 0.81) · ts-seat-service-77c-k2m NodeNotReady 1회 (처음 2026-11-25T10:05:12.000Z) · 재시작 20분간 3회 · mem_mib 600MiB → 640MiB, 20분간 우상향",
+      "expected_causes": [
+        "node_issue"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-node_issue"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R21",
+      "split": "dev",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-travel-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · rps 200rps → 1900rps, 20분간 우상향 · T0712 \"rate limit exceeded client=203.0.113.7 <*>\" 10분 950회 (평소 4회)",
+      "expected_causes": [
+        "abnormal_traffic"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-abnormal_traffic"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R22",
+      "split": "dev",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-order-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · 지연 1h 소진율 15.2배 (경계 14.4) · rps 150rps → 1400rps, 20분간 우상향 · T0710 \"429 Too Many Requests from 198.51.100.23 <*>\" 10분 600회 (평소 0회) · cpu_cores 1코어 → 2코어, 20분간 우상향",
+      "expected_causes": [
+        "abnormal_traffic"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-abnormal_traffic"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R23",
+      "split": "test",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "new",
+      "service": "ts-user-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · rps 100rps → 1300rps, 20분간 우상향 · T0712 \"rate limit exceeded client=192.0.2.44 <*>\" 10분 1200회 (평소 2회)",
+      "expected_causes": [
+        "abnormal_traffic"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-abnormal_traffic"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R24",
+      "split": "test",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-auth-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · rps 120rps → 1600rps, 20분간 우상향 · T0715 \"too many login attempts from 203.0.113.9 <*>\" 10분 800회 (평소 3회) · p99_ms 240ms → 1180ms, 20분간 우상향 · cpu_cores 1코어 → 2코어, 20분간 우상향",
+      "expected_causes": [
+        "abnormal_traffic"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-abnormal_traffic"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R25",
+      "split": "dev",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-auth-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · ts-auth-service 이미지 v2.3.1 → v2.4.0 롤아웃 (장애 4분 전) · T0901 \"NullPointerException at AuthController.login <*>\" 10분 85회 (평소 0회)",
+      "expected_causes": [
+        "deploy_regression"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-deploy_regression"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R26",
+      "split": "dev",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-travel-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · p99_ms 240ms → 1180ms, 20분간 우상향 · T0905 \"NoSuchMethodError: TripService.query <*>\" 10분 40회 (평소 0회) · ts-travel-service 이미지 v1.8.0 → v1.9.0 롤아웃 (장애 6분 전) · T0057 \"Read timed out <*>\" 5분 6회 (평소 1회)",
+      "expected_causes": [
+        "deploy_regression"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-deploy_regression"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R27",
+      "split": "test",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-order-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · ts-order-service 이미지 v1.2.0 → v1.3.0 롤아웃 (장애 3분 전) · T0902 \"IllegalStateException in OrderService.create <*>\" 10분 70회 (평소 0회)",
+      "expected_causes": [
+        "deploy_regression"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-deploy_regression"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R28",
+      "split": "test",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "new",
+      "service": "ts-contacts-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · T0903 \"ClassCastException in ContactsController <*>\" 10분 55회 (평소 0회) · ts-contacts-service 이미지 v0.9.2 → v1.0.0 롤아웃 (장애 5분 전) · 재시작 20분간 1회 · p99_ms 240ms → 1180ms, 20분간 우상향",
+      "expected_causes": [
+        "deploy_regression"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-deploy_regression"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R29",
+      "split": "dev",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-seat-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · T0120 \"Failed to bind properties under 'spring.datasource.url' <*>\" 5분 12회 (평소 0회) · ts-seat-service-77c-k2m BackOff 5회 (처음 2026-11-25T10:05:12.000Z)",
+      "expected_causes": [
+        "config_error"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-config_error"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R30",
+      "split": "dev",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-order-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · T0121 \"APPLICATION FAILED TO START <*>\" 5분 8회 (평소 0회) · ts-order-service-7c9f-x2k BackOff 4회 (처음 2026-11-25T10:05:12.000Z) · 재시작 20분간 4회 · T0057 \"Read timed out <*>\" 5분 5회 (평소 1회)",
+      "expected_causes": [
+        "config_error"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-config_error"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R31",
+      "split": "test",
+      "category": "rca_clean",
+      "lang": "rca",
+      "service_relation": "new",
+      "service": "ts-news-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · T0122 \"Error creating bean with name 'dataSource': invalid value for property url\" 5분 9회 (평소 0회) · ts-news-service-1a2-b3c CrashLoopBackOff 3회 (처음 2026-11-25T10:05:12.000Z)",
+      "expected_causes": [
+        "config_error"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-config_error"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R32",
+      "split": "test",
+      "category": "rca_mixed",
+      "lang": "rca",
+      "service_relation": "other",
+      "service": "ts-payment-service",
+      "query": "가용성 1h 소진율 18.0배 (경계 14.4) · T0123 \"Missing property: payment.gateway.key <*>\" 5분 15회 (평소 0회) · 재시작 20분간 3회 · ts-payment-service-8e1-f4g BackOff 3회 (처음 2026-11-25T10:05:12.000Z) · mem_mib 410MiB → 450MiB, 20분간 우상향",
+      "expected_causes": [
+        "config_error"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-config_error"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R33",
+      "split": "dev",
+      "category": "scenario",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-order-service",
+      "query": "OutOfMemory 경고 증가 (전조 패턴) · T0042 \"Connection pool exhausted <*>\" 10분 52회 (평소 3회) · T0311 \"OOMKilled container <*>\" 10분 1회 (평소 0회) · ts-order-service-7c9f-x2k BackOff 3회 (처음 2026-11-03T05:18:42.000Z) · ts-order-service -> ts-payment-service p95 latency 증가 (고정 Mock 샘플)",
+      "expected_causes": [
+        "memory_leak"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R34",
+      "split": "dev",
+      "category": "scenario",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-order-service",
+      "query": "OutOfMemory 경고 증가 (전조 패턴) · 10분 안 SLO 위반 예측 (확률 0.78) · mem_mib 412MiB → 810MiB, 20분간 우상향 · T0042 \"Connection pool exhausted <*>\" 10분 52회 (평소 3회) · T0311 \"OOMKilled container <*>\" 10분 1회 (평소 0회) · ts-order-service-7c9f-x2k BackOff 3회 (처음 2026-11-03T05:18:42.000Z) · ts-order-service -> ts-payment-service p95 latency 증가 (고정 Mock 샘플)",
+      "expected_causes": [
+        "memory_leak"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R35",
+      "split": "dev",
+      "category": "integ_1125",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-auth-service",
+      "query": "p99_ms 437ms → 746ms, 20분간 우상향 · p99_ms 469ms → 747ms, 20분간 우상향 · p99_ms 248ms → 747ms, 20분간 우상향 · p99_ms 450ms → 976ms, 20분간 우상향 · p99_ms 474ms → 994ms, 20분간 우상향 · p99_ms 248ms → 997ms, 20분간 우상향 · p99_ms 435ms → 997ms, 20분간 우상향 · cpu_cores 0코어 → 0코어, 20분간 우상향 · p99_ms 248ms → 2275ms, 20분간 우상향 · 지연 1h 소진율 14.65배 (경계 14.4) · cpu_cores 0코어 → 0코어, 20분간 우상향 · p99_ms 248ms → 2406ms, 20분간 우상향",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R36",
+      "split": "dev",
+      "category": "integ_1125",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-route-service",
+      "query": "ts-basic-service -> ts-route-service p95 145.218ms (baseline 10ms, 14.52배) · ts-gateway-service -> ts-route-service p95 321.837ms (baseline 14.4194ms, 22.32배) · cpu_cores 0코어 → 0코어, 20분간 우상향 · p99_ms 25ms → 740ms, 20분간 우상향 · rps 3rps → 5rps, 20분간 우상향",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R37",
+      "split": "dev",
+      "category": "integ_1125",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-route-service",
+      "query": "p99_ms 25ms → 4940ms, 20분간 우상향 · p99_ms 25ms → 5312ms, 20분간 우상향 · p99_ms 25ms → 4933ms, 20분간 우상향 · p99_ms 25ms → 7357ms, 20분간 우상향 · 지연 1h 소진율 14.43배 (경계 14.4) · p99_ms 25ms → 7372ms, 20분간 우상향 · T0072 \"at <*>\" 23분 13회 (평소 0회) · T0070 \"[otel.javaagent <TIME>:<NUM> +<NUM>] [OkHttp http://otel-collector-opentelemetry\" 23분 1회 (평소 0회) · T0071 \"java.io.InterruptedIOException: timeout\" 23분 1회 (평소 0회) · T0073 \"Caused by: java.io.IOException: Canceled\" 23분 1회 (평소 0회) · T0074 \"... <NUM> more\" 23분 1회 (평소 0회) · ts-gateway-service -> ts-route-service p95 321.837ms (baseline 14.4194ms, 22.32배) · ts-basic-service -> ts-route-service p95 145.218ms (baseline 10ms, 14.52배)",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R38",
+      "split": "dev",
+      "category": "integ_1125",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-route-service",
+      "query": "p99_ms 2456ms → 10000ms, 20분간 우상향 · T0072 \"at <*>\" 20분 162회 (평소 0회) · T0074 \"... <NUM> more\" 20분 12회 (평소 0회) · T0070 \"[otel.javaagent <TIME>:<NUM> +<NUM>] [OkHttp http://otel-collector-opentelemetry\" 20분 11회 (평소 0회) · T0071 \"java.io.InterruptedIOException: timeout\" 20분 11회 (평소 0회) · T0073 \"Caused by: <*> <*>\" 20분 11회 (평소 0회)",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    }
+  ]
+}

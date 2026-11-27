@@ -2,19 +2,21 @@
  "split": "test",
  "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
  "weights": {
-  "case_similarity": 8.0,
+  "evidence": 9.0,
+  "service": 3.5,
+  "case_similarity": 4.0,
   "case_min": 0.5,
-  "keyword": 1.0,
-  "cause_boost": 0.15,
+  "keyword": 0.5,
+  "evidence_boost": 0.5,
   "action_boost": 0.2,
   "runbook_min": 0.45
  },
  "cases": {
   "structured": {
    "top1": {
-    "hit": 13,
+    "hit": 14,
     "total": 16,
-    "rate": 0.8125
+    "rate": 0.875
    },
    "recall3": {
     "hit": 15,
@@ -24,9 +26,9 @@
   },
   "hybrid": {
    "top1": {
-    "hit": 13,
+    "hit": 14,
     "total": 16,
-    "rate": 0.8125
+    "rate": 0.875
    },
    "recall3": {
     "hit": 15,
@@ -42,12 +44,30 @@
     "total": 16,
     "rate": 0.5
    },
-   "recall3": {
-    "hit": 13,
+   "recall2": {
+    "hit": 11,
     "total": 16,
-    "rate": 0.8125
+    "rate": 0.6875
    },
-   "mrr": 0.6792,
+   "mrr": 0.5938,
+   "action1": {
+    "hit": 4,
+    "total": 4,
+    "rate": 1.0
+   }
+  },
+  "hybrid_no_ev": {
+   "recall1": {
+    "hit": 9,
+    "total": 16,
+    "rate": 0.5625
+   },
+   "recall2": {
+    "hit": 11,
+    "total": 16,
+    "rate": 0.6875
+   },
+   "mrr": 0.625,
    "action1": {
     "hit": 4,
     "total": 4,
@@ -56,16 +76,16 @@
   },
   "hybrid": {
    "recall1": {
-    "hit": 13,
+    "hit": 12,
     "total": 16,
-    "rate": 0.8125
+    "rate": 0.75
    },
-   "recall3": {
-    "hit": 16,
+   "recall2": {
+    "hit": 15,
     "total": 16,
-    "rate": 1.0
+    "rate": 0.9375
    },
-   "mrr": 0.9062,
+   "mrr": 0.8438,
    "action1": {
     "hit": 4,
     "total": 4,
@@ -79,8 +99,8 @@
    "hybrid_top1": "4/4 (100%)"
   },
   "other": {
-   "structured_top1": "5/8 (62%)",
-   "hybrid_top1": "5/8 (62%)"
+   "structured_top1": "6/8 (75%)",
+   "hybrid_top1": "6/8 (75%)"
   },
   "same": {
    "structured_top1": "4/4 (100%)",
@@ -96,6 +116,7 @@
    "Q12",
    "Q14",
    "Q16",
+   "Q18",
    "Q20",
    "Q22",
    "Q24",
@@ -104,14 +125,34 @@
    "Q30"
   ],
   "doc_only": [
-   "Q08",
-   "Q18",
    "Q32"
   ],
   "cause_only": [],
-  "neither": []
+  "neither": [
+   "Q08"
+  ]
  },
  "failures": [
+  {
+   "id": "Q02",
+   "query": "java.lang.OutOfMemoryError: Java heap space, GC overhead limit exceeded",
+   "service": "ts-food-service",
+   "relation": "new",
+   "expected_causes": [
+    "memory_leak"
+   ],
+   "case_top3": [
+    "memory_leak",
+    "memory_leak"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-memory_leak"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A3",
+    "RB-CAUSE-memory_leak"
+   ]
+  },
   {
    "id": "Q08",
    "query": "트래픽이 몰릴 때 replica를 늘려도 되는지, 늘리면 생기는 부작용",
@@ -121,61 +162,37 @@
     "resource_shortage"
    ],
    "case_top3": [
+    "abnormal_traffic",
     "memory_leak",
-    "deploy_regression",
-    "abnormal_traffic"
+    "deploy_regression"
    ],
    "expected_doc_ids": [
     "RB-ACTION-A1"
    ],
    "runbook_top3": [
     "RB-CAUSE-resource_shortage",
-    "RB-ACTION-A1",
-    "RB-ACTION-A3"
+    "RB-CAUSE-abnormal_traffic"
    ]
   },
   {
-   "id": "Q10",
-   "query": "NullPointerException in ContactsController.create, first seen right after the v1.3.0 rollout",
-   "service": "ts-contacts-service",
-   "relation": "new",
+   "id": "Q14",
+   "query": "Read timed out while calling ts-inside-payment-service, upstream request timeout",
+   "service": "ts-payment-service",
+   "relation": "same",
    "expected_causes": [
-    "deploy_regression"
+    "downstream_dependency"
    ],
    "case_top3": [
-    "deploy_regression",
-    "deploy_regression",
+    "downstream_dependency",
+    "connection_pool_exhaustion",
     "memory_leak"
    ],
    "expected_doc_ids": [
-    "RB-CAUSE-deploy_regression"
-   ],
-   "runbook_top3": [
-    "RB-ACTION-A12",
-    "RB-CAUSE-deploy_regression",
-    "RB-ACTION-A11"
-   ]
-  },
-  {
-   "id": "Q18",
-   "query": "DB 연결을 기다리는 요청이 쌓이면서 지연이 늘어남",
-   "service": "ts-seat-service",
-   "relation": "other",
-   "expected_causes": [
-    "connection_pool_exhaustion"
-   ],
-   "case_top3": [
-    "config_error",
-    "connection_pool_exhaustion",
-    "connection_pool_exhaustion"
-   ],
-   "expected_doc_ids": [
-    "RB-CAUSE-connection_pool_exhaustion"
+    "RB-CAUSE-downstream_dependency"
    ],
    "runbook_top3": [
     "RB-CAUSE-connection_pool_exhaustion",
-    "RB-CAUSE-resource_shortage",
-    "RB-ACTION-A1"
+    "RB-CAUSE-downstream_dependency"
    ]
   },
   {
@@ -188,16 +205,15 @@
    ],
    "case_top3": [
     "deploy_regression",
-    "deploy_regression",
-    "config_error"
+    "config_error",
+    "deploy_regression"
    ],
    "expected_doc_ids": [
     "RB-CAUSE-config_error"
    ],
    "runbook_top3": [
     "RB-ACTION-A11",
-    "RB-CAUSE-config_error",
-    "RB-CAUSE-deploy_regression"
+    "RB-CAUSE-config_error"
    ]
   }
  ]

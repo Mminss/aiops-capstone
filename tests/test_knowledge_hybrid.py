@@ -12,10 +12,11 @@ from mcp.shared.memory import create_connected_server_and_client_session as Clie
 from knowledge_agent import hybrid
 from knowledge_agent.agent import KnowledgeAgent
 from knowledge_agent.embedding import HashEmbedder, build_embedder
-from knowledge_agent.hybrid import HybridRetriever, build_retriever, query_actions
+from knowledge_agent.hybrid import Candidate, HybridRetriever, build_retriever, document_fit, query_actions
 from knowledge_agent.server import build_server
 from knowledge_agent.store import KnowledgeStore
-from knowledge_agent.vectors import DocIndex
+from knowledge_agent.vectors import DocIndex, Hit
+from knowledge_agent.weights import Weights
 
 MEMORY = "메모리 사용량 우상향 · OOMKilled 재시작 증가"
 
@@ -139,3 +140,42 @@ def test_real_model_first_runbook(store, tmp_path, service, query, doc_id):
 def test_real_model_rollback_question_finds_a11(store, tmp_path):
     card = make_agent(store, tmp_path, build_embedder()).search_cases("ts-order-service", "롤백해도 되는 조건")
     assert "RB-ACTION-A11" in [item["doc_id"] for item in runbooks(card)]
+
+
+# ---------- 런북 증거 종류 적합도 (EV 가점: 보조 랭킹 신호) ----------
+
+def test_document_fit_is_share_of_query_kinds_the_document_covers():
+    assert document_fit({"EV-05", "EV-06"}, ["EV-05", "EV-06", "EV-14", "EV-16"]) == 1.0
+    assert document_fit({"EV-05", "EV-07"}, ["EV-05", "EV-06"]) == 0.5
+    assert document_fit({"EV-08"}, ["EV-05"]) == 0.0
+
+
+def test_document_fit_matches_trace_segment_kinds_to_ev12():
+    """query 는 Trace 구간을 EV-12s(자기) / EV-12d(하위)로 나누고, 런북 머리말은 EV-12 로 적는다."""
+    assert document_fit({"EV-12s"}, ["EV-12", "EV-04"]) == 1.0
+    assert document_fit({"EV-12d", "EV-10"}, ["EV-12", "EV-10", "EV-13"]) == 1.0
+
+
+def test_document_fit_is_zero_when_either_side_is_empty():
+    assert document_fit(set(), ["EV-05"]) == 0.0
+    assert document_fit({"EV-05"}, []) == 0.0
+
+
+def runbook_candidate(doc_id, vector, ev_codes, evidence):
+    hit = Hit(f"{doc_id}#s", doc_id, "runbook_cause", doc_id, "s", "text", vector, [], [], ev_codes, [])
+    return Candidate(hit, keyword=0.0, evidence=evidence)
+
+
+def test_ev_boost_reorders_but_stays_a_side_signal():
+    """EV 가점은 점수에 더해져 순위를 바꾸지만, 벡터 차이가 가점보다 크면 뒤집지 못한다 (보조 신호)."""
+    weights = Weights()
+    near = runbook_candidate("RB-NEAR", 0.70, ["EV-08"], 0.0)
+    fit = runbook_candidate("RB-FIT", 0.60, ["EV-05"], 1.0)
+    assert [h.hit.doc_id for h in HybridRetriever.rank([near, fit], weights, k=2)] == ["RB-FIT", "RB-NEAR"]
+    ranked = HybridRetriever.rank([near, fit], weights, k=2)
+    assert ranked[0].score == pytest.approx(0.60 + weights.evidence_boost)
+    far = runbook_candidate("RB-FAR", 0.10, ["EV-05"], 1.0)
+    strong = runbook_candidate("RB-STRONG", 0.75, [], 0.0)
+    assert HybridRetriever.rank([far, strong], weights, k=1)[0].hit.doc_id == "RB-STRONG"
+    no_ev = HybridRetriever.rank([near, fit], Weights(evidence_boost=0.0), k=2)
+    assert [h.hit.doc_id for h in no_ev] == ["RB-NEAR", "RB-FIT"]
