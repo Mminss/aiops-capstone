@@ -14,42 +14,42 @@
  "cases": {
   "structured": {
    "top1": {
-    "hit": 18,
-    "total": 18,
-    "rate": 1.0
+    "hit": 20,
+    "total": 22,
+    "rate": 0.9091
    },
    "recall3": {
-    "hit": 18,
-    "total": 18,
-    "rate": 1.0
+    "hit": 21,
+    "total": 22,
+    "rate": 0.9545
    }
   },
   "hybrid": {
    "top1": {
-    "hit": 18,
-    "total": 18,
-    "rate": 1.0
+    "hit": 20,
+    "total": 22,
+    "rate": 0.9091
    },
    "recall3": {
-    "hit": 18,
-    "total": 18,
-    "rate": 1.0
+    "hit": 21,
+    "total": 22,
+    "rate": 0.9545
    }
   }
  },
  "runbooks": {
   "vector": {
    "recall1": {
-    "hit": 0,
-    "total": 18,
-    "rate": 0.0
+    "hit": 2,
+    "total": 22,
+    "rate": 0.0909
    },
    "recall3": {
-    "hit": 4,
-    "total": 18,
-    "rate": 0.2222
+    "hit": 8,
+    "total": 22,
+    "rate": 0.3636
    },
-   "mrr": 0.2301,
+   "mrr": 0.3246,
    "action1": {
     "hit": 0,
     "total": 0,
@@ -58,14 +58,14 @@
   },
   "hybrid": {
    "recall1": {
-    "hit": 14,
-    "total": 18,
-    "rate": 0.7778
+    "hit": 17,
+    "total": 22,
+    "rate": 0.7727
    },
    "recall3": {
-    "hit": 16,
-    "total": 18,
-    "rate": 0.8889
+    "hit": 20,
+    "total": 22,
+    "rate": 0.9091
    },
    "mrr": 0.8333,
    "action1": {
@@ -81,8 +81,8 @@
    "hybrid_top1": "7/7 (100%)"
   },
   "same": {
-   "structured_top1": "11/11 (100%)",
-   "hybrid_top1": "11/11 (100%)"
+   "structured_top1": "13/15 (87%)",
+   "hybrid_top1": "13/15 (87%)"
   }
  },
  "cause_vs_doc": {
@@ -102,9 +102,14 @@
    "R25",
    "R26",
    "R33",
-   "R34"
+   "R34",
+   "R35",
+   "R36"
   ],
-  "doc_only": [],
+  "doc_only": [
+   "R37",
+   "R38"
+  ],
   "cause_only": [
    "R29",
    "R30"
@@ -196,6 +201,50 @@
     "RB-ACTION-A1",
     "RB-CAUSE-connection_pool_exhaustion",
     "RB-CAUSE-downstream_dependency"
+   ]
+  },
+  {
+   "id": "R37",
+   "query": "p99_ms 25ms → 4940ms, 20분간 우상향 · p99_ms 25ms → 5312ms, 20분간 우상향 · p99_ms 25ms → 4933ms, 20분간 우상향 · p99_ms 25ms → 7357ms, 20분간 우상향 · 지연 1h 소진율 14.43배 (경계 14.4) · p99_ms 25ms → 7372ms, 20분간 우상향 · T0072 \"at <*>\" 23분 13회 (평소 0회) · T0070 \"[otel.javaagent <TIME>:<NUM> +<NUM>] [OkHttp http://otel-collector-opentelemetry\" 23분 1회 (평소 0회) · T0071 \"java.io.InterruptedIOException: timeout\" 23분 1회 (평소 0회) · T0073 \"Caused by: java.io.IOException: Canceled\" 23분 1회 (평소 0회) · T0074 \"... <NUM> more\" 23분 1회 (평소 0회) · ts-gateway-service -> ts-route-service p95 321.837ms (baseline 14.4194ms, 22.32배) · ts-basic-service -> ts-route-service p95 145.218ms (baseline 10ms, 14.52배)",
+   "service": "ts-route-service",
+   "relation": "same",
+   "expected_causes": [
+    "resource_shortage"
+   ],
+   "case_top3": [
+    "connection_pool_exhaustion",
+    "resource_shortage",
+    "downstream_dependency"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-resource_shortage"
+   ],
+   "runbook_top3": [
+    "RB-CAUSE-resource_shortage",
+    "RB-ACTION-A1",
+    "RB-CAUSE-connection_pool_exhaustion"
+   ]
+  },
+  {
+   "id": "R38",
+   "query": "p99_ms 2456ms → 10000ms, 20분간 우상향 · T0072 \"at <*>\" 20분 162회 (평소 0회) · T0074 \"... <NUM> more\" 20분 12회 (평소 0회) · T0070 \"[otel.javaagent <TIME>:<NUM> +<NUM>] [OkHttp http://otel-collector-opentelemetry\" 20분 11회 (평소 0회) · T0071 \"java.io.InterruptedIOException: timeout\" 20분 11회 (평소 0회) · T0073 \"Caused by: <*> <*>\" 20분 11회 (평소 0회)",
+   "service": "ts-route-service",
+   "relation": "same",
+   "expected_causes": [
+    "resource_shortage"
+   ],
+   "case_top3": [
+    "connection_pool_exhaustion",
+    "connection_pool_exhaustion",
+    "downstream_dependency"
+   ],
+   "expected_doc_ids": [
+    "RB-CAUSE-resource_shortage"
+   ],
+   "runbook_top3": [
+    "RB-ACTION-A1",
+    "RB-CAUSE-connection_pool_exhaustion",
+    "RB-CAUSE-resource_shortage"
    ]
   }
  ]

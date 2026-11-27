@@ -1,5 +1,5 @@
 {
-  "about": "RCA 모양 평가셋: RCA evidence.py 가 만드는 query 그대로(증거 detail 을 ' · ' 로 이어 붙임). 조각 형식은 Log(템플릿 '{id} \"{text}\" N분 M회 (평소 B회)', K8s '{pod} {reason} N회 (처음 t)'), Metric(소진율 · '{metric} a → b, 20분간 우상향' · '재시작 20분간 N회' · SLO 위반 예측), Trace('{caller} -> {callee} p95 …') 코드 기준. 원인 8종 × 4 (dev 2 / test 2, clean 1 · mixed 1 씩). mixed = 다른 원인 증거 1~2 조각 섞임(다수는 정답 원인). R33·R34 = 11/24 로컬 RCA 대본(run_scenario.py)에서 실제로 잡은 query (dev). EV-14(배포) 조각은 아직 내는 에이전트가 없어 형식을 가정했다. test 는 점수 방식을 고칠 때 보지 않는다.",
+  "about": "RCA 모양 평가셋: RCA evidence.py 가 만드는 query 그대로(증거 detail 을 ' · ' 로 이어 붙임). 조각 형식은 Log(템플릿 '{id} \"{text}\" N분 M회 (평소 B회)', K8s '{pod} {reason} N회 (처음 t)'), Metric(소진율 · '{metric} a → b, 20분간 우상향' · '재시작 20분간 N회' · SLO 위반 예측), Trace('{caller} -> {callee} p95 …') 코드 기준. 원인 8종 × 4 (dev 2 / test 2, clean 1 · mixed 1 씩). mixed = 다른 원인 증거 1~2 조각 섞임(다수는 정답 원인). R33·R34 = 11/24 로컬 RCA 대본(run_scenario.py)에서 실제로 잡은 query (dev). EV-14(배포) 조각은 아직 내는 에이전트가 없어 형식을 가정했다. test 는 점수 방식을 고칠 때 보지 않는다. R35~R38 = 11/25 통합 테스트에서 RCA 가 실제로 보낸 query (장애 구간 안의 것만: auth INC-002, route INC-006~008). 주입한 장애는 서비스 자체 지연이라 8종 중 resource_shortage(자기 구간 병목)를 정답으로 둔다. 잡음 조각(OTel 전송 로그 · 스택 줄 · 값이 안 오른 시계열)을 거르는 규칙을 만들 때 보았으므로 dev 다.",
   "questions": [
     {
       "id": "R01",
@@ -542,6 +542,70 @@
       ],
       "expected_doc_ids": [
         "RB-CAUSE-memory_leak"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R35",
+      "split": "dev",
+      "category": "integ_1125",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-auth-service",
+      "query": "p99_ms 437ms → 746ms, 20분간 우상향 · p99_ms 469ms → 747ms, 20분간 우상향 · p99_ms 248ms → 747ms, 20분간 우상향 · p99_ms 450ms → 976ms, 20분간 우상향 · p99_ms 474ms → 994ms, 20분간 우상향 · p99_ms 248ms → 997ms, 20분간 우상향 · p99_ms 435ms → 997ms, 20분간 우상향 · cpu_cores 0코어 → 0코어, 20분간 우상향 · p99_ms 248ms → 2275ms, 20분간 우상향 · 지연 1h 소진율 14.65배 (경계 14.4) · cpu_cores 0코어 → 0코어, 20분간 우상향 · p99_ms 248ms → 2406ms, 20분간 우상향",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R36",
+      "split": "dev",
+      "category": "integ_1125",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-route-service",
+      "query": "ts-basic-service -> ts-route-service p95 145.218ms (baseline 10ms, 14.52배) · ts-gateway-service -> ts-route-service p95 321.837ms (baseline 14.4194ms, 22.32배) · cpu_cores 0코어 → 0코어, 20분간 우상향 · p99_ms 25ms → 740ms, 20분간 우상향 · rps 3rps → 5rps, 20분간 우상향",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R37",
+      "split": "dev",
+      "category": "integ_1125",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-route-service",
+      "query": "p99_ms 25ms → 4940ms, 20분간 우상향 · p99_ms 25ms → 5312ms, 20분간 우상향 · p99_ms 25ms → 4933ms, 20분간 우상향 · p99_ms 25ms → 7357ms, 20분간 우상향 · 지연 1h 소진율 14.43배 (경계 14.4) · p99_ms 25ms → 7372ms, 20분간 우상향 · T0072 \"at <*>\" 23분 13회 (평소 0회) · T0070 \"[otel.javaagent <TIME>:<NUM> +<NUM>] [OkHttp http://otel-collector-opentelemetry\" 23분 1회 (평소 0회) · T0071 \"java.io.InterruptedIOException: timeout\" 23분 1회 (평소 0회) · T0073 \"Caused by: java.io.IOException: Canceled\" 23분 1회 (평소 0회) · T0074 \"... <NUM> more\" 23분 1회 (평소 0회) · ts-gateway-service -> ts-route-service p95 321.837ms (baseline 14.4194ms, 22.32배) · ts-basic-service -> ts-route-service p95 145.218ms (baseline 10ms, 14.52배)",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
+      ],
+      "expected_actions": []
+    },
+    {
+      "id": "R38",
+      "split": "dev",
+      "category": "integ_1125",
+      "lang": "rca",
+      "service_relation": "same",
+      "service": "ts-route-service",
+      "query": "p99_ms 2456ms → 10000ms, 20분간 우상향 · T0072 \"at <*>\" 20분 162회 (평소 0회) · T0074 \"... <NUM> more\" 20분 12회 (평소 0회) · T0070 \"[otel.javaagent <TIME>:<NUM> +<NUM>] [OkHttp http://otel-collector-opentelemetry\" 20분 11회 (평소 0회) · T0071 \"java.io.InterruptedIOException: timeout\" 20분 11회 (평소 0회) · T0073 \"Caused by: <*> <*>\" 20분 11회 (평소 0회)",
+      "expected_causes": [
+        "resource_shortage"
+      ],
+      "expected_doc_ids": [
+        "RB-CAUSE-resource_shortage"
       ],
       "expected_actions": []
     }

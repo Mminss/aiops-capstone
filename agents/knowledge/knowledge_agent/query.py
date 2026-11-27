@@ -56,6 +56,13 @@ EV_PATTERNS: dict[str, re.Pattern] = {
     "EV-18": re.compile(r"특정 (ip|출처|클라이언트|엔드포인트)|client=|from \d{1,3}\.\d{1,3}\.|\bip\b|ip 대역|rate limit"
                         r"|too many|\b429\b|봇|\bbot|크롤|crawl|ddos|트래픽 (집중|폭증)|출처"),
 }
+# 증상이 아닌 조각 (11/25 통합 테스트에서 실제로 받은 query 기준).
+# - OTel 자바 에이전트가 collector 로 트레이스를 보내다 난 로그: "timeout" · "exception" 이 들어 있어 EV-10 · EV-09 로 잘못 읽힌다
+# - 스택 트레이스 줄("at <*>", "... <NUM> more", "Caused by: …"): Log 가 여러 줄 예외를 줄마다 템플릿으로 나눠 따로 온다
+# - 값이 안 오른 시계열("cpu_cores 0코어 → 0코어, 20분간 우상향"): 반올림으로 생긴 조각이라 증가 증거가 아니다
+OTEL_NOISE = re.compile(r"otel\.javaagent|otel-collector|opentelemetry")
+STACK_LINE = re.compile(r'"\s*(?:at\s|\.\.\.\s*(?:<num>|\d+)\s*more|caused by:)')
+TREND = re.compile(r"(\d+(?:\.\d+)?)\s*[^\d\s→]*\s*→\s*(\d+(?:\.\d+)?)\s*[^\d\s,]*\s*,?\s*\d+분간 우상향")
 TRACE_SEGMENT = re.compile(r"(?P<caller>[\w.-]+)\s*->\s*(?P<callee>[\w.-]+)")
 DOWNSTREAM_WORDS = re.compile(r"하위|downstream|dependency|의존|호출 구간|upstream timeout")
 
@@ -83,6 +90,7 @@ class ParsedQuery:
     words: frozenset[str] = frozenset()           # 검색어 (숫자 · 문장 틀 말 뺌)
     fragment_words: tuple[frozenset[str], ...] = ()
     fragment_codes: tuple[frozenset[str], ...] = ()   # 조각마다 증거 코드 (임베딩 가중치에 씀)
+    noise: tuple[str, ...] = ()                   # 증상이 아니라서 뺀 조각 (is_noise)
 
     def share(self, cause: str) -> float:
         return self.causes.get(cause, 0.0)
@@ -117,6 +125,15 @@ def search_words(text: str) -> frozenset[str]:
     text = K8S_NAME.sub(" ", text.lower())
     words = {word for word in TOKEN.findall(text) if len(word) >= 2}
     return frozenset(w for w in words if not any(ch.isdigit() for ch in w) and w not in BOILERPLATE)
+
+
+def is_noise(fragment: str) -> bool:
+    """증상이 아닌 조각인지 (OTEL_NOISE · STACK_LINE · 값이 안 오른 시계열)."""
+    text = fragment.lower()
+    if OTEL_NOISE.search(text) or STACK_LINE.search(text):
+        return True
+    trend = TREND.search(text)
+    return bool(trend) and float(trend.group(2)) <= float(trend.group(1))
 
 
 def fragment_codes(fragment: str, service: str | None) -> set[str]:
@@ -172,11 +189,16 @@ def cause_shares(codes: set[str] | frozenset[str], text: str = "") -> dict[str, 
 
 
 def parse(query: str, service: str | None = None) -> ParsedQuery:
-    parts = fragments(query) or (query,)
+    """조각으로 나누고, 증상이 아닌 조각은 빼고(noise 에 남김), 남은 조각으로 증거 코드 · 원인 비중 · 검색어를 만든다.
+    조각이 전부 잡음이면 원인 비중 · 검색어가 비고, 사례 점수는 서비스 · 버전 · 의미 유사도로만 정해진다."""
+    every = fragments(query) or (query,)
+    noise = tuple(part for part in every if is_noise(part))
+    parts = tuple(part for part in every if part not in noise)
     per_part = tuple(frozenset(fragment_codes(part, service)) for part in parts)
     codes = frozenset().union(*per_part)
+    kept = " · ".join(parts)
     return ParsedQuery(
-        text=query, fragments=parts, ev_codes=codes, causes=cause_shares(codes, query),
-        words=search_words(query), fragment_words=tuple(search_words(part) for part in parts),
-        fragment_codes=per_part,
+        text=query, fragments=parts, ev_codes=codes, causes=cause_shares(codes, kept),
+        words=search_words(kept), fragment_words=tuple(search_words(part) for part in parts),
+        fragment_codes=per_part, noise=noise,
     )

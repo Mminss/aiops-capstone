@@ -46,6 +46,34 @@ def test_trace_segment_splits_self_bottleneck_from_downstream():
     assert "EV-12d" in fragment_codes("payment 호출 구간에서만 하위 서비스가 느림", "ts-order-service")
 
 
+# ---------- 증상이 아닌 조각 (11/25 통합 테스트에서 받은 query) ----------
+
+@pytest.mark.parametrize("fragment", [
+    'T0070 "[otel.javaagent <TIME>:<NUM> +<NUM>] [OkHttp http://otel-collector-opentelemetry" 23분 1회 (평소 0회)',
+    'T0072 "at <*>" 20분 162회 (평소 0회)',
+    'T0074 "... <NUM> more" 20분 12회 (평소 0회)',
+    'T0073 "Caused by: java.io.IOException: Canceled" 23분 1회 (평소 0회)',
+    "cpu_cores 0코어 → 0코어, 20분간 우상향",
+    "mem_mib 810MiB → 412MiB, 20분간 우상향",
+])
+def test_noise_fragments_are_dropped(fragment):
+    parsed = parse(f"{fragment} · p99_ms 25ms → 740ms, 20분간 우상향", "ts-route-service")
+    assert parsed.noise == (fragment,)
+    assert parsed.fragments == ("p99_ms 25ms → 740ms, 20분간 우상향",)
+    assert parsed.ev_codes == {"EV-01"}
+
+
+def test_rising_trend_and_real_exceptions_are_kept():
+    for fragment in ("cpu_cores 1코어 → 2코어, 20분간 우상향", "rps 3rps → 5rps, 20분간 우상향",
+                     'T0901 "NullPointerException at AuthController.login <*>" 10분 85회 (평소 0회)'):
+        assert parse(fragment).noise == ()
+
+
+def test_all_noise_query_gives_no_cause():
+    parsed = parse('cpu_cores 0코어 → 0코어, 20분간 우상향 · T0072 "at <*>" 23분 13회 (평소 0회)')
+    assert parsed.fragments == () and parsed.causes == {} and parsed.words == frozenset()
+
+
 def test_memory_pressure_is_node_not_memory_leak():
     codes = fragment_codes("node-3 MemoryPressure 1회", "ts-order-service")
     assert "EV-08" in codes and "EV-05" not in codes
