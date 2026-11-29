@@ -16,7 +16,7 @@ from aiops_common.rca_client import RcaClient
 
 from .peers import MAX_TRACE_IDS, MetricProbe, TraceChecker, summarize_traces, trace_id_of
 from .source import LogSource, parse_k8s_event
-from .templates import ERROR_LEVELS, TemplateBook, level_of
+from .templates import ERROR_LEVELS, TemplateBook, drop_noise, level_of
 
 log = logging.getLogger(__name__)
 
@@ -134,7 +134,7 @@ class LogAgent:
         rule = self.policy["log_detection"]
         keep = timedelta(minutes=rule["window_min"] + rule["baseline_window_min"] + 1)
         start = self._cursor.get(service, now - keep)
-        lines = await self.source.lines(service, start, now)
+        lines = drop_noise(await self.source.lines(service, start, now))
         for at, line in lines:
             self._add(service, at, line)
         self._cursor[service] = now
@@ -167,13 +167,13 @@ class LogAgent:
                     base.update(c)
             return recent, base, (end - start) / (start - base_start), first_seen
         recent, base, first_seen = Counter(), Counter(), {}
-        for at, line in await self.source.lines(service, start, end):
+        for at, line in drop_noise(await self.source.lines(service, start, end)):
             tid = self.book.add(line)
             recent[tid] += 1
             first_seen.setdefault(tid, at)
             if (lv := level_of(line)) and tid not in self._levels:
                 self._levels[tid] = lv
-        for _, line in await self.source.lines(service, start - bw, start):
+        for _, line in drop_noise(await self.source.lines(service, start - bw, start)):
             base[self.book.add(line)] += 1
         return recent, base, (end - start) / bw, first_seen
 
