@@ -53,7 +53,12 @@ gate.check 는 안에서 kubectl dry-run(subprocess, 최대 15초)을 돌리므�
 LLM 자리 (rca/llm.py, 11/24): 규칙이 결정하고 LLM 은 보조만. ① cause.infer 가 동점 "원인 불명" 이고 후보 2개 이상이면 llm.pick_cause 로
            후보 안에서 하나 (고른 후보 confidence ≥ min_to_act 일 때만 cause 로, cause_reason "LLM 선택: …", incident.llm 기록)
            ② 게이트 뒤(_act·_await_approval) llm.explain 을 create_task 로 뒤에서 → incident.llm cause_reason·action_reason.
-           RCA_LLM_PROVIDER 가 none(기본)이거나 키가 없으면 둘 다 호출 자체가 없다 — 지금 동작과 같다. 실패해도 규칙 결과 그대로.
+              (11/29) 원인은 정해졌는데 조치가 못 나가 사람에게 넘기는 escalated(_escalate_to_human: 미구현만 남음 · L2+ 단계 후보 없음 ·
+              auto 후보 없음·남은 후보 없음)에도 explain — 사람이 볼 장애라 설명이 가장 필요한 자리. cause None 인 escalated·expired 는 안 부른다.
+           ③ 닫힌 뒤 write_report: explain(incident.llm_task)이 아직이면 최대 REPORT_WAIT_EXPLAIN_S 기다린 뒤 llm.report → incident.report.
+              server._finish(검증 카드로 닫힘)와 _escalated_close(escalated_close_s 타이머로 닫힘, cause 있을 때만)가 부른다.
+           재진단으로 run 이 다시 돌면 incident.llm 은 리셋되고 pick_cause 도 다시 — 아직 도는 explain 은 취소(새 실행 것으로 덮는다).
+           RCA_LLM_PROVIDER 가 none(기본)이거나 키가 없으면 전부 호출 자체가 없다 — 지금 동작과 같다. 실패해도 규칙 결과 그대로.
 """
 import asyncio
 import os
@@ -75,6 +80,7 @@ NO_CANDIDATE_LEFT = "승인 거절/시간 초과 — 남은 후보 없음"
 APPROVAL_MODES = ("recommend", "wait")
 APPROVAL_MODE_ENV = "RCA_APPROVAL_MODE"
 _bg: set[asyncio.Task] = set()      # 뒤에서 도는 llm.explain (GC 방지용 참조). 테스트는 gather(*pipeline._bg) 로 기다린다
+REPORT_WAIT_EXPLAIN_S = 20.0        # 보고서 전에 뒤에서 도는 explain 을 기다리는 최대 초 — 넘으면 설명 없이 보고서
 
 
 def approval_settings(pol: dict) -> tuple[str, float]:
@@ -231,17 +237,19 @@ async def _llm_pick(inc: Incident, result: CauseResult, es: EvidenceSet) -> Caus
 
 
 def _explain_later(inc: Incident):
-    """게이트 뒤 llm.explain 을 뒤에서 돌린다 — 파이프라인 시간에 붙이지 않는다. 결과만 inc.llm 에 (cause_reason·action_reason)."""
+    """게이트 뒤(또는 사람에게 넘기는 escalated) llm.explain 을 뒤에서 돌린다 — 파이프라인 시간에 붙이지 않는다.
+    결과만 inc.llm 에 (cause_reason·action_reason). 아직 도는 앞의 explain 이 있으면 취소하고 새 것으로 덮는다 (장애 모양이 바뀌었으니)."""
     if not llm.enabled():
         return
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
+    _cancel_timer(inc, "llm_task")
     task = loop.create_task(_explain(inc))
     _bg.add(task)
     task.add_done_callback(_bg.discard)
-    inc.llm_task = task                  # server._finish 가 보고서 쓰기 전에 이 설명을 기다린다 (REPORT_WAIT_EXPLAIN_S)
+    inc.llm_task = task                  # write_report 가 보고서 쓰기 전에 이 설명을 기다린다 (REPORT_WAIT_EXPLAIN_S)
 
 
 async def _explain(inc: Incident):
@@ -249,6 +257,35 @@ async def _explain(inc: Incident):
     if out:
         inc.llm = {**llm.settings().view(), **(inc.llm or {}), **out}
         say(f"{inc.incident_id} LLM 설명 붙임 (cause_reason·action_reason) — get_incident.llm")
+
+
+async def _wait_explain(inc: Incident):
+    """llm.report 가 cause_reason·action_reason 을 입력에 담도록, 아직 도는 explain(inc.llm_task)을 최대 REPORT_WAIT_EXPLAIN_S 기다린다.
+    타임아웃·실패는 무시하고 보고서로 넘어간다 (shield — explain 은 계속 돌아 나중에 inc.llm 에 붙는다)."""
+    task = inc.llm_task
+    if task is None or task.done():
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(task), REPORT_WAIT_EXPLAIN_S)
+    except TimeoutError:
+        say(f"{inc.incident_id} LLM 설명이 {REPORT_WAIT_EXPLAIN_S:g}초 안에 안 끝남 — 보고서는 설명 없이")
+    except asyncio.CancelledError:
+        if not task.cancelled():        # 부른 쪽 자신이 취소된 것
+            raise
+    except Exception:                   # explain 은 안에서 다 잡지만, 혹시라도 보고서는 막지 않는다
+        pass
+
+
+async def write_report(inc: Incident):
+    """닫힌 뒤 llm.report → inc.report (get_incident 의 report 로만 — store_evaluation payload 에는 넣지 않는다, Knowledge 봉투가 거절할 수 있음).
+    키 없으면 아무것도 안 한다. 뒤에서 도는 explain 이 있으면 먼저 기다린다. server._finish 와 _escalated_close(cause 있을 때)가 부른다."""
+    if not llm.enabled():
+        return
+    await _wait_explain(inc)
+    rep = await llm.report(inc.view())
+    if rep:
+        inc.report = rep
+        say(f"{inc.incident_id} LLM 보고서 붙임 ({len(rep)}자) — get_incident.report")
 
 
 def escalate(inc: Incident, note: str, pol: dict | None = None, now: datetime | None = None) -> Incident:
@@ -260,6 +297,14 @@ def escalate(inc: Incident, note: str, pol: dict | None = None, now: datetime | 
     if close_s is not None:
         elapsed = ((now or datetime.now(timezone.utc)) - inc.last_card_at).total_seconds()
         _start_escalate_timer(inc, float(close_s), float(close_s) - elapsed)
+    return inc
+
+
+def _escalate_to_human(inc: Incident, note: str, pol: dict, now: datetime) -> Incident:
+    """원인은 정해졌는데 조치가 못 나가(미구현만 남음 · 단계 후보 없음 · auto 후보 없음 · 남은 후보 없음) 사람에게 넘기는 escalated.
+    사람이 볼 장애라 원인·조치(왜 없는지) 설명을 뒤에서 붙인다 — 닫힐 때(_escalated_close) 보고서도. cause None 인 escalated 는 여기로 오지 않는다."""
+    escalate(inc, note, pol, now)
+    _explain_later(inc)
     return inc
 
 
@@ -285,6 +330,8 @@ async def _escalated_close(inc: Incident, close_s: float, delay: float):
     if inc.status == "escalated" and inc.is_open:
         inc.close("escalated", inc.note)
         say(f"{inc.incident_id} escalated 닫음 (마지막 카드 뒤 {close_s:g}초 경과): {inc.note}")
+        if inc.cause is not None:        # 사람에게 넘긴 장애(원인 있음)만 보고서 — 원인 없는 escalated 는 쓸 내용이 없다
+            await write_report(inc)
 
 
 def _start_timer(inc: Incident, timeout_s: float):
@@ -373,6 +420,7 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     inc.status, inc.note = "diagnosing", None
     inc.actions, inc.action_plan, inc.gate_decisions = [], [], []
     inc.llm = None
+    _cancel_timer(inc, "llm_task")             # 앞 실행의 설명이 아직 도는 중이면 — 이번 실행 결과에 맞는 설명으로 다시 (덮는다)
 
     es = await evidence.collect(inc, now=now, reuse_s=pol.get("evidence_reuse_s"))
     result = await _llm_pick(inc, cause.infer(es, inc), es)
@@ -394,13 +442,13 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     if not plan.candidates:
         unimplemented = plan.excluded_ids(planner.EXCLUDED_UNIMPLEMENTED)
         if plan.excluded and len(unimplemented) == len(plan.excluded):   # 전부 구현이 없어 제외 — 단계가 올라도 조치가 없으니 L1 이라도 기다리지 않고 사람에게
-            return escalate(inc, f"원인 {result.cause} — 자동 조치 없음(미구현 {', '.join(unimplemented)}), 사람 확인 필요", pol, now)
+            return _escalate_to_human(inc, f"원인 {result.cause} — 자동 조치 없음(미구현 {', '.join(unimplemented)}), 사람 확인 필요", pol, now)
         if inc.level <= WAIT_LEVEL:          # L1 예측 카드인데 이 단계에서 낼 조치가 없음 (카탈로그 levels) — L2 카드를 기다린다
             inc.status, inc.note = "diagnosing", f"조치 가능 단계 대기 — 단계 {inc.level}에서 낼 수 있는 조치 없음 (원인 {result.cause})"
             say(f"{inc.incident_id} diagnosing 유지: {inc.note}")
             _start_diagnosing_timer(inc, pol, now)
             return inc
-        return escalate(inc, f"단계 {inc.level}에서 낼 수 있는 조치 후보 없음", pol, now)
+        return _escalate_to_human(inc, f"단계 {inc.level}에서 낼 수 있는 조치 후보 없음", pol, now)
     inc.status = "planned"
 
     # Deployment 현재 값(replicas·CPU limit·메모리 한도)은 한 바퀴에 kubectl 한 번 — subprocess 라 스레드에서
@@ -436,7 +484,7 @@ async def _gate_from(inc: Incident, ctx: _Ctx, start: int, now: datetime) -> Inc
     note = f"auto 후보 없음 ({summary})" if start == 0 else f"{NO_CANDIDATE_LEFT} ({summary})"
     if start > 0 and inc.note:                               # 승인 뒤 dry-run 실패로 넘어온 경우 그 이유를 남긴다
         note += f" · {inc.note}"
-    return escalate(inc, note, ctx.pol, now)
+    return _escalate_to_human(inc, note, ctx.pol, now)
 
 
 def _pending(kind: str, cand: ActionCandidate, d: GateDecision, now: datetime) -> dict:

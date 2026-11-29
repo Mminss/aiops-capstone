@@ -871,3 +871,43 @@ mock 4개 + `run_scenario.py --inproc`, anthropic claude-sonnet-5-5. 시나리�
 - EV-13 합성 조건 "같은 callee 로 2개 이상 caller" 는 11/26 route 장애 모양(gateway·basic → route)에서 온 값(`evidence.EV13_MIN_CALLERS`). 호출자가 하나뿐인 서비스(leaf 에 가까운)는 EV-13 이 안 나와 0.7 에 머문다 — 실환경 Trace 응답 모양을 더 보고 조정.
 - `evidence_reuse_s` 600 은 relink_s 와 같은 값으로 둔 제안값. 실제 Trace 응답 지연 분포를 보고 조정.
 - 앞 장애 카드는 바로 직전 장애(`previous`) 한 단계만 본다 (앞앞 장애는 안 봄).
+
+## 2026-11-29 (일) — rca/llm 을 fix-integ-1126 위로 rebase + 사람에게 넘기는 escalated 에 설명·보고서 (브랜치 rca/llm)
+
+### 시킨 것
+1. `rca/llm` 5커밋을 `origin/rca/fix-integ-1126` 위로 rebase. rca/llm 은 #31(logline.say) 이전 main 에서 갈라져 #31·#37·#40·#44 와
+   `pipeline.py`·`server.py`·`incidents.py`·`conftest.py`·문서에서 충돌. 기준: 기반 동작은 전부 유지(logline.say·재진단 타이머·last_card_at·previous·expired·
+   strong_prediction·A3 L1·evidence_cache·EV-13·미구현 escalate·planner kind), rca/llm 이 추가한 것만 얹는다. 남은 `print("[rca] …")` 와 llm.py 자체 `say()` 는 `rca.logline.say` 로.
+2. 원인이 정해진 채 escalated 되는 장애(예: "원인 downstream_dependency — 자동 조치 없음(미구현 …), 사람 확인 필요", auto 후보 없음)에도 `_explain_later`,
+   그 장애가 `escalated_close_s` 타이머로 닫힐 때 `llm.report` → `inc.report`. cause None escalated·expired 는 호출 0회. `prompts/report.md` 에 조치 없는 장애 줄.
+3. push 는 하지 않는다 (rebase 라 force push 가 필요 — 확인 뒤 직접).
+
+### rebase 충돌 정리
+| 파일 | 충돌 | 정리 |
+|---|---|---|
+| `pipeline.py` | `escalate` 시그니처(기반 `now=` 추가) 앞에 LLM 함수 블록이 끼어듦 · `evidence.collect(... reuse_s=)` vs `_llm_pick(...)` | 기반 `escalate(inc, note, pol, now)` 그대로 두고 그 위에 `_llm_pick`·`_explain_later`·`_explain` · `es = await evidence.collect(inc, now=now, reuse_s=pol.get("evidence_reuse_s")); result = await _llm_pick(inc, cause.infer(es, inc), es)` |
+| `server.py` | `_finish` 끝 로그 줄(`say` vs `print`) + LLM 보고서 블록 · `__main__` 시작 로그 | 기반 `say` 줄 + 보고서 블록(`say` 로) · `say("MCP 서버 …")` + `say("LLM: …")` |
+| `CLAUDE.md` | pipeline 타이머 줄 vs llm.py 줄 (두 번 — 두 번째는 TIMEOUT 15→30 커밋) | 둘 다 |
+| `DEVLOG.md` | 11/24 LLM 절이 11/23 절 중간에 끼어듦 (두 번 — "11/24 저녁" 절도) | 기반 전체를 두고 11/24 두 절을 11/23 과 11/26 사이에 날짜 순으로 |
+| `incidents.py`·`conftest.py`·`SPEC.md`·`README.md`·`.env.example`·`llm.py` | 자동 병합 | — |
+`print(f"[rca] …", flush=True)` 는 pipeline 3곳·server 3곳(보고서·시작 로그·`_wait_explain` 타임아웃) → `say`. `llm.py` 의 자체 `say()` 삭제, `from rca.logline import say`.
+rebase 뒤 커밋 5개(e8983b4 → 68fde31) 각각 pytest 통과 (282 → 291 → 292). `[rca] ` 접두는 `logline.say` 가 붙이므로 테스트의 부분 문자열 검사는 그대로.
+
+### 추가한 것 (사람에게 넘기는 장애에 설명·보고서)
+| # | 방법 |
+|---|---|
+| explain | `pipeline._escalate_to_human(inc, note, pol, now)` = `escalate` + `_explain_later`. `run()` 의 미구현만 남음·L2+ 단계 후보 없음, `_gate_from` 끝의 auto 후보 없음·남은 후보 없음 세 자리가 이것을 쓴다. cause None 인 `escalate("원인 없음 …")`·`expired`·server 의 "파이프라인 실패" 는 그대로 `escalate` — explain 없음 |
+| report | `_wait_explain`·`REPORT_WAIT_EXPLAIN_S` 를 server → **pipeline** 으로 옮기고 `pipeline.write_report(inc)` (키 없으면 즉시 return · `_wait_explain` · `llm.report` → `inc.report`). `server._finish` 는 `await pipeline.write_report(inc)` 한 줄. `_escalated_close` 가 닫은 뒤 `inc.cause is not None` 이면 `await write_report(inc)` — 타이머 task 안에서 돈다 (서버 코드를 pipeline 이 부를 수 없어 옮긴 것) |
+| 덮기 | `_explain_later` 가 아직 도는 `inc.llm_task` 를 취소하고 새 task 로. `run()` 시작에서도 취소 — 재진단으로 `inc.llm` 이 리셋된 뒤 옛 설명이 늦게 붙지 않게. `_wait_explain` 은 취소된 task 면 그냥 넘어간다 |
+| 프롬프트 | `report.md` 규칙에 "조치가 없는 장애(actions 가 비어 있음)는 '조치와 게이트 판정' 절에 조치가 나가지 않은 이유(note · action_plan 의 제외 사유)를 쓰고, '다음에 할 것'에 사람이 확인할 것을 쓴다" |
+| 테스트 (+4, 296) | `route_incident(2)`(downstream_dependency 0.8, 전부 미구현) + MockTransport → escalated → `features() == ["explain"]`, `llm.cause_reason` 붙음, `escalated_close_s` 0.3 뒤 닫히며 `report` 붙음 — 보고서 입력에 `"status": "escalated"`·`"actions": []`·설명·`closed_at` · cause None escalated(L2) + expired(L1) → `fake.requests == []`, 로그에 llm 없음 · `_explain_later` 두 번 → 앞 task cancelled · 재진단 `run` 이 앞 explain 취소 후 새 explain. 기존 테스트 2곳 `server.REPORT_WAIT_EXPLAIN_S`·`server._wait_explain` → `pipeline.` |
+
+### 결과
+- `pytest` **296 passed** (기반 260 + LLM 32 + 새 4). 줄끝: 작업 트리 CRLF(core.autocrlf), 인덱스 LF (`git ls-files --eol` i/lf) — 바뀐 파일 전부.
+- mock 4개 + `python tests/run_scenario.py --inproc` (provider none): exit 0 — memory_leak 0.95 · A11 추천 + A3 auto · resolved · store_evaluation KN-0032. 로그에 `llm` 줄 0개.
+- push 안 함. `rca/llm-before-rebase` 에 rebase 전 브랜치를 남겨 두었다 (확인 뒤 지우면 됨).
+
+### 남은 것
+- 검증 응답 없음(`_verification_timeout`)으로 escalated 닫히는 경우는 보고서를 안 쓴다 — 조치가 나간 뒤 Metric 이 침묵한 경우라 쓸 가치는 있는데 이번 범위 밖. 필요하면 `inc.close(...)` 뒤 `write_report`.
+- `_gate_from` 의 "남은 후보 없음"(승인 거절·시간 초과 뒤)은 승인 대기 때 explain 을 한 번 불렀고 escalated 에서 또 부른다 — 장애 모양이 바뀌어 설명도 바뀌는 게 맞지만 호출 2회. 비용이 걸리면 이 자리만 뺀다.
+- 실제 키로 downstream_dependency escalated 장애의 보고서를 한 번 받아 보고 "조치와 게이트 판정" 절이 note·제외 사유를 제대로 쓰는지 확인.

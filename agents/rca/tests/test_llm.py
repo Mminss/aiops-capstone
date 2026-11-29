@@ -10,6 +10,7 @@ import pytest
 from rca import clients, llm, pipeline, server
 from tests.cards import log_prediction, metric_prediction
 from tests.test_evidence import NOW, fake_agents, incident
+from tests.test_pipeline import route_incident
 from tests.test_server import _flow, verification_card
 
 PICK = {"cause": "memory_leak", "reason": "EV-05 메모리 우상향에 EV-16 전조 패턴이 겹쳐 누수 쪽이 결정적"}
@@ -365,6 +366,7 @@ def test_report_prompt_limits_length():
     system, _ = llm.load_prompt("report")
     assert "700자 이내" in system.template and "타임라인은 한 줄에 하나" in system.template
     assert llm.MAX_TOKENS["report"] == 2048                                  # 상한은 잘림 방지용으로 그대로
+    assert "조치가 없는 장애(actions 가 비어 있음)" in system.template         # (11/29) 사람에게 넘긴 장애 — 조치가 안 나간 이유·사람이 확인할 것
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openai"])
@@ -412,7 +414,7 @@ def test_report_waits_for_slow_explain(monkeypatch, capsys):
 
 
 def test_report_goes_on_without_explain_after_wait(monkeypatch, capsys):
-    monkeypatch.setattr(server, "REPORT_WAIT_EXPLAIN_S", 0.2)
+    monkeypatch.setattr(pipeline, "REPORT_WAIT_EXPLAIN_S", 0.2)
     fake = llm_on(monkeypatch, delay={"explain": 1.0})
 
     async def then(inc_id):
@@ -438,9 +440,111 @@ def test_wait_explain_without_task_or_done_returns_at_once():
     async def main():
         inc = Incident("INC-x", "s", 1, NOW)
         t0 = time.monotonic()
-        await server._wait_explain(inc)                                      # llm_task None
+        await pipeline._wait_explain(inc)                                      # llm_task None
         inc.llm_task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
         await inc.llm_task
-        await server._wait_explain(inc)                                      # 이미 끝난 task
+        await pipeline._wait_explain(inc)                                      # 이미 끝난 task
         return time.monotonic() - t0
     assert asyncio.run(main()) < 0.5
+
+
+# ---- (11/29) 사람에게 넘기는 escalated(원인 있음)에도 설명을 붙이고, escalated_close_s 로 닫힐 때 보고서를 쓴다 ----
+def test_escalated_with_cause_gets_explain_then_report_on_close(monkeypatch, capsys):
+    """downstream_dependency 0.8 → 조치 전부 미구현 → escalated. 사람이 볼 장애라 explain → llm.cause_reason, 타이머로 닫힐 때 report."""
+    fake = llm_on(monkeypatch)
+    quiet_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.3})
+
+    async def main():
+        inc = await pipeline.run(route_incident(2), now=NOW)
+        assert inc.status == "escalated" and inc.is_open and inc.actions == [] and inc.cause == "downstream_dependency"
+        timer = inc.escalate_timer
+        while pipeline._bg:
+            await asyncio.gather(*list(pipeline._bg))
+        assert fake.features() == ["explain"] and inc.llm["cause_reason"] == EXPLAIN["cause_reason"] and inc.report is None
+        await timer                                                          # 마지막 카드 + 0.3초 → 닫힘 → 보고서
+        return inc
+
+    inc = asyncio.run(main())
+    assert inc.closed_at is not None and inc.status == "escalated"
+    assert inc.note == "원인 downstream_dependency — 자동 조치 없음(미구현 A15, A17, A16), 사람 확인 필요"
+    assert inc.report == REPORT and fake.features() == ["explain", "report"]
+    user = fake.requests[1][1]["messages"][0]["content"]                     # 보고서 입력은 닫힌 뒤의 incident_view + 설명
+    assert '"status": "escalated"' in user and '"actions": []' in user and '"closed_at": "' in user
+    assert EXPLAIN["cause_reason"] in user and "미구현 A15, A17, A16" in user
+    out = capsys.readouterr().out
+    assert "escalated: 원인 downstream_dependency" in out and "LLM 설명 붙임" in out and "LLM 보고서 붙임" in out
+    assert inc.view()["llm"]["action_reason"] == EXPLAIN["action_reason"] and inc.view()["report"] == REPORT
+
+
+def test_escalated_without_cause_and_expired_make_no_llm_calls(monkeypatch, capsys):
+    """원인이 없는 escalated(L2 원인 없음)와 expired(L1 diagnosing 만료)는 설명·보고서를 쓰지 않는다 — 쓸 내용이 없고 호출 비용만 든다."""
+    fake = llm_on(monkeypatch)
+    quiet_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.1, "diagnosing_close_s": 0.1})
+    ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
+
+    async def main():
+        a = await pipeline.run(incident(metric_prediction(evidence=ev17_only)), now=NOW)      # L2 원인 없음 → escalated
+        assert a.status == "escalated" and a.cause is None and a.llm_task is None
+        b = incident(metric_prediction(evidence=ev17_only))
+        b.level = 1
+        await pipeline.run(b, now=NOW)                                                        # L1 원인 불명 → diagnosing → expired
+        assert b.status == "diagnosing" and b.cause is None
+        timers = (a.escalate_timer, b.diagnosing_timer)                   # 둘 다 0.1초 뒤 — 끝나면 필드가 None 이 되니 먼저 잡아둔다
+        await asyncio.gather(*timers)
+        return a, b
+
+    a, b = asyncio.run(main())
+    assert a.closed_at is not None and a.status == "escalated" and b.status == "expired"
+    assert fake.requests == [] and pipeline._bg == set()
+    assert a.llm is None and a.report is None and b.llm is None and b.report is None
+    assert "llm" not in capsys.readouterr().out.lower()
+
+
+def test_explain_later_replaces_running_explain(monkeypatch):
+    """explain 이 아직 도는데 다시 부르면(재진단·승인 뒤 escalated) 앞 것은 취소되고 새 것이 llm_task — 보고서는 새 것을 기다린다."""
+    from rca.incidents import Incident
+    fake = llm_on(monkeypatch, delay={"explain": 0.5})
+
+    async def main():
+        inc = Incident("INC-x", "s", 2, NOW)
+        inc.cause = "memory_leak"
+        pipeline._explain_later(inc)
+        first = inc.llm_task
+        await asyncio.sleep(0.05)
+        pipeline._explain_later(inc)
+        second = inc.llm_task
+        assert first is not second
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await second
+        return inc
+
+    inc = asyncio.run(main())
+    assert inc.llm["cause_reason"] == EXPLAIN["cause_reason"] and len(fake.requests) == 2 and pipeline._bg == set()
+
+
+def test_rerun_cancels_previous_explain(monkeypatch):
+    """재진단으로 run 이 다시 돌면 inc.llm 이 리셋되고 앞 실행의 explain 은 취소된다 — 옛 설명이 새 결과 위에 덮이지 않게."""
+    fake = llm_on(monkeypatch, delay={"explain": 0.5})
+    quiet_agents(monkeypatch)
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 600})
+
+    async def main():
+        inc = await pipeline.run(route_incident(2), now=NOW)
+        first = inc.llm_task
+        await asyncio.sleep(0.05)
+        await pipeline.run(inc, now=NOW)                                     # 재진단 — 앞 explain 취소, 새 explain
+        assert first.cancelled() or first.cancelling() and inc.llm_task is not first
+        while pipeline._bg:
+            await asyncio.gather(*list(pipeline._bg), return_exceptions=True)
+        pipeline._cancel_timer(inc, "escalate_timer")
+        return inc, first
+
+    inc, first = asyncio.run(main())
+    assert first.cancelled() and inc.llm["cause_reason"] == EXPLAIN["cause_reason"]
+    assert fake.features() == ["explain", "explain"] and inc.status == "escalated"

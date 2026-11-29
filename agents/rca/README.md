@@ -36,7 +36,8 @@ pytest                               # 서버 없이 도구 함수 직접 검증
 | `RCA_LLM_TIMEOUT_S` | `30` | LLM 호출 하나의 타임아웃 (초) |
 
 LLM 은 규칙의 보조만 한다 (SPEC 10절): 규칙이 동점으로 못 가른 원인 후보 **안에서** 하나 고르기(`cause_reason: "LLM 선택: …"`) · 게이트 뒤 원인·조치 설명(뒤에서,
-`get_incident.llm`) · 닫힌 뒤 markdown 보고서(`get_incident.report`). 실패·타임아웃이면 규칙 결과 그대로. 새 라이브러리 없이 httpx 로 직접 부르고 프롬프트는 `rca/prompts/*.md`.
+`get_incident.llm`) · 닫힌 뒤 markdown 보고서(`get_incident.report`). 원인은 있는데 조치가 못 나가 사람에게 넘기는 escalated 에도 설명을 붙이고 닫힐 때 보고서를 쓴다
+(원인 없는 escalated·expired 는 호출 없음). 실패·타임아웃이면 규칙 결과 그대로. 새 라이브러리 없이 httpx 로 직접 부르고 프롬프트는 `rca/prompts/*.md`.
 
 ## 상대 에이전트 mock 4개
 
