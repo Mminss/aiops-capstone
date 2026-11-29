@@ -28,6 +28,37 @@ _MASKS = [
 _SPRING = re.compile(r"^\S+[ T]\S+\s+[A-Z]+\s+\d+\s+---\s+\[[^\]]*\]\s+(\S+)\s*:\s?(.*)$")
 
 
+# 증상이 아닌 줄. 11/26 INC-004: route 지연 때 OTel 자바 에이전트가 collector 로 span 을 보내다 실패한 로그
+# ("[otel.javaagent …] … Failed to export" 뒤 "java.io.InterruptedIOException: timeout") 가 EV-10(타임아웃)으로 세져
+# downstream_dependency 근거가 됐고, 그 스택 줄("at <*>" 91회, "Caused by:", "... N more")도 줄마다 따로 템플릿이 됐다.
+_OTEL = re.compile(r"otel\.javaagent|otel-collector|io\.opentelemetry", re.IGNORECASE)
+_FRAME = re.compile(r"^\s*(?:at\s+\S|\.\.\.\s*\d+\s+more\b)")      # 스택 프레임: 정보가 없어 늘 버림
+_EXC_TAIL = re.compile(r"^\s*(?:Caused by:|Suppressed:)|^\s*[\w$]+(?:\.[\w$]+)+(?:Exception|Error|Throwable)\b")  # 예외 이어지는 줄
+
+
+def drop_noise(lines: list) -> list:
+    """(시각, 줄) 목록에서 OTel 에이전트 줄 · 그 뒤에 이어진 예외 줄 · 스택 프레임을 뺀다.
+    예외 이어지는 줄(예외 이름 · Caused by)은 예외를 가질 수 있는 마지막 머리 줄(OTel 줄 또는 WARN 이상 줄)이 OTel 일 때만 뺀다
+    — 앱 예외의 원인 줄은 남긴다. 사이에 끼는 INFO·DEBUG 줄(다른 스레드)은 상태를 바꾸지 않는다.
+    ponytail: 예외 주인을 마지막 WARN 이상 머리 줄로 짐작. 파드 여러 개의 예외가 같은 순간에 섞이면 몇 줄 틀릴 수 있음."""
+    out, in_otel = [], False
+    for item in lines:
+        line = item[1]
+        if _FRAME.match(line):
+            continue
+        if _EXC_TAIL.match(line):
+            if not in_otel:
+                out.append(item)
+            continue
+        if _OTEL.search(line):
+            in_otel = True
+            continue
+        if level_of(line) in ("WARN", "ERROR", "FATAL"):
+            in_otel = False
+        out.append(item)
+    return out
+
+
 MAX_TOKENS = 15  # ponytail: 앞 15토큰만 본다. 뒤에 붙는 객체 덤프(Response(...), [..])는 길이가 매번 달라 템플릿이 쪼개짐. 의미가 뒤에 있는 로그가 보이면 늘리기
 
 

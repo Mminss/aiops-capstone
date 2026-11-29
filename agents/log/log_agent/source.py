@@ -51,7 +51,7 @@ class LokiLogSource:
             if len(page) < self.limit:
                 break
             s = max(ts for ts, _ in page) + 1
-        out.sort()
+        out.sort(key=lambda x: x[0])  # 시각만으로 (안정 정렬): 같은 시각이면 Loki 순서 그대로 — 예외 머리 줄과 이어지는 줄 순서를 지킨다
         return [(datetime.fromtimestamp(ts / 1e9, timezone.utc), line) for ts, line in out]
 
 

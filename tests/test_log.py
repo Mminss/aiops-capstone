@@ -8,7 +8,7 @@ from aiops_common.envelope import IdGen, to_iso
 from log_agent.agent import FixedLogPredictor, LogAgent
 from log_agent.server import build_server
 from log_agent.source import FakeLogSource
-from log_agent.templates import TemplateBook, level_of
+from log_agent.templates import TemplateBook, drop_noise, level_of
 from mcp.shared.memory import create_connected_server_and_client_session as Client
 from conftest import T0
 
@@ -302,3 +302,38 @@ async def test_query_tools_answer_from_memory_after_ingest(rca, clock):
     assert CountingSource.calls == 0
     old = await agent.get_evidence(SVC, None, to_iso(T0 - timedelta(minutes=200)), to_iso(T0 - timedelta(minutes=190)))
     assert CountingSource.calls == 2 and old["evidence"] == []        # 안 모은 구간은 Loki 로
+
+
+# 11/26 INC-004 실제 줄 모양 (route 지연 때 OTel 자바 에이전트의 span 전송 실패)
+OTEL_BLOCK = [
+    "[otel.javaagent 2026-11-26 12:30:01:123 +0000] [OkHttp http://otel-collector-opentelemetry-collector:4318/...] "
+    "WARN io.opentelemetry.exporter.internal.http.HttpExporter - Failed to export spans. Full error message: timeout",
+    "java.io.InterruptedIOException: timeout",
+    "	at okhttp3.internal.connection.RealCall.timeoutExit(RealCall.kt:398)",
+    "Caused by: java.net.SocketException: Socket closed",
+    "	... 3 more",
+]
+APP_ERR = [
+    "2026-11-26 12:30:02.001 ERROR 1 --- [nio-8080-exec-1] c.x.RouteServiceImpl : Read timed out calling ts-station-service",
+    "org.springframework.web.client.ResourceAccessException: I/O error",
+    "	at org.springframework.web.client.RestTemplate.doExecute(RestTemplate.java:785)",
+    "Caused by: java.net.SocketTimeoutException: Read timed out",
+]
+
+
+def test_drop_noise_removes_otel_block_and_stack_frames_but_keeps_app_exception():
+    lines = [(T0 + timedelta(seconds=i), line) for i, line in enumerate(OTEL_BLOCK + APP_ERR)]
+    kept = [line for _, line in drop_noise(lines)]
+    assert kept == [APP_ERR[0], APP_ERR[1], APP_ERR[3]]     # OTel 5줄 · 앱 스택 프레임 1줄 빠짐, 앱 예외 원인 줄은 남음
+
+
+async def test_otel_timeout_is_not_evidence(source, rca, clock):
+    for m in range(10):
+        for i, line in enumerate(OTEL_BLOCK):
+            source.add(SVC, T0 - timedelta(minutes=10 - m, seconds=-i), line)
+    agent = LogAgent(source, rca, ids=IdGen("log"), book=TemplateBook(), clock=clock)
+    await agent.ingest(SVC)
+    texts = [tc.text for tc in agent.window_counts(SVC, T0)]
+    assert not any("timeout" in t.lower() or "at <*>" in t for t in texts)
+    res = await agent.get_evidence(SVC, None, to_iso(T0 - timedelta(minutes=15)), to_iso(T0))
+    assert not any(e["ev_code"] == "EV-10" for e in res["evidence"])
