@@ -8,6 +8,12 @@
   `environment_observation`, `action`, `knowledge_record`
 - `search_cases`: 서비스·증상·버전·설정 버전 기반 조건 검색, EV-15 최대 3건. 선택 인자 `ev_codes`(증거 코드 목록, 예 `["EV-05", "EV-17"]`)를 주면
   query 글에서 증거 종류를 짐작하지 않고 그 코드를 쓴다. 안 주면 지금처럼 글에서 알아본다. EV-12는 글의 Trace 조각에서 구간(자기 EV-12s / 하위 EV-12d)을 찾고, 못 찾으면 하위로 본다
+- `search_cases` 응답의 사례 `detail`은 "유사 사례 INC-x: 증상 → 원인 → 조치 → 결과" 한 줄이다 (증상은 80자까지). `data`와 evidence id(`kn-ev-N`)는 그대로다.
+- `search_cases` 응답 `context.brief`: RCA LLM 입력용 정리본 (`brief.py`, 11/29 RCA와 합의). 출처 라벨 `[사례1]` · `[런북1]`,
+  결론(원인 · 조치 · 결과 · 검증 상태)이 같은 사례는 한 줄로 합침, validated 먼저, 토큰 예산 1500 안에서 앞에서부터.
+  `context.sources`는 라벨 → 원본 ID (사례는 evidence id, 런북은 chunk_id). 원인별 건수 같은 집계는 넣지 않는다.
+  **Knowledge는 LLM을 쓰지 않는다**: RCA 호출 제한 5초 안에 LLM 응답(4~7초)이 안 들어가고, 요약을 RCA LLM이 또 읽으면
+  원본에 없는 말을 확인할 수 없고, 공용 서버라 키 보관 문제가 있어서다. 요약은 RCA LLM에서 한 번만 한다 (#45 뒤 RCA가 붙임).
 - `store_evaluation`: RCA 최종 평가 저장, 같은 `incident_id` 재호출 시 정정
 - 공통 봉투 v2, `IdGen`, `evidence`, `make_card` 사용
 
@@ -148,7 +154,7 @@ RCA는 query를 짧은 질문이 아니라 **받은 증거 detail을 ` · `로 �
 4. 의미 검색은 조각마다 임베딩해 평균한다. 통째로 넣으면 모델이 128토큰 근처에서 잘라 뒤쪽 증거를 버린다.
 
 런북 조각은 evidence가 아니라 `context.runbooks`에 넣는다. evidence는 명세대로 EV-15 사례 최대 3건 그대로다.
-런북은 원인 판단 증거가 아니라 참고 문서이기 때문이다. 지금 RCA는 쓰지 않고, Knowledge 설명 생성(9·10단계)의 재료로 쓴다.
+런북은 원인 판단 증거가 아니라 참고 문서이기 때문이다. 지금 RCA는 쓰지 않고, `context.brief` 정리본의 재료로 쓴다.
 
 ```json
 { "context": {
