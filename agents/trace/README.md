@@ -1,7 +1,8 @@
-# Trace Agent — 가상 데이터 기반 EV-12 MVP
+# Trace Agent — Tempo 기반 EV-12 분석·MCP 연동
 
-가상 Span에서 요청 경로와 서비스 간 호출을 복원하고, 구간 지연 Evidence를
-저장·조회하여 로컬 RCA로 전달한다. 실제 운영 Trace 수집은 아직 연결하지 않았다.
+가상 Span과 Tempo 응답에서 요청 경로와 서비스 간 호출을 복원하고, 구간 지연 Evidence를
+저장·조회하여 RCA로 전달한다. Tempo 연속 실행·실시간 밀림 처리와 서비스별 분석 구간은
+[REALTIME_1129.md](REALTIME_1129.md)의 최신 실행 방법과 검증 범위를 참고한다.
 
 ## 현재 구현
 

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 
 from .span import CommonSpan
 from .tempo import EPOCH, MAX_LIMIT, TempoQueryClient, TempoQueryError, _time
-from .topology import build_topology
+from .topology import TraceTopology, build_topology
 
 MAX_WINDOW_S = 10.0
 
@@ -181,6 +181,7 @@ class TempoSpanSnapshot:
     query: str
     trace_ids: tuple[str, ...]
     _spans: tuple[CommonSpan, ...] = field(repr=False)
+    topology: TraceTopology | None = field(default=None, repr=False)
 
     @property
     def status(self):
@@ -214,13 +215,13 @@ async def fetch_tempo_window(
                     raw = await client.get_trace(trace_id)
                     if raw is None:
                         raise TempoDataError("A searched Trace is unavailable; window is incomplete")
-                    return decode_tempo_trace(raw, expected_trace_id=trace_id)
+                    return await asyncio.to_thread(decode_tempo_trace, raw, expected_trace_id=trace_id)
 
             tasks = [asyncio.create_task(fetch(trace_id)) for trace_id in identifiers.values()]
             values = await asyncio.gather(*tasks)
             spans = [span for trace in values for span in trace]
-            build_topology(spans)
-            return TempoSpanSnapshot(start, end, query, tuple(identifiers), tuple(spans))
+            topology = await asyncio.to_thread(build_topology, spans)
+            return TempoSpanSnapshot(start, end, query, tuple(identifiers), tuple(spans), topology)
     except TimeoutError as exc:
         raise TempoQueryError("Tempo window collection exceeded its total deadline") from exc
     finally:

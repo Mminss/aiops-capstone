@@ -98,42 +98,68 @@ class TempoQueryClient:
         if tenant_id is not None:
             self.headers["X-Scope-OrgID"] = tenant_id
         self.transport = transport
+        self._http = None
+
+    async def __aenter__(self):
+        # A live collector owns one connection pool, instead of rebuilding TLS
+        # configuration and TCP connections for every Trace.
+        if self._http is None:
+            self._http = self._new_http()
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.aclose()
+
+    def _new_http(self):
+        return httpx.AsyncClient(
+            base_url=self.base_url, headers=self.headers, timeout=self.timeout_s,
+            transport=self.transport, follow_redirects=False, trust_env=False,
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
+        )
+
+    async def aclose(self):
+        if self._http is not None:
+            http, self._http = self._http, None
+            await http.aclose()
 
     async def _get(self, endpoint, params=None, *, missing_ok=False):
+        if self._http is None:
+            # Preserve standalone/offline calls without leaking a client.
+            async with self._new_http() as http:
+                return await self._request(http, endpoint, params, missing_ok=missing_ok)
+        return await self._request(self._http, endpoint, params, missing_ok=missing_ok)
+
+    async def _request(self, http, endpoint, params=None, *, missing_ok=False):
         attempts = 0
         try:
             async with asyncio.timeout(MAX_TOTAL_S):
-                async with httpx.AsyncClient(
-                    base_url=self.base_url, headers=self.headers, timeout=self.timeout_s,
-                    transport=self.transport, follow_redirects=False, trust_env=False,
-                ) as http:
-                    for attempts in (1, 2):
-                        try:
-                            async with asyncio.timeout(self.timeout_s):
-                                response = await http.get(endpoint, params=params)
-                        except (httpx.TransportError, TimeoutError) as exc:
-                            if attempts == 2:
-                                raise TempoQueryError(
-                                    "Tempo query unavailable after retry", attempts=attempts,
-                                ) from exc
-                            continue
-                        status = response.status_code
-                        if status == 404 and missing_ok:
-                            return None
-                        if (status == 429 or 500 <= status <= 599) and attempts == 1:
-                            continue
-                        if status != 200:
+                for attempts in (1, 2):
+                    try:
+                        async with asyncio.timeout(self.timeout_s):
+                            response = await http.get(endpoint, params=params)
+                    except (httpx.TransportError, TimeoutError) as exc:
+                        if attempts == 2:
                             raise TempoQueryError(
-                                f"Tempo query failed: HTTP {status}",
-                                attempts=attempts, status_code=status,
-                            )
-                        try:
-                            payload = response.json()
-                        except (ValueError, UnicodeError) as exc:
-                            raise TempoQueryError("Tempo returned invalid JSON", attempts=attempts) from exc
-                        if not isinstance(payload, dict):
-                            raise TempoQueryError("Tempo returned a non-object JSON response", attempts=attempts)
-                        return payload
+                                "Tempo query unavailable after retry", attempts=attempts,
+                            ) from exc
+                        continue
+                    status = response.status_code
+                    if status == 404 and missing_ok:
+                        return None
+                    if (status == 429 or 500 <= status <= 599) and attempts == 1:
+                        continue
+                    if status != 200:
+                        raise TempoQueryError(
+                            f"Tempo query failed: HTTP {status}",
+                            attempts=attempts, status_code=status,
+                        )
+                    try:
+                        payload = response.json()
+                    except (ValueError, UnicodeError) as exc:
+                        raise TempoQueryError("Tempo returned invalid JSON", attempts=attempts) from exc
+                    if not isinstance(payload, dict):
+                        raise TempoQueryError("Tempo returned a non-object JSON response", attempts=attempts)
+                    return payload
         except TimeoutError as exc:
             raise TempoQueryError(
                 "Tempo query exceeded total retry deadline", attempts=attempts,
