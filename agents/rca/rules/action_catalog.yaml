@@ -98,13 +98,14 @@ actions:
     execute: "kubectl apply -f deny-<source>.yaml"
     side_effects: ["오탐이면 정상 트래픽까지 차단"]
 
-# 원인 코드 8종 - Knowledge·RCA·평가에서 같은 이름을 쓴다
+# 원인 코드 9종 - Knowledge·RCA·평가에서 같은 이름을 쓴다 (11/29 network_delay 추가 — 조치 없음)
 # main_actions = 원인 규칙표의 "주 조치". 후보 = main_actions ∩ 현재 단계에서 허용된 조치
 causes:
   resource_shortage:        {ko: 서비스 자원 부족,   main_actions: [A1, A2, A4]}
   memory_leak:              {ko: 메모리 누수,        main_actions: [A11, A7, A3]}
   deploy_regression:        {ko: 배포 회귀,          main_actions: [A11, A12, A13]}
   downstream_dependency:    {ko: 하위 의존성 장애,   main_actions: [A15, A17, A16]}
+  network_delay:            {ko: 네트워크 지연,      main_actions: []}
   connection_pool_exhaustion: {ko: 커넥션 풀 고갈,   main_actions: [A1]}
   node_issue:               {ko: 노드 문제,          main_actions: [A8, A9, A10]}
   abnormal_traffic:         {ko: 비정상 트래픽,      main_actions: [A14, A18]}

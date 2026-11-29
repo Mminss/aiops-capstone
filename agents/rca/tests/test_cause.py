@@ -60,8 +60,10 @@ def test_silent_agents_lower_confidence():
 def test_close_top_two_means_unknown():
     # resource_shortage: EV-01+EV-04 필수, EV-12·EV-03 보강 → 0.8
     # downstream_dependency: EV-12+EV-10 필수, EV-13·EV-01 보강 → 0.8 (11/29: EV-01 이 보강에 들어와 사례 없이도 0.8)
+    # (11/29) EV-12 를 구간으로 나눈 뒤로는 둘이 같이 후보가 되려면 자기 구간·하위 구간 EV-12 가 둘 다 있어야 한다. network_delay 는 EV-04 로 반증
     es = evset("EV-01", "EV-12", "EV-04", "EV-03", "EV-10", "EV-13",
-               data={"EV-12": {"caller": SERVICE, "callee": SERVICE}})
+               data={"EV-12": {"caller": "ts-gateway-service", "callee": SERVICE}})
+    es.add("test", "ev-down", "EV-12", "하위 구간 지연", {"caller": SERVICE, "callee": "ts-payment-service"})
     r = cause.infer(es, incident())
     top2 = {c.cause for c in r.candidates[:2]}
     assert top2 == {"resource_shortage", "downstream_dependency"}
@@ -156,9 +158,9 @@ def test_resource_shortage_requires_cpu_saturation():
     rule = RULES["causes"]["resource_shortage"]
     assert rule["required"] == ["EV-01", "EV-04"] and rule["supporting"] == ["EV-12", "EV-03"]
     latency_only = cause.infer(evset("EV-01", "EV-12", data={"EV-12": {"caller": SERVICE, "callee": SERVICE}}), incident())
-    assert latency_only.cause is None and latency_only.candidates == [] and latency_only.reason == "원인 불명"
+    assert latency_only.cause is None and "resource_shortage" not in [c.cause for c in latency_only.candidates]
     assert reasons(latency_only)["resource_shortage"] == "필수 EV-04 없음"
-    assert reasons(latency_only)["downstream_dependency"] == "필수 EV-10 없음"
+    assert reasons(latency_only)["downstream_dependency"] == f"EV-12 가 전부 자기 구간 (callee={SERVICE})"   # (11/29) 자기 구간 지연은 network_delay 쪽
     with_cpu = cause.infer(evset("EV-01", "EV-04", "EV-12", "EV-03", data={"EV-12": {"caller": SERVICE, "callee": SERVICE}}), incident())
     assert with_cpu.cause == "resource_shortage" and with_cpu.confidence == 0.8
     assert sorted(with_cpu.candidates[0].supporting) == ["EV-03", "EV-12"]
@@ -179,3 +181,74 @@ def test_downstream_dependency_reaches_min_to_act_with_ev13_and_ev01():
     assert full.cause == "downstream_dependency" and full.confidence == CONF["min_to_act"] == 0.8
     assert sorted(full.candidates[0].supporting) == ["EV-01", "EV-13"]
     assert "resource_shortage" in reasons(full) and reasons(full)["resource_shortage"] == "필수 EV-04 없음"   # EV-01 만으론 자원 부족 아님
+
+
+# ---- (11/29) network_delay — 자기 구간 EV-12(callee = 장애 서비스) 필수, EV-13·EV-01 보강, EV-04·EV-05 반증. #44 리뷰 합의 ----
+ROUTE = "ts-route-service"
+
+
+def route_incident():
+    return Incident("INC-20261109-002", ROUTE, 2, OPENED)
+
+
+def route_evidence(*extra, callee=ROUTE, ev13=True):
+    """11/26 route 모양(#46 뒤): gateway→route · basic→route EV-12 두 장 + EV-01. EV-10 은 없다. ev13 이면 RCA 가 만드는 EV-13 도."""
+    es = EvidenceSet()
+    for n, caller in enumerate(("ts-gateway-service", "ts-basic-service")):
+        es.add("trace", f"tr-{n}", "EV-12", f"{caller} -> {callee} p95 증가", {"caller": caller, "callee": callee})
+    if ev13:
+        es.add("rca", f"rca-ev13-{callee}", "EV-13", "전파", {"callee": callee, "callers": ["ts-gateway-service", "ts-basic-service"]})
+    for n, code in enumerate(("EV-01",) + extra):
+        es.add("test", f"ev-{n}", code, f"{code} 증거", {})
+    return es
+
+
+def test_network_delay_rule_and_route_shape():
+    rule = RULES["causes"]["network_delay"]
+    assert rule["required"] == ["EV-12"] and rule["supporting"] == ["EV-13", "EV-01"]
+    assert rule["refuting"] == ["EV-04", "EV-05"] and rule["main_actions"] == [] and rule["ev12_segment"] == "self"
+    assert RULES["causes"]["downstream_dependency"]["ev12_segment"] == "downstream"
+    r = cause.infer(route_evidence(), route_incident())
+    assert r.cause == "network_delay" and r.confidence == CONF["min_to_act"] == 0.8
+    assert sorted(r.candidates[0].supporting) == ["EV-01", "EV-13"] and len(r.candidates) == 1
+    assert reasons(r)["downstream_dependency"] == f"EV-12 가 전부 자기 구간 (callee={ROUTE})"
+    assert len(r.rejected) == len(RULES["causes"]) - 1 == 8
+
+
+def test_network_delay_needs_both_supports():
+    one_caller = cause.infer(route_evidence(ev13=False), route_incident())            # EV-13 없음 → 0.7
+    assert one_caller.cause is None and one_caller.reason == "신뢰도 부족" and one_caller.confidence == 0.7
+    assert one_caller.candidates[0].cause == "network_delay"
+
+
+def test_timeout_log_does_not_turn_self_segment_into_downstream():
+    """자기 구간 지연에 EV-10 이 섞여 와도(11/26 의 OTel 잡음 모양) downstream_dependency 가 되지 않는다."""
+    r = cause.infer(route_evidence("EV-10"), route_incident())
+    assert r.cause == "network_delay" and "downstream_dependency" in reasons(r)
+
+
+def test_resource_evidence_refutes_network_delay():
+    cpu = cause.infer(route_evidence("EV-04"), route_incident())
+    assert reasons(cpu)["network_delay"] == "반증 EV-04"
+    assert [c.cause for c in cpu.candidates] == ["resource_shortage"]                 # 자기 CPU 포화면 자원 부족 쪽 (0.7 — EV-03 없어 신뢰도 부족)
+    mem = cause.infer(route_evidence("EV-05", "EV-17"), route_incident())             # 누수로 느려진 서비스 — memory_leak 과 동점이 되지 않는다
+    assert reasons(mem)["network_delay"] == "반증 EV-05"
+    assert [c.cause for c in mem.candidates] == ["memory_leak"]
+
+
+def test_downstream_segment_is_not_network_delay():
+    """callee 가 다른 서비스(또는 없음)면 하위 구간 — network_delay 는 후보가 아니고 downstream_dependency 가 그대로."""
+    inc = Incident("INC-20261109-003", "ts-travel-service", 2, OPENED)
+    r = cause.infer(route_evidence("EV-10"), inc)                                      # travel 장애에서 본 gateway/basic → route 지연
+    assert r.cause == "downstream_dependency" and r.confidence == 0.8
+    assert reasons(r)["network_delay"] == f"EV-12 가 전부 하위 구간 (callee={ROUTE})"
+    bare = cause.infer(evset("EV-12", "EV-01", "EV-13"), incident())                   # callee 없는 EV-12 → 하위 구간으로 본다
+    assert "network_delay" in reasons(bare)
+
+
+def test_ev13_counts_only_for_same_segment():
+    es = route_evidence(ev13=False)
+    es.add("rca", "rca-ev13-other", "EV-13", "다른 callee 전파", {"callee": "ts-payment-service", "callers": ["a", "b"]})
+    r = cause.infer(es, route_incident())
+    assert r.candidates[0].cause == "network_delay" and r.candidates[0].supporting == ["EV-01"]   # 다른 callee 의 EV-13 은 안 센다
+

@@ -21,6 +21,10 @@ CAUSES = {
     "resource_shortage", "memory_leak", "deploy_regression", "downstream_dependency",
     "connection_pool_exhaustion", "node_issue", "abnormal_traffic", "config_error",
 }
+# store_evaluation 이 받는 원인 이름 = CAUSES(런북·평가 질문이 있는 8종) + RCA 에만 있는 원인.
+# network_delay: 11/29 RCA 9번째 원인(#44 리뷰 합의). RCA 는 기각한 원인 이름을 refuted_causes 로 같이 보내므로, 여기 없으면
+# 메모리 누수 같은 다른 장애의 저장까지 거절된다. 런북·평가 질문이 생기면 CAUSES 로 옮긴다.
+REPORTABLE_CAUSES = CAUSES | {"network_delay"}
 INCIDENT_ID = re.compile(r"^INC-\d{8}-\d{3}$")
 FRAGMENT_WORD_CAP = 3        # 사례 단어 겹침은 증거 조각마다 이만큼까지만 센다 (한 조각이 점수를 몰아가지 않게)
 TOTAL_WORD_CAP = 6           # 그리고 전체로도 이만큼까지만 (증거 조각이 많아도 단어 점수가 다른 점수를 압도하지 않게)
@@ -204,7 +208,7 @@ class KnowledgeAgent:
             raise Rejected("invalid_value", "incident_id", "incident_id must match INC-YYYYMMDD-NNN")
         if not payload["service"].strip():
             raise Rejected("invalid_value", "service", "service must not be empty")
-        if payload["cause"] not in CAUSES:
+        if payload["cause"] not in REPORTABLE_CAUSES:
             raise Rejected("invalid_value", "cause", f"unsupported cause: {payload['cause']}")
         check_outcome(payload["outcome"], "outcome")
         opened = check_time(payload["opened_at"], "opened_at")
@@ -213,7 +217,7 @@ class KnowledgeAgent:
         confidence = payload.get("confidence")
         if confidence is not None and not 0 <= confidence <= 1:
             raise Rejected("invalid_value", "confidence", "confidence must be between 0 and 1")
-        unknown = [cause for cause in payload.get("refuted_causes") or [] if cause not in CAUSES]
+        unknown = [cause for cause in payload.get("refuted_causes") or [] if cause not in REPORTABLE_CAUSES]
         if unknown:
             raise Rejected("invalid_value", "refuted_causes", f"unsupported cause: {unknown[0]}")
         for i, action in enumerate(payload.get("actions") or []):

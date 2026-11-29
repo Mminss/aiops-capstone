@@ -1,4 +1,4 @@
-"""조치 후보 순서. 점수표(원인 8 × 단계 5 = 40칸, 칸마다 {action_id: score})에서 그 칸의 조치를 점수순으로 낸다.
+"""조치 후보 순서. 점수표(원인 9 × 단계 5 = 45칸, 칸마다 {action_id: score} — 조치 없는 원인 network_delay 는 빈 칸)에서 그 칸의 조치를 점수순으로 낸다.
 
     p = planner.plan("memory_leak", 2)
     p.candidates             # [ActionCandidate(A11, 1.0), ActionCandidate(A3, 0.6)]  — 점수 높은 순
