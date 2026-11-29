@@ -12,7 +12,9 @@ Knowledge 는 원인을 판단하지 않는다. RCA 는 Knowledge validated 사�
 1. 조각으로 나누고 같은 증거가 반복되면 한 번만 남긴다. 증상이 아닌 조각(잡음)은 뺀다.
 2. 조각마다 증거 종류(EV 코드)를 알아본다. "이 문장은 메모리 추세다"처럼 문장의 종류를 나누는 것이지 원인 판단이 아니다.
    형식은 각 에이전트 코드 기준:
-   Metric "{metric} a → b, 20분간 우상향" · "재시작 20분간 N회" · "가용성/지연 {w} 소진율" · "N분 안 SLO 위반 예측",
+   Metric (metric_agent/agent.py, 11/27 main 기준) "{metric} a → b, 20분간 우상향" · "rps a → b, 60~20분 전 최고 대비 급증" ·
+     "재시작 20분간 N회" · "가용성/지연 {w} 소진율 N배" (Metric 도 EV-02/EV-01 로 보낸다) ·
+     "{metric} N분 안 기준 초과 확률 p" (EV-17. 지표 이름이 있어도 메모리 · 지연으로 세지 않는다),
    Log "{template_id} \"{text}\" N분 M회 (평소 B회)" · K8s "{pod} {reason} N회 (처음 t)",
    Trace "{caller} -> {callee} p95 …" (callee 가 요청 서비스면 자기 구간 EV-12s, 다른 서비스면 하위 구간 EV-12d).
    사람이 쓴 짧은 질문도 같은 표로 나눈다. 과거 사례 증상 문장도 같은 표로 나눠 evidence_overlap 으로 비교한다.
@@ -51,7 +53,7 @@ EV_PATTERNS: dict[str, re.Pattern] = {
     "EV-13": re.compile(r"전파|propagat|연쇄"),
     "EV-14": re.compile(r"배포|롤아웃|rollout|deploy|이미지 v|새 버전|버전 변경|업데이트 직후"),
     "EV-16": re.compile(r"전조"),
-    "EV-17": re.compile(r"slo 위반 예측|위반 예측"),
+    "EV-17": re.compile(r"slo 위반 예측|위반 예측"),   # 사람이 쓴 질문 · 평가셋 표현. Metric 실제 형식은 PREDICTION
     "EV-18": re.compile(r"특정 (ip|출처|클라이언트|엔드포인트)|client=|from \d{1,3}\.\d{1,3}\.|\bip\b|ip 대역|rate limit"
                         r"|too many|\b429\b|봇|\bbot|크롤|crawl|ddos|트래픽 (집중|폭증)|출처"),
 }
@@ -64,6 +66,10 @@ STACK_LINE = re.compile(r'"\s*(?:at\s|\.\.\.\s*(?:<num>|\d+)\s*more|caused by:)'
 TREND = re.compile(r"(\d+(?:\.\d+)?)\s*[^\d\s→]*\s*→\s*(\d+(?:\.\d+)?)\s*[^\d\s,]*\s*,?\s*\d+분간 우상향")
 TRACE_SEGMENT = re.compile(r"(?P<caller>[\w.-]+)\s*->\s*(?P<callee>[\w.-]+)")
 DOWNSTREAM_WORDS = re.compile(r"하위|downstream|dependency|의존|호출 구간|upstream timeout")
+# Metric 예측 증거 "{metric} N분 안 기준 초과 확률 p" (Metric 이 EV-17 로 보냄, #38). 이 조각은 EV-17 하나로만 센다:
+# 지표 이름(mem_mib · p99_ms)이 들어 있어 메모리(EV-05) · 지연(EV-01) 추세로 잘못 세면 안 된다.
+# 같은 카드의 "mem_mib a → b, 상승 중 + 기준 초과 예측"은 Metric 이 EV-05 로 보내므로 여기 걸리지 않는다 ("확률" 없음).
+PREDICTION = re.compile(r"\d+분 안 기준 초과 확률")
 
 
 @dataclass(frozen=True)
@@ -116,6 +122,8 @@ def is_noise(fragment: str) -> bool:
 def fragment_codes(fragment: str, service: str | None) -> set[str]:
     """조각 하나의 증거 코드."""
     text = fragment.lower()
+    if PREDICTION.search(text):
+        return {"EV-17"}
     codes = {code for code, pattern in EV_PATTERNS.items() if pattern.search(text)}
     segment = TRACE_SEGMENT.search(text)
     if segment and segment.group("callee") != segment.group("caller"):
@@ -124,6 +132,16 @@ def fragment_codes(fragment: str, service: str | None) -> set[str]:
     elif DOWNSTREAM_WORDS.search(text):
         codes.add("EV-12d")
     return codes
+
+
+def text_codes(text: str, service: str | None) -> set[str]:
+    """여러 조각이 이어진 글(과거 사례 증상 · 정리 자료)의 증거 코드: 조각마다 나눠 합친다.
+
+    RCA 가 저장한 사례 증상은 query 전체라 예측 조각이 섞여 있다. 글 전체를 한 조각으로 보면
+    예측 조각 하나 때문에 사례 전체가 EV-17 하나로 덮인다. 잡음 조각(is_noise)은 query 와 같게 뺀다.
+    """
+    parts = [part for part in fragments(text) if not is_noise(part)]
+    return set().union(*(fragment_codes(part, service) for part in parts))
 
 
 def evidence_overlap(query_codes: set[str] | frozenset[str], case_codes: set[str] | frozenset[str]) -> float:

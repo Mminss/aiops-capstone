@@ -11,7 +11,7 @@ from typing import Any
 from aiops_common.envelope import IdGen, evidence, make_card, now_utc
 
 from .models import Incident, KnowledgeRecord
-from .query import ParsedQuery, evidence_overlap, fragment_codes, parse
+from .query import ParsedQuery, evidence_overlap, parse, text_codes
 from .store import KnowledgeStore, record_search_text
 from .weights import Weights
 
@@ -79,7 +79,7 @@ class KnowledgeAgent:
         원인은 추측하지 않는다. query 의 사실과 과거 사례의 사실(증상 문장 · 정리 자료)만 비교한다 (query.py 설명).
         점수 = 3 × 단어 겹침 + evidence × 증거 종류 겹침 + service(같은 서비스) + validated 2
                + 버전 1.5 + 설정 버전 0.5 + case_similarity × 의미 유사도
-        증거 종류 겹침: 과거 사례 문장을 query 와 같은 표(query.fragment_codes)로 나눈 증거 종류 중
+        증거 종류 겹침: 과거 사례 문장을 조각마다 query 와 같은 표(query.text_codes)로 나눈 증거 종류 중
           지금 query 에도 있는 비율 (query.evidence_overlap).
         단어 겹침: 조각마다 겹친 단어의 무게(IDF) 합, 조각마다 최대 FRAGMENT_WORD_CAP, 전체 최대 TOTAL_WORD_CAP.
           같은 증거 조각이 반복되면 query.fragments() 가 한 번만 남긴다.
@@ -94,7 +94,7 @@ class KnowledgeAgent:
         for incident, record, text in cases:
             overlap = min(sum(min(sum(idf[word] for word in words if word in text), FRAGMENT_WORD_CAP)
                               for words in query.fragment_words), TOTAL_WORD_CAP)
-            kinds = evidence_overlap(query.ev_codes, fragment_codes(text, incident.service_id))
+            kinds = evidence_overlap(query.ev_codes, text_codes(text, incident.service_id))
             score = overlap * 3 + weights.evidence * kinds
             score += weights.service if incident.service_id == service else 0
             score += 2 if record.validation_status == "validated" else 0
