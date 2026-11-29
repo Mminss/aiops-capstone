@@ -909,25 +909,37 @@ def quiet_agents(monkeypatch):
     monkeypatch.setattr(clients, "acall", acall)
 
 
-def route_incident(level):
-    """ts-route-service: Metric EV-01 + Log EV-10 + Trace EV-12 두 장(gateway→route, basic→route) → EV-13 합성 → downstream_dependency 0.8."""
-    svc = "ts-route-service"
+def segment_incident(level, svc, callee, timeout_log):
+    """Metric EV-01 (+ Log EV-10) + Trace EV-12 두 장(gateway→callee, basic→callee) → RCA 가 EV-13 합성. svc 는 장애가 열린 서비스."""
     ev01 = [{"id": "met-ev-r1", "ev_code": "EV-01", "detail": "p99 1.9s (평소 0.3s)", "data": {"metric": "p99_ms", "value": 1900, "baseline": 300}}]
-    ev10 = [{"id": "log-ev-r1", "ev_code": "EV-10", "detail": "Read timed out 5분 40회", "data": {"template_id": "T0057", "count": 40, "baseline": 1}}]
-    cards = [metric_prediction(msg_id="met-r", service=svc, evidence=ev01), log_detection(msg_id="log-r", service=svc, evidence=ev10)]
+    cards = [metric_prediction(msg_id="met-r", service=svc, evidence=ev01)]
+    if timeout_log:
+        ev10 = [{"id": "log-ev-r1", "ev_code": "EV-10", "detail": "Read timed out 5분 40회", "data": {"template_id": "T0057", "count": 40, "baseline": 1}}]
+        cards.append(log_detection(msg_id="log-r", service=svc, evidence=ev10))
     for n, caller in enumerate(("ts-gateway-service", "ts-basic-service"), 1):
-        ev = {"id": f"tr-ev-r{n}", "ev_code": "EV-12", "detail": f"{caller} -> {svc} p95 latency 증가",
-              "data": {"caller": caller, "callee": svc, "p95_ms": 620}}
+        ev = {"id": f"tr-ev-r{n}", "ev_code": "EV-12", "detail": f"{caller} -> {callee} p95 latency 증가",
+              "data": {"caller": caller, "callee": callee, "p95_ms": 620}}
         cards.append(trace_detection(msg_id=f"tr-r{n}", service=svc, evidence=[ev]))
     inc = incident(*cards)
+    inc.service = svc
     inc.level = level
     return inc
+
+
+def route_incident(level):
+    """11/26 route 모양(#46 뒤, EV-10 없음): ts-route-service 자기 구간 EV-12 두 장 + EV-01 → EV-13 → network_delay 0.8."""
+    return segment_incident(level, "ts-route-service", "ts-route-service", timeout_log=False)
+
+
+def downstream_incident(level):
+    """ts-travel-service 장애에서 본 하위 구간(→ ts-route-service) 지연 + 타임아웃 로그 → downstream_dependency 0.8."""
+    return segment_incident(level, "ts-travel-service", "ts-route-service", timeout_log=True)
 
 
 @pytest.mark.parametrize("level", [1, 2])
 def test_all_candidates_unimplemented_escalates_even_at_level_1(monkeypatch, capsys, level):
     quiet_agents(monkeypatch)
-    inc = run(route_incident(level))
+    inc = run(downstream_incident(level))
     assert inc.cause == "downstream_dependency" and inc.confidence == 0.8 and inc.cause_reason is None
     assert inc.status == "escalated" and inc.is_open and inc.actions == [] and inc.gate_decisions == []
     assert inc.note == "원인 downstream_dependency — 자동 조치 없음(미구현 A15, A17, A16), 사람 확인 필요"
@@ -937,6 +949,20 @@ def test_all_candidates_unimplemented_escalates_even_at_level_1(monkeypatch, cap
     out = capsys.readouterr().out
     assert "EV-13 생성: ts-route-service 로 향하는 2개 호출자" in out and "escalated: 원인 downstream_dependency" in out
     assert "조치 가능 단계 대기" not in out
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_route_self_segment_delay_is_network_delay_and_goes_to_human(monkeypatch, capsys, level):
+    """(11/29) route 에 건 네트워크 지연: 자기 구간 EV-12 → network_delay 0.8. 조치가 정의돼 있지 않아 L1 이라도 바로 사람에게."""
+    quiet_agents(monkeypatch)
+    inc = run(route_incident(level))
+    assert inc.cause == "network_delay" and inc.confidence == 0.8 and inc.cause_reason is None
+    assert inc.status == "escalated" and inc.is_open and inc.actions == [] and inc.gate_decisions == [] and inc.action_plan == []
+    assert inc.note == "원인 network_delay — 자동 조치 없음(정의된 조치 없음), 사람 확인 필요"
+    assert inc.diagnosing_timer is None
+    assert {r["cause"]: r["reason"] for r in inc.refuted_causes}["downstream_dependency"] == "EV-12 가 전부 자기 구간 (callee=ts-route-service)"
+    out = capsys.readouterr().out
+    assert "escalated: 원인 network_delay" in out and "조치 가능 단계 대기" not in out
 
 
 def test_level_excluded_candidate_keeps_waiting_at_level_1(monkeypatch, capsys):
@@ -970,9 +996,9 @@ def test_cached_tool_response_keeps_cause_across_reruns(monkeypatch, capsys):
 
     monkeypatch.setattr(clients, "acall", acall)
     inc = route_incident(2)
-    inc.cards = inc.cards[:3]                                # Trace 카드는 gateway→route 한 장만 — basic→route 는 도구 응답에서
+    inc.cards = inc.cards[:2]                                # Trace 카드는 gateway→route 한 장만 — basic→route 는 도구 응답에서
     run(inc)
-    assert inc.cause == "downstream_dependency" and inc.silent_agents == []
+    assert inc.cause == "network_delay" and inc.silent_agents == []
     asyncio.run(pipeline.run(inc, now=NOW + timedelta(seconds=120)))
-    assert inc.cause == "downstream_dependency" and inc.confidence == 0.8 and inc.silent_agents == []
+    assert inc.cause == "network_delay" and inc.confidence == 0.8 and inc.silent_agents == []
     assert "trace.get_evidence 확인 불가 — 직전 응답(120초 전) 사용" in capsys.readouterr().out

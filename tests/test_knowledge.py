@@ -189,6 +189,16 @@ async def test_store_evaluation_accepts_side_effect_list(agent, store):
         assert session.get(Incident, BASE["incident_id"]).actions[0].side_effect is False
 
 
+def test_store_evaluation_accepts_rca_only_cause_names(agent):
+    """(11/29) RCA 9번째 원인 network_delay — 런북은 아직 없지만 RCA 가 refuted_causes(기각한 원인)로 늘 보내므로 받아야 한다."""
+    from knowledge_agent.agent import CAUSES, REPORTABLE_CAUSES
+    assert "network_delay" in REPORTABLE_CAUSES and "network_delay" not in CAUSES and CAUSES < REPORTABLE_CAUSES
+    saved = agent.store_evaluation({**BASE, "refuted_causes": ["resource_shortage", "network_delay"]})
+    assert saved["knowledge_id"]
+    with pytest.raises(ValueError):
+        agent.store_evaluation({**BASE, "refuted_causes": ["network_delay", "oom"]})
+
+
 async def test_stored_symptom_is_searchable(agent):
     """리뷰 3: RCA가 넘긴 증상 문장으로 저장한 사례가 증상 검색에 걸린다."""
     async with Client(build_server(agent)) as client:
