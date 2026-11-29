@@ -11,7 +11,7 @@ import pytest
 from rca import clients, llm, pipeline, server
 from tests.cards import log_prediction, metric_prediction
 from tests.test_evidence import NOW, fake_agents, incident
-from tests.test_pipeline import route_incident
+from tests.test_pipeline import downstream_incident, route_incident
 from tests.test_server import _flow, verification_card
 
 PICK = {"cause": "memory_leak", "reason": "EV-05 메모리 우상향에 EV-16 전조 패턴이 겹쳐 누수 쪽이 결정적"}
@@ -559,16 +559,20 @@ def test_wait_explain_without_task_or_done_returns_at_once():
 
 
 # ---- (11/29) 사람에게 넘기는 escalated(원인 있음)에도 설명을 붙이고, escalated_close_s 로 닫힐 때 보고서를 쓴다 ----
-def test_escalated_with_cause_gets_explain_then_report_on_close(monkeypatch, capsys):
-    """downstream_dependency 0.8 → 조치 전부 미구현 → escalated. 사람이 볼 장애라 explain → llm.cause_reason, 타이머로 닫힐 때 report."""
+@pytest.mark.parametrize("make, cause_name, why", [
+    (downstream_incident, "downstream_dependency", "미구현 A15, A17, A16"),       # 조치가 전부 미구현
+    (route_incident, "network_delay", "정의된 조치 없음"),                         # (11/29) 조치가 정의되지 않은 원인
+])
+def test_escalated_with_cause_gets_explain_then_report_on_close(monkeypatch, capsys, make, cause_name, why):
+    """원인은 나왔는데 낼 조치가 없어 escalated. 사람이 볼 장애라 explain → llm.cause_reason, 타이머로 닫힐 때 report."""
     fake = llm_on(monkeypatch)
     quiet_agents(monkeypatch)
     real = pipeline.load_policy
     monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.3})
 
     async def main():
-        inc = await pipeline.run(route_incident(2), now=NOW)
-        assert inc.status == "escalated" and inc.is_open and inc.actions == [] and inc.cause == "downstream_dependency"
+        inc = await pipeline.run(make(2), now=NOW)
+        assert inc.status == "escalated" and inc.is_open and inc.actions == [] and inc.cause == cause_name
         timer = inc.escalate_timer
         while pipeline._bg:
             await asyncio.gather(*list(pipeline._bg))
@@ -578,13 +582,13 @@ def test_escalated_with_cause_gets_explain_then_report_on_close(monkeypatch, cap
 
     inc = asyncio.run(main())
     assert inc.closed_at is not None and inc.status == "escalated"
-    assert inc.note == "원인 downstream_dependency — 자동 조치 없음(미구현 A15, A17, A16), 사람 확인 필요"
+    assert inc.note == f"원인 {cause_name} — 자동 조치 없음({why}), 사람 확인 필요"
     assert inc.report == REPORT and fake.features() == ["explain", "report"]
     user = fake.requests[1][1]["messages"][0]["content"]                     # 보고서 입력은 닫힌 뒤의 incident_view + 설명
     assert '"status": "escalated"' in user and '"actions": []' in user and '"closed_at": "' in user
-    assert EXPLAIN["cause_reason"] in user and "미구현 A15, A17, A16" in user
+    assert EXPLAIN["cause_reason"] in user and why in user
     out = capsys.readouterr().out
-    assert "escalated: 원인 downstream_dependency" in out and "LLM 설명 붙임" in out and "LLM 보고서 붙임" in out
+    assert f"escalated: 원인 {cause_name}" in out and "LLM 설명 붙임" in out and "LLM 보고서 붙임" in out
     assert inc.view()["llm"]["action_reason"] == EXPLAIN["action_reason"] and inc.view()["report"] == REPORT
 
 

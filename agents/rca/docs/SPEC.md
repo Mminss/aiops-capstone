@@ -95,6 +95,11 @@ L1 `diagnosing`("원인 불명 — 추가 증거 대기" · "조치 가능 단�
 `source: "rca"`, `id: rca-ev13-<callee>`, detail `ts-route-service 로 향하는 2개 호출자(ts-gateway-service, ts-basic-service)에서 구간 지연 — 전파`, data `{callee, callers, derived_from: "EV-12"}`. caller/callee 없는 EV-12는 세지 않고, 같은 caller가 여러 번이면 하나로 본다.
 `evidence_refs`(store_evaluation)에 `{source: "rca", evidence_id: "rca-ev13-…"}`로 들어간다. `cause_rules.yaml downstream_dependency.supporting`은 `[EV-13, EV-01]` — EV-12 두 장(두 caller) + EV-10 + EV-01이면 0.8(min_to_act), EV-12 한 장이면 0.7.
 
+**EV-12 구간 구분과 network_delay (11/29, #44 리뷰 합의)**: EV-12(구간 지연)는 `data.callee`로 둘로 나눠 본다 — callee가 장애 서비스 자신이면 **자기 구간**(이 서비스로 들어오는 길이 느림), 다른 서비스거나 callee가 없으면 **하위 구간**. Knowledge(#41)의 EV-12s/EV-12d와 같은 기준.
+`cause_rules.yaml`의 `ev12_segment: self | downstream`이 있는 원인은 그 구간의 EV-12·EV-13만 센다. `downstream_dependency`는 downstream(EV-12가 전부 자기 구간이면 제외, 이유 `EV-12 가 전부 자기 구간 (callee=…)`), 9번째 원인 **`network_delay`(네트워크 지연)**는 self —
+필수 `[EV-12]`(자기 구간), 보강 `[EV-13, EV-01]`, 반증 `[EV-04, EV-05]`, `main_actions: []`. route에 건 NetworkChaos delay 모양(gateway→route·basic→route EV-12 두 장 + EV-01, EV-10 없음 — #46)이면 0.6 + 0.1 + 0.1 = 0.8.
+조치가 정의돼 있지 않으므로 단계와 상관없이 `escalated`, note `원인 network_delay — 자동 조치 없음(정의된 조치 없음), 사람 확인 필요`. 조치를 시도하지 않으니 `store_evaluation`은 부르지 않는다. 다만 다른 장애의 `refuted_causes`에 `network_delay` 이름이 들어가므로 Knowledge가 이 이름을 받아야 한다(`knowledge_agent.agent.REPORTABLE_CAUSES`).
+
 **자동 조치가 없는 원인 (11/29)**: 원인은 나왔는데 `main_actions`가 전부 카탈로그에 실행 정의가 없어(`implemented_first` 밖 — downstream_dependency의 A15·A17·A16 등) 제외됐으면 단계와 상관없이(L1 포함) `escalated`,
 note `원인 downstream_dependency — 자동 조치 없음(미구현 A15, A17, A16), 사람 확인 필요`. 단계가 올라도 조치가 생기지 않으므로 L1 "조치 가능 단계 대기"(30분)로 기다리지 않는다. 단계 때문에 제외된 후보(`action_plan[].kind: "level"`)가 하나라도 있으면 기존 동작.
 `cause`·`confidence`·`action_plan`은 그대로 `get_incident`에 남고, `action_plan[]`의 제외 항목에 `kind` (`level` 단계 때문 · `unimplemented` 구현 없음)가 붙는다. `escalated_close_s` 뒤 닫힘(마지막 카드 기준)은 같다.
@@ -203,7 +208,7 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 - burn_rate가 availability·latency 두 벌이면 나쁜 쪽(값이 큰 쪽).
 
 ## 5. 값 목록
-- 원인 코드: `resource_shortage memory_leak deploy_regression downstream_dependency connection_pool_exhaustion node_issue abnormal_traffic config_error`
+- 원인 코드: `resource_shortage memory_leak deploy_regression downstream_dependency connection_pool_exhaustion node_issue abnormal_traffic config_error network_delay` (9종 — network_delay는 11/29 추가, 조치 없음)
 - 1차 액션: `A1` 스케일 아웃 · `A3` 메모리 한도 상향 · `A6` 파드 재시작 · `A7` 롤링 재시작 · `A11` 롤백 · `A12` 배포 중단
 - 검증 outcome: `+1` 성공 · `0` 실패 · `-1` 악화
 

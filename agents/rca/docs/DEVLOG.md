@@ -930,4 +930,25 @@ rebase 뒤 커밋 5개(e8983b4 → 68fde31) 각각 pytest 통과 (282 → 291 �
 
 ### 남은 것
 - LLM 이 계속 실패하는 동안에는 재진단마다 타임아웃(30초)을 기다린다 — 실패를 일정 시간 기억해 건너뛰는 것은 하지 않았다.
+## 2026-11-29 (일, 저녁) — network_delay 원인 추가 · EV-12 자기 구간/하위 구간 구분 (브랜치 rca/network-delay, main 최신 위)
+
+### 왜 — #44 리뷰 · #46
+- 팀장 리뷰(#44): 11/26 route 장애의 Trace EV-12 는 callee 가 ts-route-service, 즉 장애 서비스 자신이다. "route 의 하위 의존성이 느리다"가 아니라 "route 로 들어오는 길이 느리다"는 증거라, downstream_dependency 0.8 로 맞혔다고 세기 어렵다.
+- #46(Log): 그때 EV-10(타임아웃 로그)은 앱 로그가 아니라 OTel 자바 에이전트의 span 전송 실패 로그였다 → Log 에서 거른다. 그러면 route 모양에 EV-10 이 없어 downstream_dependency 는 후보도 못 된다.
+- 합의: route delay(route 에 건 NetworkChaos delay)의 정답 원인은 **network_delay**. 다음 재테스트 평가 기준.
+
+### 고친 방법
+- `cause.py`: `ev12_segments()` — EV-12 를 자기 구간(callee = 장애 서비스)과 하위 구간(다른 서비스 · callee 없음)으로. 규칙의 `ev12_segment` 가 있는 원인은 그 구간의 EV-12·EV-13 만 센다(`_segment_codes`). resource_shortage 의 기존 "하위 구간이면 제외" 도 같은 함수를 쓴다.
+- `cause_rules.yaml`: `network_delay`(ev12_segment self · 필수 [EV-12] · 보강 [EV-13, EV-01] · 반증 [EV-04, EV-05] · main_actions []), `downstream_dependency` 에 ev12_segment downstream.
+  - 반증에 EV-05 를 넣은 이유(팀장 안은 EV-04 만): 메모리 누수로 느려진 서비스가 자기 구간 EV-12 + EV-01 을 같이 내면 memory_leak 0.8 과 network_delay 0.8 이 동점 → "원인 불명" 이 된다.
+- `action_catalog.yaml`: causes 에 network_delay (main_actions 빈 목록). `pipeline.run`: 후보도 제외 항목도 없는 원인은 L1 이라도 바로 escalated — note "원인 network_delay — 자동 조치 없음(정의된 조치 없음), 사람 확인 필요".
+- Knowledge(`knowledge_agent/agent.py`): `REPORTABLE_CAUSES = CAUSES | {"network_delay"}` 를 store_evaluation 의 cause·refuted_causes 검증에 쓴다. RCA 는 기각한 원인 이름을 refuted_causes 로 늘 보내므로, 이게 없으면 메모리 누수 장애의 저장까지 거절된다. CAUSES(런북·평가 질문 8종)는 그대로 — 거기에 넣으면 "원인마다 런북·질문" 테스트 2개가 깨진다.
+
+### 결과
+- RCA pytest 268 (260 → +8). route 모양(EV-12 자기 구간 두 장 + EV-01, EV-10 없음) → network_delay 0.8 → escalated. EV-10 이 섞여도 downstream 이 되지 않음. + EV-04 / + EV-05 → network_delay 제외. travel 장애에서 본 → route 지연 + EV-10 → downstream_dependency 그대로.
+
+### 남은 것
+- network_delay 는 "자원 증거가 없다"는 소거법이다. 호출 쪽 시간(client span)과 서버 쪽 시간(server span)의 차이를 Trace 가 주면 더 확실하다 (2차).
+- 호출자가 하나뿐인 서비스는 EV-13 이 안 나와 0.7(신뢰도 부족)에 머문다 — EV13_MIN_CALLERS 와 같은 한계.
+- Knowledge 런북(causes/network_delay.md)·평가 질문은 Knowledge 담당 판단. 조치가 생기기 전에는 store_evaluation 에 cause 로 가지 않는다.
 

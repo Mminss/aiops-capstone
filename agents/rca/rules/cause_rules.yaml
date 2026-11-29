@@ -53,12 +53,22 @@ causes:
 
   downstream_dependency:
     ko: 하위 의존성 장애
+    ev12_segment: downstream          # 11/29: EV-12·EV-13 은 하위 구간(callee 가 다른 서비스, 또는 callee 없음)만 센다 — 자기 구간이면 network_delay
     required: [EV-12, EV-10]          # 하위 구간 지연 + 타임아웃 로그
     supporting: [EV-13, EV-01]        # 11/29: EV-13 은 Trace 가 안 보내므로 RCA 가 EV-12 를 모아 만든다(evidence.py — 같은 callee 로 향하는 서로 다른 caller 2개 이상).
                                       #        EV-01 추가 — 설계서 원문 supporting [EV-13] 만으론 Knowledge 사례(EV-15)를 받아도 0.7 이 최대라 min_to_act 0.8 에 못 닿았다
     refuting: []
     refuting_notes: ["하위 서비스 지표 정상 [M] — 1차엔 판정 안 함"]
     main_actions: [A15, A17, A16]
+
+  network_delay:
+    ko: 네트워크 지연                 # 11/29 추가 (9번째, #44 리뷰 합의). 이 서비스로 들어오는 구간이 느린데 자원 증거가 없음 — route 에 건 NetworkChaos delay
+    ev12_segment: self                # EV-12·EV-13 은 자기 구간(callee = 장애 서비스)만 센다
+    required: [EV-12]                 # 자기 구간 지연. EV-10(타임아웃 로그)은 필수가 아님 — 지연이 타임아웃까지 안 가고, 가도 호출하는 쪽 로그에 남는다 (#46)
+    supporting: [EV-13, EV-01]        # 서로 다른 호출자 2곳 이상에서 같은 지연(RCA 가 만드는 EV-13) + p99 급증 → 0.6 + 0.1 + 0.1 = 0.8
+    refuting: [EV-04, EV-05]          # CPU 포화면 resource_shortage, 메모리 우상향이면 memory_leak 쪽 (느려진 서비스의 자기 구간 지연과 동점이 되지 않게)
+    refuting_notes: ["소거법이다 — 호출 쪽 시간과 서버 쪽 시간의 차이를 Trace 가 주면 더 확실 (2차)"]
+    main_actions: []                  # 자동 조치 없음 → 원인만 적고 사람에게 (escalated)
 
   connection_pool_exhaustion:
     ko: 커넥션 풀 고갈

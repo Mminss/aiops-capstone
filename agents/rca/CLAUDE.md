@@ -24,7 +24,7 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
   adapters.py    다른 에이전트 응답 읽기 (extra="ignore"). evidence_data()로 data/case/Log 최상위 키 통일
   evidence.py    증거 모으기: 카드 evidence + 도구 6개 (get_burn_rate → log.get_evidence → log.get_k8s_reasons → trace → get_series → search_cases)
   cause.py       원인 규칙 필터 — rules/cause_rules.yaml 만 읽는다
-  planner.py     조치 후보 순서 — 점수표(원인 8 × 단계 5) data/scoreboard.json, 카탈로그 levels·implemented_first 로 제외
+  planner.py     조치 후보 순서 — 점수표(원인 9 × 단계 5) data/scoreboard.json, 카탈로그 levels·implemented_first 로 제외
   gate.py        안전 게이트 5단계 (단계 → 영향 대체 규칙 → dry-run → 반복 제한 → 정책). data/gate_decisions.jsonl
   actuator.py    deployment_snapshot (kubectl get -o json 한 번 → replicas·cpu_limit_cores·memory_limit, 못 읽으면 None → 가정값)
                  dry_run (카탈로그 dry_run 템플릿 또는 execute + --dry-run=server, 없으면 ok None) · execute · rollback (RCA_EXECUTE=1 아니면 거부)
@@ -39,7 +39,7 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
                  실패·타임아웃·키 없음 → None + "llm 확인 불가" 한 줄, 예외는 밖으로 안 나감. incident.llm {provider, model, picked, reason, cause_reason, action_reason}
   prompts/       pick_cause.md explain.md report.md — `## system` · `## user` 절, string.Template ($glossary = cause_rules.yaml ev_codes·causes 한글 설명)
 rules/
-  cause_rules.yaml  원인 8종 required/supporting/refuting + confidence(strong_prediction: EV-17 확률 ≥ 0.7 이면 0.2)   action_catalog.yaml  조치 속성   action_policy.yaml  자동/승인
+  cause_rules.yaml  원인 9종 required/supporting/refuting(+ ev12_segment: EV-12 를 자기 구간/하위 구간으로 — network_delay·downstream_dependency) + confidence(strong_prediction: EV-17 확률 ≥ 0.7 이면 0.2)   action_catalog.yaml  조치 속성   action_policy.yaml  자동/승인
   policy.yaml       α·cooldown·approval(mode·wait_s), 타이머(verification_timeout_s·escalated_close_s·rediagnose_s·diagnosing_close_s·relink_s),
                     점수표 초기값, 게이트 2 대체 규칙 값(impact_check), dry-run <value>(action_params)
 data/            (gitignore) scoreboard.json, score_history.jsonl, gate_decisions.jsonl, rca.log — 테스트는 tmp_path 만 쓴다

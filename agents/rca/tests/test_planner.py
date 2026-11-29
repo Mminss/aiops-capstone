@@ -21,7 +21,8 @@ def test_initial_scores_follow_main_actions_order(p):
     expect = {a: round(init["top"] - init["step"] * i, 4)
               for i, a in enumerate(CATALOG["causes"]["memory_leak"]["main_actions"])}
     assert p.cell("memory_leak", 2) == expect == {"A11": 1.0, "A7": 0.8, "A3": 0.6}
-    assert len(p.board) == len(CATALOG["causes"]) == 8
+    assert len(p.board) == len(CATALOG["causes"]) == 9      # 11/29 network_delay 추가
+    assert p.cell("network_delay", 2) == {} and p.plan("network_delay", 2).candidates == [] == p.plan("network_delay", 2).excluded   # 조치 없는 원인
     assert all(len(levels) == 5 for levels in p.board.values())
     assert p.board_path.exists()                      # 없으면 초기화해서 저장
 

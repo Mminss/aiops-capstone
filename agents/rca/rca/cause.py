@@ -8,6 +8,11 @@
 원인마다 ① refuting 코드가 있으면 제외 ② required가 하나라도 없으면 제외 ③ 원인별 추가 조건
 ④ 남은 후보는 supporting 매칭 수로 신뢰도를 매긴다 — 보강 하나당 per_supporting. 단 confidence.strong_prediction 의 코드(EV-17)는
    그 증거 data.value(예측 확률)가 min_probability 이상이면 weight 로 센다 (여러 장이면 가장 높은 확률 기준, 값이 없거나 숫자가 아니면 per_supporting).
+
+(11/29) EV-12(구간 지연)는 data.callee 로 둘로 나눠 본다 — callee 가 장애 서비스 자신이면 "자기 구간"(이 서비스로 들어오는 길이 느림),
+   다른 서비스거나 callee 가 없으면 "하위 구간"(이 서비스가 부르는 쪽이 느림). Knowledge(#41)의 EV-12s/EV-12d 와 같은 기준.
+   원인 규칙의 ev12_segment: self | downstream 이 있으면 그 원인은 해당 구간의 EV-12 만 센다 (EV-13 도 callee 로 같은 쪽만).
+   network_delay 는 self, downstream_dependency 는 downstream.
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -50,10 +55,40 @@ def _extra_reject(name: str, rule: dict, es: EvidenceSet, incident: Incident) ->
         if times and all(incident.opened_at - t >= lead for t in times):
             return f"배포가 장애 {rule['max_deploy_lead_min']}분 이상 전 (EV-14 deployed_at)"
     if name == "resource_shortage":
-        callees = [i.data.get("callee") for i in es.by_code("EV-12")]
-        if callees and incident.service not in callees:
-            return f"병목이 하위 서비스 구간 (EV-12 callee={callees[0]})"
+        own, down = ev12_segments(es, incident)
+        if down and not own:
+            return f"병목이 하위 서비스 구간 (EV-12 callee={down[0].data.get('callee')})"
     return None
+
+
+def ev12_segments(es: EvidenceSet, incident: Incident) -> tuple[list, list]:
+    """EV-12 를 (자기 구간, 하위 구간) 으로. data.callee 가 장애 서비스면 자기 구간, 다른 서비스거나 없으면 하위 구간."""
+    own, down = [], []
+    for item in es.by_code("EV-12"):
+        (own if item.data.get("callee") == incident.service else down).append(item)
+    return own, down
+
+
+def _segment_codes(rule: dict, codes: set[str], es: EvidenceSet, incident: Incident) -> tuple[set[str], str | None]:
+    """원인 규칙에 ev12_segment(self | downstream)가 있으면 그 구간이 아닌 EV-12·EV-13 은 없는 것으로 본 codes 와,
+    그 때문에 EV-12 가 빠졌을 때의 이유(없으면 None)를 돌려준다. ev12_segment 가 없는 원인은 codes 그대로."""
+    seg = rule.get("ev12_segment")
+    if seg is None:
+        return codes, None
+    own, down = ev12_segments(es, incident)
+    mine, why = (own, "EV-12 가 전부 하위 구간") if seg == "self" else (down, "EV-12 가 전부 자기 구간")
+    out, reason = set(codes), None
+    if not mine and "EV-12" in out:
+        out.discard("EV-12")
+        other = (down if seg == "self" else own)[0].data.get("callee")
+        reason = f"{why} (callee={other})"
+    if "EV-13" in out:                       # EV-13(전파)도 같은 쪽만 — callee 가 없으면(다른 에이전트가 준 것) 그대로 센다
+        def same_side(item) -> bool:
+            callee = item.data.get("callee")
+            return callee is None or (callee == incident.service) == (seg == "self")
+        if not any(same_side(i) for i in es.by_code("EV-13")):
+            out.discard("EV-13")
+    return out, reason
 
 
 def _parse(ts) -> datetime | None:
@@ -85,12 +120,15 @@ def infer(es: EvidenceSet, incident: Incident, rules: dict | None = None) -> Cau
     case_causes = {c.get("cause") for c in es.cases}
     candidates, rejected = [], []
 
+    all_codes = es.codes()
     for name, rule in rules["causes"].items():
+        codes, seg_why = _segment_codes(rule, all_codes, es, incident)     # ev12_segment 가 있는 원인은 그 구간의 EV-12·EV-13 만
         if hit := [c for c in rule["refuting"] if c in codes]:
             rejected.append({"cause": name, "reason": f"반증 {', '.join(hit)}"})
             continue
         if miss := [c for c in rule["required"] if c not in codes]:
-            rejected.append({"cause": name, "reason": f"필수 {', '.join(miss)} 없음"})
+            why = seg_why if seg_why and "EV-12" in miss else f"필수 {', '.join(miss)} 없음"
+            rejected.append({"cause": name, "reason": why})
             continue
         if why := _extra_reject(name, rule, es, incident):
             rejected.append({"cause": name, "reason": why})

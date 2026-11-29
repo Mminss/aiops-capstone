@@ -463,6 +463,8 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     plan = planner.plan(result.cause, inc.level)
     inc.action_plan = [c.view() for c in plan.candidates] + [{**e, "excluded": True} for e in plan.excluded]
     if not plan.candidates:
+        if not plan.excluded:                # 카탈로그 main_actions 가 빈 원인(network_delay) — 낼 조치가 정의돼 있지 않다. 단계가 올라도 같으니 L1 이라도 바로 사람에게
+            return _escalate_to_human(inc, f"원인 {result.cause} — 자동 조치 없음(정의된 조치 없음), 사람 확인 필요", pol, now)
         unimplemented = plan.excluded_ids(planner.EXCLUDED_UNIMPLEMENTED)
         if plan.excluded and len(unimplemented) == len(plan.excluded):   # 전부 구현이 없어 제외 — 단계가 올라도 조치가 없으니 L1 이라도 기다리지 않고 사람에게
             return _escalate_to_human(inc, f"원인 {result.cause} — 자동 조치 없음(미구현 {', '.join(unimplemented)}), 사람 확인 필요", pol, now)
