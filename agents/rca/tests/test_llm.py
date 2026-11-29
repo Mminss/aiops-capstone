@@ -3,6 +3,7 @@ provider none(기본, conftest 가 RCA_LLM_* 를 지움)이면 transport 가 한
 import asyncio
 import json
 import time
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -128,8 +129,8 @@ def run(inc, decision="reject"):
         await pipeline.run(inc, now=NOW)
         while decision and inc.status == "awaiting_approval":
             await pipeline.decide(inc, decision, approver="test", now=NOW)
-        while pipeline._bg:
-            await asyncio.gather(*list(pipeline._bg))
+        while pipeline._bg:                                   # 취소된 explain(새 실행이 덮음)은 예외 없이 넘긴다
+            await asyncio.gather(*list(pipeline._bg), return_exceptions=True)
         return inc
     return asyncio.run(main())
 
@@ -227,11 +228,16 @@ def test_rules_alone_leave_tie_escalated(monkeypatch, capsys):
 
 
 def test_pick_cause_fills_cause_and_llm_record(monkeypatch, capsys):
+    """LLM 이 고른 원인은 cause 로 쓰되 자동 실행은 하지 않는다 (#45 리뷰) — auto 후보 A3 에서 승인 대기."""
     fake = llm_on(monkeypatch)
     quiet_agents(monkeypatch)
-    inc = run(incident(tie_card()))
+    inc = run(incident(tie_card()), decision=None)
     assert inc.cause == "memory_leak" and inc.confidence == 0.8 and inc.cause_reason == f"LLM 선택: {PICK['reason']}"
-    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3"
+    assert inc.status == "awaiting_approval" and inc.actions == []                  # 게이트는 auto 를 줬지만 실행하지 않았다
+    assert [(d["action_id"], d["result"]) for d in inc.gate_decisions] == [("A11", "require_approval"), ("A3", "auto")]
+    pending = inc.pending_approval
+    assert pending["kind"] == "waiting" and pending["action_id"] == "A3" and pending["reason"].startswith(pipeline.LLM_PICK_HOLD)
+    assert "게이트 판정 auto" in pending["reason"]
     assert inc.llm == {"provider": "anthropic", "model": "claude-sonnet-5-5", "picked": "memory_leak", "reason": PICK["reason"],
                        **EXPLAIN}
     assert fake.features() == ["pick_cause", "explain"]
@@ -244,7 +250,95 @@ def test_pick_cause_fills_cause_and_llm_record(monkeypatch, capsys):
     assert '"action_id": "A3"' in body2["messages"][0]["content"]       # explain 은 게이트 뒤 incident_view 를 받는다
     out = capsys.readouterr().out
     assert "LLM 선택: memory_leak" in out and "LLM 설명 붙임" in out
+    assert f"awaiting_approval: A3 @5 policy — {pipeline.LLM_PICK_HOLD}" in out
     assert inc.view()["llm"] == inc.llm and inc.view()["report"] is None
+
+
+def test_llm_picked_cause_runs_only_after_human_approval(monkeypatch, capsys):
+    llm_on(monkeypatch)
+    quiet_agents(monkeypatch)
+    inc = run(incident(tie_card()), decision="approve")
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3" and inc.pending_approval is None
+    entry = next(d for d in inc.gate_decisions if d["action_id"] == "A3")
+    assert entry["result"] == "auto" and entry["approved_by"] == "test"      # 게이트 결과는 그대로, 누가 승인했는지만 붙는다
+    assert "A3 승인 (approver=test)" in capsys.readouterr().out
+
+
+def test_llm_picked_cause_rejected_goes_to_human(monkeypatch):
+    llm_on(monkeypatch)
+    quiet_agents(monkeypatch)
+    inc = run(incident(tie_card()))                                       # 기본 reject
+    assert inc.status == "escalated" and inc.actions == [] and inc.cause == "memory_leak"
+
+
+def test_llm_picked_cause_in_wait_mode_holds_each_candidate(monkeypatch, wait_mode):
+    """wait 모드: 첫 후보 A11(require_approval)은 원래대로 대기, 거절하면 다음 auto 후보 A3 도 LLM 이 고른 원인이라 대기."""
+    llm_on(monkeypatch)
+    quiet_agents(monkeypatch)
+
+    async def main():
+        inc = incident(tie_card())
+        await pipeline.run(inc, now=NOW)
+        first = dict(inc.pending_approval)
+        await pipeline.decide(inc, "reject", approver="test", now=NOW)
+        second = dict(inc.pending_approval)
+        await pipeline.decide(inc, "approve", approver="test", now=NOW)
+        await asyncio.gather(*list(pipeline._bg), return_exceptions=True)
+        return inc, first, second
+    inc, first, second = asyncio.run(main())
+    assert first["action_id"] == "A11" and not first["reason"].startswith(pipeline.LLM_PICK_HOLD)
+    assert second["action_id"] == "A3" and second["reason"].startswith(pipeline.LLM_PICK_HOLD)
+    assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3"
+
+
+# ---- pick_cause 재사용 (#45 리뷰): 후보·증거가 직전과 같으면 재진단에서 다시 부르지 않는다 ----
+def rerun(inc, seconds=120):
+    async def main():
+        await pipeline.run(inc, now=NOW + timedelta(seconds=seconds))
+        await asyncio.gather(*list(pipeline._bg), return_exceptions=True)
+    asyncio.run(main())
+    return inc
+
+
+def test_pick_cause_is_reused_when_candidates_and_evidence_are_same(monkeypatch, capsys):
+    fake = llm_on(monkeypatch)
+    quiet_agents(monkeypatch)
+    inc = run(incident(tie_card()), decision=None)
+    assert "reused" not in inc.llm
+    rerun(inc)
+    assert fake.features().count("pick_cause") == 1                      # 두 번째 run 은 LLM 을 부르지 않았다
+    assert inc.cause == "memory_leak" and inc.llm["picked"] == "memory_leak" and inc.llm["reused"] is True
+    assert inc.status == "awaiting_approval" and inc.pending_approval["action_id"] == "A3"
+    assert "LLM 선택 재사용: memory_leak" in capsys.readouterr().out
+
+
+def test_pick_cause_below_min_to_act_answer_is_also_reused(monkeypatch, capsys):
+    fake = llm_on(monkeypatch)
+    quiet_agents(monkeypatch, down=("trace",))                           # 0.7 동점 — 원인 불명으로 남아 재진단이 반복되는 자리
+    inc = run(incident(tie_card()))
+    rerun(inc)
+    rerun(inc, 240)
+    assert fake.features() == ["pick_cause"] and inc.cause is None and inc.llm is None
+    assert capsys.readouterr().out.count("LLM 선택 재사용") == 2
+
+
+def test_pick_cause_is_asked_again_when_evidence_changes(monkeypatch):
+    fake = llm_on(monkeypatch)
+    quiet_agents(monkeypatch)
+    inc = run(incident(tie_card()), decision=None)
+    extra = incident(log_prediction(msg_id="log-extra", evidence=[
+        {"id": "e9", "ev_code": "EV-10", "detail": "Read timed out 5분 12회", "data": {}}])).cards[0]
+    inc.cards.append(extra)                                              # 새 증거(EV-10) — 동점(0.8·0.8)은 그대로지만 LLM 이 볼 증거가 달라졌다
+    rerun(inc)
+    assert fake.features().count("pick_cause") == 2 and "reused" not in inc.llm and inc.cause == "memory_leak"
+
+
+def test_pick_cause_failure_is_not_cached(monkeypatch):
+    fake = llm_on(monkeypatch, fail=httpx.ReadTimeout("slow"))
+    quiet_agents(monkeypatch)
+    inc = run(incident(tie_card()))
+    rerun(inc)
+    assert len(fake.requests) == 2 and inc.cause is None and inc.llm is None
 
 
 def test_pick_cause_outside_candidates_is_ignored(monkeypatch, capsys):

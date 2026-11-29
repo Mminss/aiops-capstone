@@ -318,7 +318,12 @@ LLM 은 그 결정을 바꾸지 못한다. 하는 일은 세 가지:
 | `report` | 장애가 닫힌 뒤 — 검증 카드로 닫힐 때(`store_evaluation` 다음)와 (11/29) 원인 있는 escalated 가 `escalated_close_s` 타이머로 닫힐 때. 뒤에서 도는 `explain` 이 아직이면 최대 20초 기다려 설명을 입력에 담는다 — 넘으면 설명 없이. 조치가 없는 장애는 '조치와 게이트 판정' 절에 조치가 나가지 않은 이유, '다음에 할 것'에 사람이 확인할 것 | `get_incident` 응답 그대로 | `report`: markdown 전체 700자 이내(절마다 1~3줄) — 요약 / 타임라인 / 원인과 증거 / 조치와 게이트 판정 / 결과 / 다음에 할 것 | `report` null |
 
 - 후보 밖 이름·JSON 아님·빈 응답은 전부 "확인 불가"(None) 로 보고 규칙만으로 간다. 로그 `[rca] llm 확인 불가 (이유)` 한 줄.
-- cause 가 None 인 escalated("원인 없음")와 expired 에는 설명·보고서를 쓰지 않는다 — 쓸 내용이 없고 호출 비용만 든다. 재진단으로 파이프라인이 다시 돌면 `llm` 은 리셋되고 pick_cause 부터 다시.
+- cause 가 None 인 escalated("원인 없음")와 expired 에는 설명·보고서를 쓰지 않는다 — 쓸 내용이 없고 호출 비용만 든다. 재진단으로 파이프라인이 다시 돌면 `llm` 은 리셋된다.
+- **LLM 이 고른 원인은 자동 실행하지 않는다 (11/29, #45 리뷰)**: `pick_cause` 로 cause 가 정해진 실행에서는 게이트가 `auto` 를 줘도 실행하지 않고 그 후보에서 `awaiting_approval`.
+  `pending_approval` 은 `{kind: "waiting", action_id, reason: "LLM 이 고른 원인 — 자동 실행하지 않음 (게이트 판정 auto: …)", expires_at}`, `gate_decisions` 에는 게이트 결과 `auto` 그대로.
+  `approve_action` 으로 승인하면 실행(그 판정에 `approved_by`·`approved_at`), 거절·시간 초과면 다음 후보 — 다음 auto 후보도 같은 이유로 다시 대기, 없으면 escalated. 승인 모드(recommend·wait)와 무관. 규칙만으로 정해진 원인은 그대로 auto 실행.
+- **pick_cause 재사용 (11/29, #45 리뷰)**: 후보(cause·confidence)와 증거(source·ev_code 집합)가 직전에 물었을 때와 같으면 LLM 을 다시 부르지 않고 앞 답을 쓴다 (`[rca] … LLM 선택 재사용`, `llm.reused: true`).
+  원인 불명으로 재진단(`rediagnose_s`)이 반복될 때 매번 최대 타임아웃만큼 파이프라인이 서는 것을 막는다. `min_to_act` 미달이라 안 쓴 답도 재사용. 실패·타임아웃·후보 밖 답은 캐시하지 않고 다음 재진단에서 다시 묻는다.
 - 응답 상한(max_tokens)은 기능별: pick_cause 512 · explain 2048 · report 2048. 상한에 걸려 잘리면(anthropic `stop_reason: max_tokens`, openai `finish_reason: length`)
   `[rca] llm 응답 잘림(max_tokens N) — 길이, 끝 40자` 로그. JSON 기능(pick_cause·explain)은 잘린 응답을 버리고(None), report 는 잘린 채로 쓴다.
 - 설정은 환경변수만: `RCA_LLM_PROVIDER`(anthropic | openai | none, 기본 none) · `RCA_LLM_API_KEY` · `RCA_LLM_MODEL`(기본 anthropic `claude-sonnet-5-5`, openai `gpt-4o-mini`) · `RCA_LLM_TIMEOUT_S`(기본 30).

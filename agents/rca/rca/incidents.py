@@ -34,7 +34,7 @@ class Incident:
     evidence_refs: list[dict] = field(default_factory=list)      # 진단에 쓴 증거 [{source, evidence_id, usage, template_id?}]
     outcome: int | None = None                                   # 검증 카드 context.outcome (+1 성공 · 0 실패 · -1 악화)
     evaluation: dict | None = None                               # knowledge.store_evaluation 응답. None = 아직 안 보냄·확인 불가
-    llm: dict | None = None                                      # LLM 기록 {provider, model, picked?, reason?, cause_reason?, action_reason?}. 키 없으면 None
+    llm: dict | None = None                                      # LLM 기록 {provider, model, picked?, reason?, reused?, cause_reason?, action_reason?}. 키 없으면 None
     report: str | None = None                                    # 닫힌 뒤 llm.report 가 쓴 markdown 보고서. 키 없으면 None
     pipeline_running: bool = False                              # 파이프라인 실행 중이면 또 돌리지 않는다
     rerun: bool = False                                          # 실행 중에 단계가 오르면 끝난 뒤 한 번 더
@@ -54,6 +54,7 @@ class Incident:
     diagnosing_timer: object = field(default=None, repr=False)    # diagnosing 으로 열린 뒤 조치 단계로 못 가면 expired 로 닫는 asyncio.Task (policy diagnosing_close_s)
     approval_ctx: object = field(default=None, repr=False)        # 승인 대기 중 멈춘 파이프라인 자리 (pipeline._Ctx). decide 가 이어 돈다
     llm_task: object = field(default=None, repr=False)            # 뒤에서 도는 llm.explain asyncio.Task — server._finish 가 보고서 전에 기다린다 (view 엔 없음)
+    llm_pick_cache: object = field(default=None, repr=False)      # 직전 llm.pick_cause 답 {key, picked} — 후보·증거가 같으면 재진단에서 다시 부르지 않는다 (view 엔 없음)
 
     def __post_init__(self):
         self.max_level = max(self.max_level, self.level)

@@ -57,7 +57,12 @@ LLM 자리 (rca/llm.py, 11/24): 규칙이 결정하고 LLM 은 보조만. ① ca
               auto 후보 없음·남은 후보 없음)에도 explain — 사람이 볼 장애라 설명이 가장 필요한 자리. cause None 인 escalated·expired 는 안 부른다.
            ③ 닫힌 뒤 write_report: explain(incident.llm_task)이 아직이면 최대 REPORT_WAIT_EXPLAIN_S 기다린 뒤 llm.report → incident.report.
               server._finish(검증 카드로 닫힘)와 _escalated_close(escalated_close_s 타이머로 닫힘, cause 있을 때만)가 부른다.
-           재진단으로 run 이 다시 돌면 incident.llm 은 리셋되고 pick_cause 도 다시 — 아직 도는 explain 은 취소(새 실행 것으로 덮는다).
+           재진단으로 run 이 다시 돌면 incident.llm 은 리셋되고 아직 도는 explain 은 취소(새 실행 것으로 덮는다).
+           (11/29 #45 리뷰) · LLM 이 고른 원인은 자동 실행하지 않는다 — 게이트가 auto 를 줘도 _act 로 가지 않고 그 후보에서 승인 대기
+             (pending_approval reason "LLM 이 고른 원인 — 자동 실행하지 않음 …", gate_decisions 는 게이트 결과 auto 그대로). approve_action 으로 승인하면 실행.
+             규칙만으로 정해진 원인은 그대로 auto 실행.
+           · pick_cause 는 후보(cause·confidence)와 증거(source·ev_code)가 직전에 물었을 때와 같으면 다시 부르지 않고 앞 답을 쓴다
+             (incident.llm_pick_cache, 로그 "LLM 선택 재사용", incident.llm.reused true). 실패·타임아웃은 캐시하지 않는다 — 다음 재진단에서 다시 묻는다.
            RCA_LLM_PROVIDER 가 none(기본)이거나 키가 없으면 전부 호출 자체가 없다 — 지금 동작과 같다. 실패해도 규칙 결과 그대로.
 """
 import asyncio
@@ -109,6 +114,7 @@ class _Ctx:
     now: datetime
     index: int = 0                                   # 승인을 기다리는 후보의 자리 (reject·timeout 이면 index+1 부터)
     chosen: tuple | None = None                      # (cand, GateDecision, target) — 승인을 기다리는 후보
+    held_auto: bool = False                          # 기다리는 후보의 게이트 결과가 auto 인데 LLM 이 고른 원인이라 세운 경우
 
 
 def _last(values) -> float | None:
@@ -221,19 +227,36 @@ async def _llm_pick(inc: Incident, result: CauseResult, es: EvidenceSet) -> Caus
               "missing": [code for code in rules["causes"][c.cause]["supporting"] if code not in c.supporting]}
              for c in result.candidates]
     ev = [{"source": i.source, "ev_code": i.ev_code, "detail": i.detail} for i in es.items]
-    picked = await llm.pick_cause(cands, ev, inc.service)
-    if picked is None:
-        return result
+    # 후보·증거가 직전에 물었을 때와 같으면 다시 부르지 않는다 — 재진단(rediagnose_s)마다 최대 타임아웃만큼 파이프라인이 서는 것을 막는다
+    key = (tuple((c.cause, c.confidence) for c in result.candidates), frozenset((i.source, i.ev_code) for i in es.items))
+    cache = inc.llm_pick_cache
+    reused = isinstance(cache, dict) and cache.get("key") == key
+    if reused:
+        picked = cache["picked"]
+        say(f"{inc.incident_id} LLM 선택 재사용: {picked['cause']} (후보·증거가 직전과 같음 — 호출 없음)")
+    else:
+        picked = await llm.pick_cause(cands, ev, inc.service)
+        if picked is None:                   # 실패·타임아웃·후보 밖 — 캐시하지 않는다 (다음 재진단에서 다시 묻는다)
+            return result
+        inc.llm_pick_cache = {"key": key, "picked": picked}
     chosen = next(c for c in result.candidates if c.cause == picked["cause"])
     min_to_act = rules["confidence"]["min_to_act"]
     if chosen.confidence < min_to_act:
         say(f"{inc.incident_id} LLM 선택 {chosen.cause} 는 신뢰도 {chosen.confidence} < min_to_act {min_to_act} — 쓰지 않음 "
             f"({picked['reason']})")
         return result
-    inc.llm = {**llm.settings().view(), "picked": chosen.cause, "reason": picked["reason"]}
+    inc.llm = {**llm.settings().view(), "picked": chosen.cause, "reason": picked["reason"]} | ({"reused": True} if reused else {})
     say(f"{inc.incident_id} LLM 선택: {chosen.cause} (confidence {chosen.confidence}, 후보 {[c.cause for c in result.candidates]}) "
         f"— {picked['reason']}")
     return replace(result, cause=chosen.cause, confidence=chosen.confidence, reason=f"LLM 선택: {picked['reason']}")
+
+
+LLM_PICK_HOLD = "LLM 이 고른 원인 — 자동 실행하지 않음"
+
+
+def _llm_picked(inc: Incident, result: CauseResult) -> bool:
+    """이번 실행의 원인을 규칙이 아니라 llm.pick_cause 가 골랐는가 (_llm_pick 이 incident.llm.picked 에 남긴다)."""
+    return bool(inc.llm and inc.llm.get("picked") and inc.llm["picked"] == result.cause)
 
 
 def _explain_later(inc: Incident):
@@ -460,8 +483,10 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
 
 async def _gate_from(inc: Incident, ctx: _Ctx, start: int, now: datetime) -> Incident:
     """ctx.candidates[start:] 를 순서대로 게이트에. 첫 auto → 실행. require_approval 은 모드에 따라 —
-    wait: 첫 것에서 승인 대기 / recommend: 추천으로 기록만 하고 계속, auto 가 하나도 없으면 첫 추천 후보로 승인 대기. 둘 다 없으면 escalated."""
+    wait: 첫 것에서 승인 대기 / recommend: 추천으로 기록만 하고 계속, auto 가 하나도 없으면 첫 추천 후보로 승인 대기. 둘 다 없으면 escalated.
+    원인을 LLM 이 골랐으면(_llm_picked) auto 후보도 실행하지 않고 그 후보에서 승인 대기 — 규칙이 결정하고 LLM 은 보조라서."""
     mode, _ = approval_settings(ctx.pol)
+    llm_picked = _llm_picked(inc, ctx.result)
     recommended: tuple | None = None                    # recommend 모드에서 처음 만난 require_approval (i, cand, d, target)
     for i in range(start, len(ctx.candidates)):
         cand = ctx.candidates[i]
@@ -471,6 +496,8 @@ async def _gate_from(inc: Incident, ctx: _Ctx, start: int, now: datetime) -> Inc
         inc.gate_decisions.append(d.view())
         say(f"{inc.incident_id} gate {cand.action_id}: {d.result} @{d.gate} {d.gate_name} — {d.reason}")
         if d.result == "auto":
+            if llm_picked:
+                return _await_approval(inc, ctx, i, cand, d, target, now, held_auto=True)
             return await _act(inc, ctx, cand, d, target, now)
         if d.result == "require_approval":
             if mode == "wait":
@@ -487,8 +514,8 @@ async def _gate_from(inc: Incident, ctx: _Ctx, start: int, now: datetime) -> Inc
     return _escalate_to_human(inc, note, ctx.pol, now)
 
 
-def _pending(kind: str, cand: ActionCandidate, d: GateDecision, now: datetime) -> dict:
-    return {"kind": kind, "action_id": cand.action_id, "gate": d.gate, "reason": d.reason, "requested_at": iso(now),
+def _pending(kind: str, cand: ActionCandidate, d: GateDecision, now: datetime, reason: str | None = None) -> dict:
+    return {"kind": kind, "action_id": cand.action_id, "gate": d.gate, "reason": reason or d.reason, "requested_at": iso(now),
             "cards_since": 0, "last_card_at": None}            # 뒤의 둘은 server 가 카드가 붙을 때마다 올린다
 
 
@@ -499,16 +526,18 @@ def _recommend(inc: Incident, cand: ActionCandidate, d: GateDecision, now: datet
 
 
 def _await_approval(inc: Incident, ctx: _Ctx, index: int, cand: ActionCandidate, d: GateDecision, target: dict,
-                    now: datetime) -> Incident:
-    """require_approval 후보에서 멈춘다: awaiting_approval + pending_approval(kind waiting) + approval.wait_s 타이머 + approvals.jsonl 한 줄."""
+                    now: datetime, held_auto: bool = False) -> Incident:
+    """require_approval 후보에서 멈춘다: awaiting_approval + pending_approval(kind waiting) + approval.wait_s 타이머 + approvals.jsonl 한 줄.
+    held_auto: 게이트는 auto 인데 원인을 LLM 이 골라 세운 경우 — reason 앞에 LLM_PICK_HOLD 를 붙인다 (게이트 판정 기록은 auto 그대로)."""
     _, wait_s = approval_settings(ctx.pol)
-    ctx.index, ctx.chosen = index, (cand, d, target)
+    ctx.index, ctx.chosen, ctx.held_auto = index, (cand, d, target), held_auto
+    reason = f"{LLM_PICK_HOLD} (게이트 판정 auto: {d.reason})" if held_auto else d.reason
     inc.approval_ctx = ctx
     inc.status, inc.note = "awaiting_approval", None
-    inc.pending_approval = _pending("waiting", cand, d, now) | {"expires_at": iso(now + timedelta(seconds=wait_s))}
-    gate.record_approval(inc.incident_id, cand.action_id, "requested", gate=d.gate, reason=d.reason,
+    inc.pending_approval = _pending("waiting", cand, d, now, reason) | {"expires_at": iso(now + timedelta(seconds=wait_s))}
+    gate.record_approval(inc.incident_id, cand.action_id, "requested", gate=d.gate, reason=reason,
                          expires_at=inc.pending_approval["expires_at"], now=now)
-    say(f"{inc.incident_id} awaiting_approval: {cand.action_id} @{d.gate} {d.gate_name} — {d.reason} "
+    say(f"{inc.incident_id} awaiting_approval: {cand.action_id} @{d.gate} {d.gate_name} — {reason} "
         f"({wait_s:g}초 안에 approve_action, 넘기면 다음 후보)")
     _start_approval_timer(inc, wait_s)
     _explain_later(inc)                  # 사람이 승인을 보는 자리 — 원인·조치 설명을 뒤에서 붙인다
@@ -531,8 +560,9 @@ async def decide(inc: Incident, decision: str, approver: str | None = None, note
     cand, d, target = ctx.chosen
     gate.record_approval(inc.incident_id, cand.action_id, decision, approver=approver, note=note, now=now)
     if decision == "approve":
+        waited_on = "auto" if ctx.held_auto else "require_approval"      # LLM 이 고른 원인이라 세운 auto 후보도 승인 기록을 남긴다
         entry = next((e for e in reversed(inc.gate_decisions)
-                      if e["action_id"] == cand.action_id and e["result"] == "require_approval"), None)
+                      if e["action_id"] == cand.action_id and e["result"] == waited_on), None)
         if entry is not None:                                 # get_incident 의 해당 판정에 누가·언제 승인했는지
             entry["approved_by"], entry["approved_at"] = approver, iso(now)
         # 승인 대기 동안 클러스터가 바뀌었을 수 있다 — Deployment snapshot 과 그 후보의 dry-run 을 다시 돌려 ok True 일 때만 실행

@@ -64,6 +64,7 @@ tests/           pytest. 서버를 띄우지 않고 도구 함수를 직접 호�
 - `observed_at` 형식 검증은 아직 하지 않는다(문자열이면 통과). 통합 뒤에 엄격하게.
 - LLM 은 `rca/llm.py` 자리에서만 (11/24). 규칙이 결정하고 LLM 은 (a) 규칙이 동점으로 못 가른 후보 **안에서** 하나 고르기 (b) 원인·조치 설명 (c) 닫힌 뒤 사람용 보고서.
   사람에게 넘기는 장애(원인은 있는데 조치가 못 나간 escalated)에도 (b)·(c) 를 붙인다 — 설명이 가장 필요한 자리. 로그는 전부 `rca.logline.say` (print 금지).
+  LLM 이 고른 원인은 게이트가 auto 를 줘도 실행하지 않고 승인 대기(`pipeline.LLM_PICK_HOLD`), 후보·증거가 같으면 pick_cause 답을 재사용(`incident.llm_pick_cache`) — #45 리뷰.
   `RCA_LLM_PROVIDER` 가 none(기본)이거나 키가 없으면 호출 자체가 없고 동작은 규칙만일 때와 100% 같다. 실패·타임아웃이면 규칙 결과 그대로.
   cause.py·gate.py·actuator.py 판단에 LLM 을 넣지 않는다. 새 라이브러리 없이 httpx 로 직접. 프롬프트는 `rca/prompts/*.md` (코드에 긴 문자열 금지).
 - 상태는 메모리(dict)에만. DB는 다음 주.

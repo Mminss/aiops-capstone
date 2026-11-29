@@ -912,3 +912,22 @@ rebase 뒤 커밋 5개(e8983b4 → 68fde31) 각각 pytest 통과 (282 → 291 �
 - 검증 응답 없음(`_verification_timeout`)으로 escalated 닫히는 경우는 보고서를 안 쓴다 — 조치가 나간 뒤 Metric 이 침묵한 경우라 쓸 가치는 있는데 이번 범위 밖. 필요하면 `inc.close(...)` 뒤 `write_report`.
 - `_gate_from` 의 "남은 후보 없음"(승인 거절·시간 초과 뒤)은 승인 대기 때 explain 을 한 번 불렀고 escalated 에서 또 부른다 — 장애 모양이 바뀌어 설명도 바뀌는 게 맞지만 호출 2회. 비용이 걸리면 이 자리만 뺀다.
 - 실제 키로 downstream_dependency escalated 장애의 보고서를 한 번 받아 보고 "조치와 게이트 판정" 절이 note·제외 사유를 제대로 쓰는지 확인.
+
+## 2026-11-29 (일, 저녁) — PR #45 리뷰 반영 (브랜치 rca/llm)
+
+### 왜 — 팀장 리뷰 3가지
+1. pick_cause 로 고른 원인이 min_to_act 이상이면 게이트를 거쳐 auto 실행까지 간다 — "규칙이 결정하고 LLM 은 보조"와 다르다.
+2. 원인 불명이면 rediagnose_s(120초)마다 run 이 돌고, 동점이 이어지면 매번 pick_cause 를 불러 최대 30초씩 파이프라인 안에서 기다린다.
+3. worker01 은 공용 계정이라 600 권한 파일로도 키를 못 지키고, incident view(로그 줄 포함)가 외부 API 로 나간다.
+
+### 고친 방법
+- (1) `pipeline._gate_from`: 원인을 LLM 이 골랐으면(`_llm_picked` — incident.llm.picked) auto 후보도 `_act` 로 가지 않고 `_await_approval(held_auto=True)`. pending_approval reason 앞에 `LLM_PICK_HOLD`, gate_decisions 는 auto 그대로. 승인하면 그 auto 판정에 approved_by 가 붙고 실행.
+- (2) `pipeline._llm_pick`: (후보 cause·confidence, 증거 source·ev_code 집합)을 키로 `incident.llm_pick_cache` 에 답을 두고, 같으면 호출 없이 재사용(`llm.reused`). 실패는 캐시하지 않는다.
+- (3) 코드 변경 없음. 다음 통합 테스트에서는 서버 LLM 을 끈다(기본 none). 설명·보고서는 테스트 뒤 저장된 incident JSON 으로 노트북에서 만든다. 서버에서 켤지는 팀 결정.
+
+### 결과
+- pytest 304 (297 → +7). LLM 고른 원인: recommend 모드 A3 에서 대기 → approve 면 verifying, reject 면 escalated / wait 모드 A11 대기 → reject → A3 도 대기. 재사용: 같은 입력 2회 run 에 호출 1회, 0.7 동점 3회 run 에 1회, 증거가 바뀌면 2회, 타임아웃은 매번.
+
+### 남은 것
+- LLM 이 계속 실패하는 동안에는 재진단마다 타임아웃(30초)을 기다린다 — 실패를 일정 시간 기억해 건너뛰는 것은 하지 않았다.
+
