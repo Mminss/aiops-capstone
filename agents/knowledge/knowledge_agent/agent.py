@@ -113,11 +113,11 @@ class KnowledgeAgent:
 
     def search_cases(self, service: str, query: str, incident_id: str | None = None,
                      version: str | None = None, config_version: str | None = None,
-                     msg_id: str | None = None) -> dict[str, Any]:
+                     msg_id: str | None = None, ev_codes: list[str] | None = None) -> dict[str, Any]:
         started = time.perf_counter()
         if incident_id is not None and not INCIDENT_ID.fullmatch(incident_id):
             raise Rejected("invalid_value", "incident_id", "incident_id must match INC-YYYYMMDD-NNN")
-        parsed = parse(query, service)
+        parsed = parse(query, service, ev_codes)
         vector, similarity = None, {}
         if self.retriever is not None:
             try:

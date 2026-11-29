@@ -6,7 +6,8 @@
 
 - Structured DB 6개 테이블: `service`, `resource`, `incident`,
   `environment_observation`, `action`, `knowledge_record`
-- `search_cases`: 서비스·증상·버전·설정 버전 기반 조건 검색, EV-15 최대 3건
+- `search_cases`: 서비스·증상·버전·설정 버전 기반 조건 검색, EV-15 최대 3건. 선택 인자 `ev_codes`(증거 코드 목록, 예 `["EV-05", "EV-17"]`)를 주면
+  query 글에서 증거 종류를 짐작하지 않고 그 코드를 쓴다. 안 주면 지금처럼 글에서 알아본다. EV-12는 글의 Trace 조각에서 구간(자기 EV-12s / 하위 EV-12d)을 찾고, 못 찾으면 하위로 본다
 - `store_evaluation`: RCA 최종 평가 저장, 같은 `incident_id` 재호출 시 정정
 - 공통 봉투 v2, `IdGen`, `evidence`, `make_card` 사용
 
@@ -20,7 +21,7 @@
   "error": { "code": "invalid_value", "field": "cause", "message": "unsupported cause: oom" } }
 ```
 
-code: `invalid_value`. 검사하는 칸: `incident_id` 형식 · `service` 빈 값 · `cause`와 `refuted_causes`가 원인 8종인지 ·
+code: `invalid_value`. 검사하는 칸: `incident_id` 형식 · `service` 빈 값 · `cause`와 `refuted_causes`가 원인 9종인지(검색 · 런북 · 평가의 8종 + RCA에만 있는 `network_delay`, #47) ·
 `outcome`과 `actions[].outcome`이 −1/0/1인지(`actions` 안은 bool 불가. 최상위 `outcome: true`는 MCP가 1로 바꿔 넘긴다) · `opened_at` `resolved_at` `actions[].t0`가 ISO 8601인지 ·
 `resolved_at ≥ opened_at` · `confidence` 0~1. `action_id` 범위는 아직 검사하지 않는다
 (명세 1차 6종과 RCA `action_catalog.yaml`의 A18 등 합의 전).

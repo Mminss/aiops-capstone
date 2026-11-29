@@ -19,6 +19,8 @@ Knowledge 는 원인을 판단하지 않는다. RCA 는 Knowledge validated 사�
    Trace "{caller} -> {callee} p95 …" (callee 가 요청 서비스면 자기 구간 EV-12s, 다른 서비스면 하위 구간 EV-12d).
    사람이 쓴 짧은 질문도 같은 표로 나눈다. 과거 사례 증상 문장도 같은 표로 나눠 evidence_overlap 으로 비교한다.
 3. 검색어(words)에서 숫자가 든 말과 에이전트 문장 틀 말을 뺀다. 어느 조각에나 들어가서 사례 점수를 부풀리기 때문이다.
+RCA 가 search_cases 에 ev_codes(증거를 보낸 에이전트가 붙인 코드)를 같이 주면 2번의 query 쪽 짐작 대신 그것을 쓴다 (given_codes).
+과거 사례 증상 문장에는 코드가 없으므로 사례 쪽은 계속 2번 표로 나눈다.
 """
 from __future__ import annotations
 
@@ -70,6 +72,11 @@ DOWNSTREAM_WORDS = re.compile(r"하위|downstream|dependency|의존|호출 구�
 # 지표 이름(mem_mib · p99_ms)이 들어 있어 메모리(EV-05) · 지연(EV-01) 추세로 잘못 세면 안 된다.
 # 같은 카드의 "mem_mib a → b, 상승 중 + 기준 초과 예측"은 Metric 이 EV-05 로 보내므로 여기 걸리지 않는다 ("확률" 없음).
 PREDICTION = re.compile(r"\d+분 안 기준 초과 확률")
+
+# RCA 가 보내는 증거 코드(ev_codes) 모양. EV-12s/EV-12d 로 나눠 보내도 받는다.
+GIVEN_CODE = re.compile(r"EV-\d{2}|EV-12[SD]")
+SEGMENT_CODES = {"EV-12s", "EV-12d"}
+SEGMENT_SPELLING = {"EV-12S": "EV-12s", "EV-12D": "EV-12d"}
 
 
 @dataclass(frozen=True)
@@ -152,14 +159,33 @@ def evidence_overlap(query_codes: set[str] | frozenset[str], case_codes: set[str
     return len(query_codes & case_codes) / len(case_codes) if case_codes else 0.0
 
 
-def parse(query: str, service: str | None = None) -> ParsedQuery:
+def given_codes(ev_codes: list[str], found: frozenset[str]) -> frozenset[str]:
+    """RCA 가 보낸 증거 코드 목록 → query 증거 종류. 글에서 짐작하지 않고 증거를 보낸 에이전트가 붙인 코드를 쓴다.
+
+    EV-NN 모양이 아닌 값은 버린다. EV-12 는 과거 사례 쪽 표기(EV-12s 자기 구간 / EV-12d 하위 구간)에 맞춘다:
+    글의 Trace 조각에서 찾은 구간을 쓰고, 못 찾으면 EV-12d. RCA 도 callee 가 없는 EV-12 를 하위 구간으로 본다
+    (agents/rca/rca/cause.py ev12_segments). 어느 구간인지는 누가 누구를 불렀나라는 사실이라 원인 추측이 아니다.
+    """
+    codes = {code.strip().upper() for code in ev_codes if isinstance(code, str)}
+    codes = {SEGMENT_SPELLING.get(code, code) for code in codes if GIVEN_CODE.fullmatch(code)}
+    if "EV-12" in codes:
+        codes.discard("EV-12")
+        codes |= {code for code in found if code in SEGMENT_CODES} or {"EV-12d"}
+    return frozenset(codes)
+
+
+def parse(query: str, service: str | None = None, ev_codes: list[str] | None = None) -> ParsedQuery:
     """조각으로 나누고, 증상이 아닌 조각은 빼고(noise 에 남김), 남은 조각으로 증거 종류 · 검색어를 만든다.
-    조각이 전부 잡음이면 증거 종류 · 검색어가 비고, 사례 점수는 서비스 · 버전 · 의미 유사도로만 정해진다."""
+    조각이 전부 잡음이면 증거 종류 · 검색어가 비고, 사례 점수는 서비스 · 버전 · 의미 유사도로만 정해진다.
+    ev_codes(RCA 가 보낸 증거 코드)가 오면 query 증거 종류는 그것으로 정한다. 안 오면(None) 조각에서 알아본다.
+    검색어 · 조각별 코드(임베딩 가중치)는 어느 쪽이든 글에서 만든다."""
     every = fragments(query) or (query,)
     noise = tuple(part for part in every if is_noise(part))
     parts = tuple(part for part in every if part not in noise)
     per_part = tuple(frozenset(fragment_codes(part, service)) for part in parts)
     codes = frozenset().union(*per_part)
+    if ev_codes is not None:
+        codes = given_codes(ev_codes, codes)
     kept = " · ".join(parts)
     return ParsedQuery(
         text=query, fragments=parts, ev_codes=codes,
