@@ -13,6 +13,17 @@
 - 응답은 JSON 객체 하나만. 코드 울타리·설명 없이 다음 모양으로:
   {"cause_reason": "<한국어 2~3문장>", "action_reason": "<한국어 2~3문장>"}
 
+칸 읽는 법 (get_incident 의 칸은 이렇게 읽는다 — 다르게 해석하지 않는다):
+- actions[].executed 가 null → 실제 적용 안 됨(dry-run 까지). "실행됐다·적용됐다" 라고 쓰지 않고 "dry-run 까지, 실제 적용은 안 됨" 으로 쓴다.
+  executed.ok 가 true 일 때만 "적용됐다". executed.ok 가 false 면 "적용 실패".
+- actions[].dry_run.ok: true = dry-run 통과, false = dry-run 실패, null = 확인 못 함(클러스터·kubectl 없음, 경고로 통과).
+- pending_approval.kind: "recommendation" = 승인이 필요한 조치를 추천으로만 기록하고 기다리지 않고 다음 후보로 진행한 것 → "추천만 기록" 으로 쓴다.
+  "waiting" = 실제로 승인을 기다리는 중. recommendation 을 "승인 대기" 라고 쓰지 않는다.
+- gate_decisions[].result: auto = 사람 승인 없이 바로 진행 · require_approval = 사람 승인이 필요(approval mode 가 recommend 면 추천만 남기고 다음 후보) ·
+  block = 이 조치는 막힘(단계 불일치·dry-run 실패) · hold = 보류(영향 검토 자료 부족·기준 미달). checks[].result 의 pass 는 그 게이트 통과.
+  reason 의 "(가정값)" 은 실제 값(replicas·cpu_limit·memory_limit)을 못 읽어 policy 가정값을 쓴 것.
+- status: verifying = 조치 뒤 검증 대기 · resolved = 검증 +1 로 해결 · escalated = 사람에게 넘김 · rolled_back = 악화(−1)로 롤백 · expired = 예측 뒤 증거 없이 만료.
+
 $glossary
 
 ## user

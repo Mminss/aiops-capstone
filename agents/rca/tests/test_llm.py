@@ -369,6 +369,22 @@ def test_report_prompt_limits_length():
     assert "조치가 없는 장애(actions 가 비어 있음)" in system.template         # (11/29) 사람에게 넘긴 장애 — 조치가 안 나간 이유·사람이 확인할 것
 
 
+def test_prompts_explain_how_to_read_fields():
+    """(11/29) 실제 호출에서 나온 사실 오류 2개 — executed null 인 A3 를 "실행됐다", recommend 모드의 A11 추천을 "승인 대기" 라고 쓴 것.
+    두 프롬프트 모두 '칸 읽는 법' 에 executed null → dry-run 까지 · pending_approval.kind recommendation → 추천만(승인 대기 아님) 이 있어야 한다."""
+    for name in ("explain", "report"):
+        system, _ = llm.load_prompt(name)
+        t = system.template
+        assert "칸 읽는 법" in t, name
+        assert "executed" in t and "null" in t and "dry-run 까지" in t and "실제 적용은 안 됨" in t, name
+        assert "executed.ok" in t and "true" in t, name                                        # 적용됐다 는 ok true 일 때만
+        assert '"recommendation"' in t and "추천" in t and '"waiting"' in t, name
+        assert "승인 대기" in t, name                                                           # recommendation 을 승인 대기라 쓰지 말라는 줄
+        assert "dry_run.ok" in t and "gate_decisions[].result" in t and "(가정값)" in t, name
+        for status in ("verifying", "resolved", "escalated", "rolled_back", "expired"):
+            assert status in t, (name, status)
+
+
 @pytest.mark.parametrize("provider", ["anthropic", "openai"])
 def test_explain_truncated_json_is_none_and_logged(monkeypatch, capsys, provider):
     cut = '{"cause_reason": "memory_leak 의 필수 증거 EV-05 가 확인됐습니다. mem_mib 가 20분간 412MiB 에서 810MiB 로'

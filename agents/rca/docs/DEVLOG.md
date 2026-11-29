@@ -906,6 +906,7 @@ rebase 뒤 커밋 5개(e8983b4 → 68fde31) 각각 pytest 통과 (282 → 291 �
 - `pytest` **296 passed** (기반 260 + LLM 32 + 새 4). 줄끝: 작업 트리 CRLF(core.autocrlf), 인덱스 LF (`git ls-files --eol` i/lf) — 바뀐 파일 전부.
 - mock 4개 + `python tests/run_scenario.py --inproc` (provider none): exit 0 — memory_leak 0.95 · A11 추천 + A3 auto · resolved · store_evaluation KN-0032. 로그에 `llm` 줄 0개.
 - push 안 함. `rca/llm-before-rebase` 에 rebase 전 브랜치를 남겨 두었다 (확인 뒤 지우면 됨).
+- (저녁) 실제 키로 run_scenario·downstream_dependency escalated 를 돌려 보니 explain 이 executed null 인 A3 를 "실행됐습니다", recommend 모드의 A11 추천을 "승인 대기" 라고 썼다 → `explain.md`·`report.md` 에 "칸 읽는 법"(executed null = dry-run 까지 · dry_run.ok · pending_approval.kind recommendation = 추천만 · gate result 4종 · (가정값) · status 5종) 추가, 코드 변경 없음, 테스트 +1(297). 다시 돌리니 action_reason "추천만 기록한 뒤 다음 후보로 … 실제 적용은 안 됐다", 보고서 "A11: require_approval … 추천만 기록" 로 바뀜 (explain 8.4초·report 13.4초, 보고서 835자 — 700자 상한은 여전히 넘는다).
 
 ### 남은 것
 - 검증 응답 없음(`_verification_timeout`)으로 escalated 닫히는 경우는 보고서를 안 쓴다 — 조치가 나간 뒤 Metric 이 침묵한 경우라 쓸 가치는 있는데 이번 범위 밖. 필요하면 `inc.close(...)` 뒤 `write_report`.
