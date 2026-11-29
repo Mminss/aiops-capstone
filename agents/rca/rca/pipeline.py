@@ -7,6 +7,11 @@
            원인 불명 · 후보 없음 · auto 후보 없음 · 실행 실패 · Metric 확인 불가 → escalated (incident.note 에 이유)
            단, L1(WAIT_LEVEL 이하)에서 원인 불명이거나 단계 때문에 후보가 없으면 escalated 대신 diagnosing 으로 두고 다음 카드(L2 탐지)를 기다린다
            — action_plan(제외 사유)·cause·confidence 는 그대로 남아 get_incident 에 보인다. 단계가 오르면 server 가 다시 돌린다.
+           (11/29) 후보가 전부 "구현이 없어"(planner EXCLUDED_UNIMPLEMENTED — downstream_dependency 의 A15·A17·A16 처럼 카탈로그에 실행 정의가 없음) 제외됐으면
+           단계가 올라도 조치가 없으므로 L1 이라도 기다리지 않고 escalated, note "원인 <cause> — 자동 조치 없음(미구현 A15, A17, A16), 사람 확인 필요".
+           단계 때문에(EXCLUDED_LEVEL) 제외된 후보가 하나라도 있으면 위 동작 그대로. cause·confidence·action_plan 은 남는다.
+증거 (11/29, evidence.py): 도구 호출이 실패하면 그 도구의 직전 성공 응답(incident.evidence_cache, policy evidence_reuse_s 안)을 쓰고 silent 로 안 센다.
+           previous_incident_id 가 있으면 앞 장애의 카드(받은 시각이 evidence_reuse_s 안) 증거도 함께 본다. EV-12 가 같은 callee 로 2개 이상 caller 면 EV-13 을 만든다.
 승인 모드 (policy.yaml approval.mode, 환경변수 RCA_APPROVAL_MODE 가 우선 — approval_settings):
   recommend(기본): 후보 순회에서 require_approval 을 만나면 pending_approval = {kind: "recommendation", action_id, gate, reason, requested_at}
            으로 기록만 하고 다음 후보를 계속 본다. auto 후보가 나오면 즉시 실행(승인 대기·타이머 없음, 추천은 그대로 남아 get_incident 에 보임).
@@ -316,7 +321,7 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     inc.status, inc.note = "diagnosing", None
     inc.actions, inc.action_plan, inc.gate_decisions = [], [], []
 
-    es = await evidence.collect(inc, now=now)
+    es = await evidence.collect(inc, now=now, reuse_s=pol.get("evidence_reuse_s"))
     result = cause.infer(es, inc)
     inc.cause, inc.confidence, inc.cause_reason = result.cause, result.confidence, result.reason
     inc.refuted_causes, inc.silent_agents = result.rejected, es.silent_agents
@@ -334,6 +339,9 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     plan = planner.plan(result.cause, inc.level)
     inc.action_plan = [c.view() for c in plan.candidates] + [{**e, "excluded": True} for e in plan.excluded]
     if not plan.candidates:
+        unimplemented = plan.excluded_ids(planner.EXCLUDED_UNIMPLEMENTED)
+        if plan.excluded and len(unimplemented) == len(plan.excluded):   # 전부 구현이 없어 제외 — 단계가 올라도 조치가 없으니 L1 이라도 기다리지 않고 사람에게
+            return escalate(inc, f"원인 {result.cause} — 자동 조치 없음(미구현 {', '.join(unimplemented)}), 사람 확인 필요", pol, now)
         if inc.level <= WAIT_LEVEL:          # L1 예측 카드인데 이 단계에서 낼 조치가 없음 (카탈로그 levels) — L2 카드를 기다린다
             inc.status, inc.note = "diagnosing", f"조치 가능 단계 대기 — 단계 {inc.level}에서 낼 수 있는 조치 없음 (원인 {result.cause})"
             say(f"{inc.incident_id} diagnosing 유지: {inc.note}")

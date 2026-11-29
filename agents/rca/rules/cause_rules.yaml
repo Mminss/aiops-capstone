@@ -54,7 +54,8 @@ causes:
   downstream_dependency:
     ko: 하위 의존성 장애
     required: [EV-12, EV-10]          # 하위 구간 지연 + 타임아웃 로그
-    supporting: [EV-13]
+    supporting: [EV-13, EV-01]        # 11/29: EV-13 은 Trace 가 안 보내므로 RCA 가 EV-12 를 모아 만든다(evidence.py — 같은 callee 로 향하는 서로 다른 caller 2개 이상).
+                                      #        EV-01 추가 — 설계서 원문 supporting [EV-13] 만으론 Knowledge 사례(EV-15)를 받아도 0.7 이 최대라 min_to_act 0.8 에 못 닿았다
     refuting: []
     refuting_notes: ["하위 서비스 지표 정상 [M] — 1차엔 판정 안 함"]
     main_actions: [A15, A17, A16]
@@ -106,7 +107,7 @@ ev_codes:
   EV-10: {ko: 타임아웃·연결 실패 로그 급증, from: [log]}
   EV-11: {ko: 설정·기동 실패 로그, from: [log]}
   EV-12: {ko: 구간 지연 급증, from: [trace]}
-  EV-13: {ko: 장애 전파 경로, from: [trace]}
+  EV-13: {ko: 장애 전파 경로, from: [trace, rca]}   # rca: EV-12 (caller→callee) 들에서 같은 callee 로 향하는 caller 가 2개 이상이면 RCA 가 만든다 (id rca-ev13-<callee>)
   EV-14: {ko: 최근 배포·설정 변경, from: [k8s]}
   EV-15: {ko: 유사 과거 사례, from: [knowledge]}
   EV-16: {ko: 전조 패턴 일치, from: [log, knowledge]}

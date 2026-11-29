@@ -739,3 +739,47 @@ outcome 0이면 이득 항 0, −1이면 −1 고정. `store_evaluation actions[
 - 지연 장애(EV-01 + EV-12, CPU 포화 없음)는 이제 "원인 없음" 이다 — 정답 라벨이 정해지면 그 원인을 cause_rules 에 추가.
 - EV-17 의 `data.value` 가 예측 확률이라는 전제 — Metric #38 카드의 실제 모양으로 확인 필요 (없거나 숫자가 아니면 0.1 로 세니 안전하긴 함).
 - `[card]`·`[approve]` 줄은 여전히 stdout 만 (같은 정보가 `[rca]` 줄로 파일에 간다).
+
+## 2026-11-29 (일) — 11/26 통합 재테스트에서 나온 문제 수정 (브랜치 rca/fix-integ-1126, main 최신 위)
+
+### 시킨 것
+11/26 재테스트 결과(route INC-004·INC-005)를 보고 네 가지. push 는 하지 않음.
+1. downstream_dependency 가 0.8(min_to_act) 에 닿을 수 없는 문제 — supporting 에 EV-01, EV-13 은 RCA 가 EV-12 를 모아 만든다
+2. 원인은 나왔는데 실행할 조치가 구현돼 있지 않으면 단계와 상관없이 escalated (L1 "조치 가능 단계 대기" 30분 금지)
+3. Trace 가 한 번 늦으면 직전 EV-12 까지 사라지는 문제 — 도구별 마지막 성공 응답 재사용(`evidence_reuse_s`)
+4. 이어서 열린 장애가 앞 장애의 카드 증거를 잃는 문제 — `previous_incident_id` 장애의 카드(받은 시각이 `evidence_reuse_s` 안)도 진단에
+하지 말 것: level.py · gate.py · action_catalog · min_to_act 값 · 줄끝 · 새 라이브러리 — 지킴.
+
+### 왜 — 11/26 재테스트 결과 요약
+11/26 수정(재진단·마지막 카드 기준 닫기·EV-17 가중·EV-04 필수)은 동작했지만 route 장애는 여전히 조치까지 못 갔다.
+
+| 현상 | 원인 (코드) |
+|---|---|
+| route INC-004: 진단 17번 중 10번 downstream_dependency **0.7**(min_to_act 0.8 미달), 7번 None | required [EV-12, EV-10](0.6) 에 supporting 이 EV-13 뿐인데 **EV-13 을 보내는 에이전트가 없다**(Trace 는 EV-12 만). Knowledge 사례(EV-15)를 받아도 0.7 이 최대 — 규칙상 0.8 에 닿을 수 없었다 |
+| 그 사이 trace.get_evidence 가 10초를 넘겨 "확인 불가" 3번 → 그 바퀴는 원인 None | `evidence.collect` 가 재진단마다 도구를 전부 새로 부르고 이전 응답을 버린다. 이번 호출이 실패하면 직전에 받은 EV-12 도 없어지고 silent 감점(−0.1)까지 |
+| 이어 열린 INC-005 는 "필수 EV-12 없음" | INC-005 는 `previous_incident_id` 만 기록하고 앞 장애의 카드는 보지 않았다 (11/26 "증거는 이어받지 않는다") |
+| (설계 확인) downstream_dependency 가 0.8 이 됐더라도 main_actions A15·A17·A16 은 카탈로그에 실행 정의가 없다 | planner 가 `implemented_first에 없음` 으로 셋 다 제외 → 후보 0 → L1 이면 "조치 가능 단계 대기" 로 30분을 기다렸을 것 — 단계가 올라도 조치가 없으니 의미 없는 대기 |
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| ① 규칙 | `cause_rules.yaml downstream_dependency.supporting: [EV-13, EV-01]`, `ev_codes.EV-13.from: [trace, rca]`. EV-12 두 장(두 caller) + EV-10 + EV-01 → 0.6 + 0.1 + 0.1 = **0.8**, EV-12 한 장이면 0.7 |
+| ① EV-13 합성 | `evidence.derive_ev13(es)` — 수집이 끝난 뒤(카드 + trace.get_evidence 응답 모두 본 다음) EV-12 들의 `data.caller/callee` 를 callee 로 모아, 서로 다른 caller 가 `EV13_MIN_CALLERS`(2) 이상이면 `es.add("rca", f"rca-ev13-{callee}", "EV-13", "<callee> 로 향하는 N개 호출자(a, b)에서 구간 지연 — 전파", {callee, callers, derived_from: EV-12})`. caller/callee 가 문자열이 아니면 안 세고, 같은 caller 반복은 하나. 로그 `EV-13 생성: …`. store_evaluation `evidence_refs` 에 `{source: rca, evidence_id: rca-ev13-…}` 로 들어간다 (Knowledge 는 evidence_refs 를 그대로 저장하므로 문제 없음) |
+| ② 제외 종류 | `planner.plan` 의 excluded 항목에 `kind`: `EXCLUDED_UNIMPLEMENTED`("unimplemented" — implemented_first 밖·actions 상세 없음) / `EXCLUDED_LEVEL`("level" — levels 에 현재 단계 없음). `Plan.excluded_ids(kind)`. downstream_dependency 는 L1~L4 모두 A15·A17·A16 이 unimplemented |
+| ② 파이프라인 | `pipeline.run`: 후보 0 이고 제외가 **전부** unimplemented 면 단계와 상관없이 `escalate(note="원인 downstream_dependency — 자동 조치 없음(미구현 A15, A17, A16), 사람 확인 필요")`. level 제외가 하나라도 있으면(또는 kind 가 없는 옛 Plan) 기존 동작(L1 diagnosing 대기 · L2+ "단계 N … 후보 없음"). cause·confidence·action_plan(kind 포함) 은 남는다. cause 가 있으니 server 의 재진단 대상은 아니고 escalated_close_s(마지막 카드 기준) 뒤 닫힌다 |
+| ③ 캐시 | `Incident.evidence_cache[(agent, tool)] = {at, response(원본 dict)}` (repr·view 제외). `evidence._ask`: 성공하면 캐시 갱신, None 이면 캐시가 `reuse_s` 안이면 그 응답을 parse 해 쓰고 로그 `trace.get_evidence 확인 불가 — 직전 응답(130초 전) 사용`, **silent 로 안 센다**. 캐시 없음·오래됨·정책 null 이면 지금처럼 silent. 실패한 호출은 캐시를 안 바꾼다. `collect(incident, now, reuse_s=None)` — None 이면 `policy.yaml evidence_reuse_s`(pipeline 은 pol 에서 넘긴다) |
+| ④ 앞 장애 카드 | `Incident.card_received[msg_id] = 받은 시각`(attach 마다, 보관됐던 L0 카드는 보관 시각) · `Incident.previous`(객체 참조, `attach_or_open` 이 previous_incident_id 와 함께 건다 — store 를 넘기지 않아 순환 import 없음). `evidence._previous_cards`: `incident.previous.cards` 중 `card_received` 가 now 에서 `reuse_s` 안인 것의 evidence 를 현재 카드 다음에 넣는다 (같은 id 는 `_seen`). 받은 시각을 모르는 카드는 안 넣는다. 로그 `직전 장애 INC-… 카드 N장의 증거를 함께 본다 (600초 안)` |
+| policy.yaml | `evidence_reuse_s: 600` (③·④ 공용. null 이면 둘 다 안 함) |
+| 테스트 (+16, 260) | cause: downstream EV-12+EV-10 → 0.6 / +EV-01 → 0.7 / +EV-13 → 0.8, 기존 동점 테스트는 EV-01 이 보강이 돼 사례를 빼고 0.8=0.8 동점으로. evidence: 두 caller → EV-13 하나(id·detail·data) / 한 caller·같은 caller 두 번·다른 callee → 없음 / caller 없는 EV-12 무시 / 카드 EV-12 + 도구 EV-12 합산 · 캐시: 130초 뒤 실패 → 직전 응답·silent 아님·캐시 at 유지 / 601초 → silent / 캐시 없음 → silent / 정책 null → 안 씀 / reuse_s 생략 → 정책 600 · 앞 장애: 700초 전 카드 ✕ 300초 전 카드 ○ → EV-12 1개, 950초 뒤엔 0 / previous 없음·정책 null → 없음. planner: kind(downstream 셋 unimplemented · memory_leak L1 A11·A7 level · resource_shortage L4 혼합). pipeline: route 카드 4장(EV-01·EV-10·EV-12×2) L1/L2 → EV-13 → downstream 0.8 → escalated "자동 조치 없음(미구현 A15, A17, A16)" + diagnosing 타이머 없음 / level 제외 섞이면 기존 동작 / 재진단에서 Trace 가 한 번 None 이어도 캐시로 원인·silent=[] 유지. incidents: card_received·previous 참조·view 에 안 보임 |
+
+### 결과
+- `pytest` **260 passed** (244 → +16, 줄끝 CRLF 로 맞춘 뒤 다시 돌려 같음).
+- mock 4개 + `python tests/run_scenario.py --inproc` exit 0 — memory_leak 0.95, A11 추천 + A3 즉시, resolved, store_evaluation KN-0032 (11/26 과 같은 경로. mock Trace 는 EV-12 한 장(order→payment)이라 EV-13 은 안 생긴다).
+- `python tests/run_scenario.py --inproc --approve` exit 0 — A11 승인 대기 → approve → 승인 뒤 dry-run 확인 못 함(kind 꺼짐, 경고 통과) → verifying A11 → resolved, actions = ['A11'].
+- 11/26 route 장애를 이 코드로 다시 돌리면 기대 흐름: EV-12(gateway→route, basic→route) + EV-10 + EV-01 → EV-13 합성 → downstream_dependency **0.8** → A15·A17·A16 미구현 → `escalated` "원인 downstream_dependency — 자동 조치 없음(미구현 A15, A17, A16), 사람 확인 필요" (원인·신뢰도는 get_incident 에 남음). Trace 가 한 바퀴 늦어도 직전 응답으로 유지, 닫힌 뒤 relink_s 안에 다시 열리면 앞 카드의 EV-12 를 이어받는다.
+
+### 남은 것
+- downstream_dependency 의 조치(A15 하위 서비스 스케일 아웃·A17 서킷 브레이커·A16 타임아웃 조정)는 카탈로그에 실행 정의가 없다 — 어떤 것을 1차 구현에 넣을지 팀 결정. 그때까지는 원인 + "사람 확인 필요" 까지.
+- EV-13 합성 조건 "같은 callee 로 2개 이상 caller" 는 11/26 route 장애 모양(gateway·basic → route)에서 온 값(`evidence.EV13_MIN_CALLERS`). 호출자가 하나뿐인 서비스(leaf 에 가까운)는 EV-13 이 안 나와 0.7 에 머문다 — 실환경 Trace 응답 모양을 더 보고 조정.
+- `evidence_reuse_s` 600 은 relink_s 와 같은 값으로 둔 제안값. 실제 Trace 응답 지연 분포를 보고 조정.
+- 앞 장애 카드는 바로 직전 장애(`previous`) 한 단계만 본다 (앞앞 장애는 안 봄).

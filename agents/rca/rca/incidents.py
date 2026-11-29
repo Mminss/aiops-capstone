@@ -38,6 +38,9 @@ class Incident:
     rerun: bool = False                                          # 실행 중에 단계가 오르면 끝난 뒤 한 번 더
     previous_incident_id: str | None = None                      # 같은 서비스의 직전 장애가 relink_s 안에 닫힌 뒤 열렸으면 그 id (쪼개진 장애 이어 보기)
     last_card_at: datetime | None = None                         # 마지막 카드가 붙은 시각 (escalated 닫기 타이머의 기준). 처음은 opened_at
+    card_received: dict[str, datetime] = field(default_factory=dict, repr=False)   # msg_id → 카드를 받은 시각 (evidence.collect 가 앞 장애 카드의 나이를 본다)
+    evidence_cache: dict = field(default_factory=dict, repr=False)   # (agent, tool) → {at, response}: 도구별 마지막 성공 응답. 이번 호출이 실패하면 evidence_reuse_s 안이면 재사용. view() 에는 안 넣는다
+    previous: object = field(default=None, repr=False)           # previous_incident_id 의 Incident 객체 (attach_or_open 이 건다) — 앞 장애의 카드 증거를 이어받기 위해
     last_run_at: datetime | None = None                          # 마지막 pipeline.run 시작 시각 — 카드가 붙을 때 재진단할지 보는 기준
     closed_at: datetime | None = None
     cards: list[Envelope] = field(default_factory=list)
@@ -133,6 +136,7 @@ class IncidentStore:
         inc = self.open_for(card.service)
         if inc:
             inc.cards.append(card)
+            inc.card_received[card.msg_id] = now
             inc.set_level(level)
             inc.last_card_at = now
             return inc, True
@@ -140,17 +144,21 @@ class IncidentStore:
             self._keep(card, now)
             return None
         inc = Incident(self.new_id(now), card.service, level, now, opened_by=card.type)
-        inc.cards.extend(self._take_kept(card.service, now))
+        for t, kept in self._take_kept(card.service, now):
+            inc.cards.append(kept)
+            inc.card_received[kept.msg_id] = t
         inc.cards.append(card)
+        inc.card_received[card.msg_id] = now
         prev = self.last_closed_for(card.service) if relink_s is not None else None
         if prev is not None and (now - prev.closed_at).total_seconds() <= relink_s:
-            inc.previous_incident_id = prev.incident_id
+            inc.previous_incident_id, inc.previous = prev.incident_id, prev
         self.incidents[inc.incident_id] = inc
         return inc, False
 
     def _keep(self, card: Envelope, now: datetime):
         self.kept.setdefault(card.service, []).append((now, card))
 
-    def _take_kept(self, service: str, now: datetime) -> list[Envelope]:
+    def _take_kept(self, service: str, now: datetime) -> list[tuple[datetime, Envelope]]:
+        """보관 중인 Level 0 카드 중 KEEP_SECONDS 안인 것을 (받은 시각, 카드) 로 꺼낸다 (보관함은 비운다)."""
         cutoff = now - timedelta(seconds=KEEP_SECONDS)
-        return [c for t, c in self.kept.pop(service, []) if t >= cutoff]
+        return [(t, c) for t, c in self.kept.pop(service, []) if t >= cutoff]

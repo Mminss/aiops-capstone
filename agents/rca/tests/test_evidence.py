@@ -1,6 +1,6 @@
 """서버를 띄우지 않는다. clients.acall을 mock fixture를 바로 읽는 함수로 바꿔 끼운다."""
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -146,3 +146,149 @@ def test_only_validated_cases_become_ev15(monkeypatch, capsys, status, kept):
     es = collect(incident(metric_prediction()))
     assert ("EV-15" in es.codes()) is kept
     assert len(es.cases) == (1 if kept else 0)
+
+
+# ---- (11/29) EV-13 합성: 같은 callee 로 향하는 서로 다른 caller 2개 이상이면 RCA 가 EV-13 하나 ----
+def ev12(ev_id, caller, callee):
+    return {"id": ev_id, "ev_code": "EV-12", "detail": f"{caller} -> {callee} p95 latency 증가",
+            "data": {"caller": caller, "callee": callee, "p95_ms": 620}}
+
+
+def route_trace(msg_id, *edges):
+    return trace_detection(msg_id=msg_id, service="ts-route-service", evidence=[ev12(*e) for e in edges])
+
+
+def test_ev13_derived_from_two_callers_to_same_callee(monkeypatch, capsys):
+    fake_agents(monkeypatch, down=("metric", "log", "trace", "knowledge"))
+    inc = incident(route_trace("tr-1", ("tr-ev-a", "ts-gateway-service", "ts-route-service")),
+                   route_trace("tr-2", ("tr-ev-b", "ts-basic-service", "ts-route-service")))
+    es = collect(inc)
+    made = es.by_code("EV-13")
+    assert len(made) == 1 and made[0].source == "rca" and made[0].id == "rca-ev13-ts-route-service"
+    assert made[0].detail == "ts-route-service 로 향하는 2개 호출자(ts-gateway-service, ts-basic-service)에서 구간 지연 — 전파"
+    assert made[0].data == {"callee": "ts-route-service", "callers": ["ts-gateway-service", "ts-basic-service"], "derived_from": "EV-12"}
+    assert "EV-13 생성" in capsys.readouterr().out
+
+
+def test_ev13_not_derived_from_one_caller_or_repeated_caller(monkeypatch, capsys):
+    fake_agents(monkeypatch, down=("metric", "log", "trace", "knowledge"))
+    one = collect(incident(route_trace("tr-1", ("tr-ev-a", "ts-gateway-service", "ts-route-service"))))
+    assert one.by_code("EV-13") == []
+    same_twice = collect(incident(route_trace("tr-1", ("tr-ev-a", "ts-gateway-service", "ts-route-service")),
+                                  route_trace("tr-2", ("tr-ev-b", "ts-gateway-service", "ts-route-service"))))
+    assert same_twice.by_code("EV-13") == [] and len(same_twice.by_code("EV-12")) == 2
+    other_callee = collect(incident(route_trace("tr-1", ("tr-ev-a", "ts-gateway-service", "ts-route-service")),
+                                    route_trace("tr-2", ("tr-ev-b", "ts-basic-service", "ts-station-service"))))
+    assert other_callee.by_code("EV-13") == []
+
+
+def test_ev13_ignores_ev12_without_caller_or_callee(monkeypatch, capsys):
+    fake_agents(monkeypatch, down=("metric", "log", "trace", "knowledge"))
+    bare = {"id": "tr-ev-b", "ev_code": "EV-12", "detail": "구간 지연 (caller 없음)", "data": {"callee": "ts-route-service", "p95_ms": 500}}
+    inc = incident(route_trace("tr-1", ("tr-ev-a", "ts-gateway-service", "ts-route-service")),
+                   trace_detection(msg_id="tr-2", service="ts-route-service", evidence=[bare]))
+    assert collect(inc).by_code("EV-13") == []
+
+
+def test_ev13_counts_ev12_from_cards_and_trace_tool_together(monkeypatch, capsys):
+    """카드의 EV-12(gateway→route) + trace.get_evidence 응답의 EV-12(basic→route) 를 합쳐 2개 caller → EV-13."""
+    async def acall(agent, tool, timeout_s=5, **args):
+        if (agent, tool) == ("trace", "get_evidence"):
+            return {"type": "none", "source": "trace", "evidence": [ev12("tr-ev-tool", "ts-basic-service", "ts-route-service")]}
+        return None
+
+    monkeypatch.setattr(clients, "acall", acall)
+    es = collect(incident(route_trace("tr-1", ("tr-ev-a", "ts-gateway-service", "ts-route-service"))))
+    assert [i.id for i in es.by_code("EV-13")] == ["rca-ev13-ts-route-service"]
+    assert es.silent_agents == ["metric", "log", "knowledge"]
+
+
+# ---- (11/29) 도구별 마지막 성공 응답 재사용: 이번 호출이 None 이면 evidence_reuse_s 안의 캐시를 쓴다 (silent 아님) ----
+def trace_flaky(monkeypatch, fail_from_call=2):
+    """trace.get_evidence 가 fail_from_call 번째 호출부터 None. 나머지 에이전트는 늘 None (silent)."""
+    count = {"trace": 0}
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        if (agent, tool) == ("trace", "get_evidence"):
+            count["trace"] += 1
+            if count["trace"] < fail_from_call:
+                return {"type": "none", "source": "trace", "evidence": [ev12("tr-ev-tool", "ts-order-service", "ts-payment-service")]}
+        return None
+
+    monkeypatch.setattr(clients, "acall", acall)
+    return count
+
+
+def test_tool_failure_reuses_cached_response_within_reuse_s(monkeypatch, capsys):
+    trace_flaky(monkeypatch)
+    inc = incident(metric_prediction())
+    first = asyncio.run(evidence.collect(inc, now=NOW, reuse_s=600))
+    assert "EV-12" in first.codes() and "trace" not in first.silent_agents
+    assert set(inc.evidence_cache) == {("trace", "get_evidence")} and inc.evidence_cache[("trace", "get_evidence")]["at"] == NOW
+    second = asyncio.run(evidence.collect(inc, now=NOW + timedelta(seconds=130), reuse_s=600))     # Trace 가 이번엔 10초 넘김
+    assert [i.id for i in second.by_code("EV-12")] == ["tr-ev-tool"]
+    assert second.silent_agents == ["metric", "log", "knowledge"]                                  # trace 는 감점 없음
+    assert "trace.get_evidence 확인 불가 — 직전 응답(130초 전) 사용" in capsys.readouterr().out
+    assert inc.evidence_cache[("trace", "get_evidence")]["at"] == NOW                               # 실패한 호출은 캐시를 안 바꾼다
+    assert "evidence_cache" not in inc.view()
+
+
+def test_tool_failure_without_fresh_cache_is_silent(monkeypatch, capsys):
+    trace_flaky(monkeypatch)
+    inc = incident(metric_prediction())
+    asyncio.run(evidence.collect(inc, now=NOW, reuse_s=600))
+    stale = asyncio.run(evidence.collect(inc, now=NOW + timedelta(seconds=601), reuse_s=600))      # 캐시가 오래됨 → 지금처럼 silent
+    assert "EV-12" not in stale.codes() and "trace" in stale.silent_agents
+    monkeypatch.setattr(evidence, "load_policy", lambda: {"evidence_reuse_s": None})               # 정책이 null 이면 재사용 안 함
+    off = asyncio.run(evidence.collect(inc, now=NOW + timedelta(seconds=10)))
+    assert "trace" in off.silent_agents
+    assert "직전 응답" not in capsys.readouterr().out
+    fresh_inc = incident(metric_prediction(msg_id="met-2"))                                          # 캐시 자체가 없음
+    trace_flaky(monkeypatch, fail_from_call=1)
+    none = asyncio.run(evidence.collect(fresh_inc, now=NOW, reuse_s=600))
+    assert "trace" in none.silent_agents and fresh_inc.evidence_cache == {}
+
+
+def test_collect_reads_reuse_s_from_policy_by_default(monkeypatch, capsys):
+    from rca.planner import load_policy
+    assert load_policy()["evidence_reuse_s"] == 600
+    trace_flaky(monkeypatch)
+    inc = incident(metric_prediction())
+    collect(inc)
+    again = collect(inc)                                     # reuse_s 생략 → policy 600 → 같은 NOW 라 0초 전 캐시
+    assert "EV-12" in again.codes() and "trace" not in again.silent_agents
+
+
+# ---- (11/29) 직전 장애(previous_incident_id)의 카드 증거를 이어받는다 — 받은 시각이 evidence_reuse_s 안인 것만 ----
+def test_previous_incident_cards_within_reuse_s_are_included(monkeypatch, capsys):
+    fake_agents(monkeypatch, down=("metric", "log", "trace", "knowledge"))
+    store = IncidentStore()
+    first, _ = store.attach_or_open(parse_card(route_trace("tr-1", ("tr-ev-a", "ts-gateway-service", "ts-route-service")))[0], 2, NOW)
+    store.attach_or_open(parse_card(route_trace("tr-2", ("tr-ev-b", "ts-basic-service", "ts-route-service")))[0], 2,
+                         NOW + timedelta(seconds=300))
+    first.close("escalated", "원인 없음 (신뢰도 부족)", NOW + timedelta(seconds=650))
+    second, attached = store.attach_or_open(parse_card(log_detection(msg_id="log-2", service="ts-route-service"))[0], 2,
+                                            NOW + timedelta(seconds=700), relink_s=600)
+    assert attached is False and second.previous_incident_id == first.incident_id and second.previous is first
+    es = asyncio.run(evidence.collect(second, now=NOW + timedelta(seconds=700), reuse_s=600))
+    assert [i.id for i in es.by_code("EV-12")] == ["tr-ev-b"]            # tr-1 은 700초 전(> 600) 이라 안 들어온다
+    assert "EV-10" in es.codes() and es.by_code("EV-13") == []
+    assert f"직전 장애 {first.incident_id} 카드 1장의 증거를 함께 본다" in capsys.readouterr().out
+    later = asyncio.run(evidence.collect(second, now=NOW + timedelta(seconds=950), reuse_s=600))     # tr-2 도 650초 전 → 없음
+    assert later.by_code("EV-12") == []
+
+
+def test_no_previous_incident_or_reuse_off_adds_nothing(monkeypatch, capsys):
+    fake_agents(monkeypatch, down=("metric", "log", "trace", "knowledge"))
+    store = IncidentStore()
+    first, _ = store.attach_or_open(parse_card(route_trace("tr-1", ("tr-ev-a", "ts-gateway-service", "ts-route-service")))[0], 2, NOW)
+    first.close("escalated", "원인 없음", NOW + timedelta(seconds=10))
+    second, _ = store.attach_or_open(parse_card(log_detection(msg_id="log-2", service="ts-route-service"))[0], 2,
+                                     NOW + timedelta(seconds=20), relink_s=600)
+    assert second.previous is first
+    monkeypatch.setattr(evidence, "load_policy", lambda: {"evidence_reuse_s": None})               # 정책이 null 이면 안 이어받는다
+    assert asyncio.run(evidence.collect(second, now=NOW + timedelta(seconds=20))).by_code("EV-12") == []
+    third, _ = store.attach_or_open(parse_card(log_detection(msg_id="log-3", service="ts-station-service"))[0], 2,
+                                    NOW + timedelta(seconds=20), relink_s=600)
+    assert third.previous is None and third.previous_incident_id is None
+    assert asyncio.run(evidence.collect(third, now=NOW + timedelta(seconds=20), reuse_s=600)).by_code("EV-12") == []

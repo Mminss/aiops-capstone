@@ -58,13 +58,14 @@ def test_silent_agents_lower_confidence():
 
 
 def test_close_top_two_means_unknown():
-    # resource_shortage: EV-01+EV-12 필수, EV-04·EV-03 보강 → 0.8
-    # downstream_dependency: EV-12+EV-10 필수, EV-13 보강 + 사례 일치 → 0.8
-    es = evset("EV-01", "EV-12", "EV-04", "EV-03", "EV-10", "EV-13", cases=["downstream_dependency"],
+    # resource_shortage: EV-01+EV-04 필수, EV-12·EV-03 보강 → 0.8
+    # downstream_dependency: EV-12+EV-10 필수, EV-13·EV-01 보강 → 0.8 (11/29: EV-01 이 보강에 들어와 사례 없이도 0.8)
+    es = evset("EV-01", "EV-12", "EV-04", "EV-03", "EV-10", "EV-13",
                data={"EV-12": {"caller": SERVICE, "callee": SERVICE}})
     r = cause.infer(es, incident())
     top2 = {c.cause for c in r.candidates[:2]}
     assert top2 == {"resource_shortage", "downstream_dependency"}
+    assert r.candidates[0].confidence == r.candidates[1].confidence == 0.8
     assert r.cause is None and r.reason == "원인 불명"
 
 
@@ -162,3 +163,19 @@ def test_resource_shortage_requires_cpu_saturation():
     assert with_cpu.cause == "resource_shortage" and with_cpu.confidence == 0.8
     assert sorted(with_cpu.candidates[0].supporting) == ["EV-03", "EV-12"]
     assert cause.infer(evset("EV-01", "EV-04"), incident()).confidence == CONF["base"]   # 필수만 → 0.6 신뢰도 부족
+
+
+# ---- (11/29) downstream_dependency 는 supporting [EV-13, EV-01] — EV-13 은 RCA 가 EV-12 를 모아 만든다 (evidence.derive_ev13) ----
+def test_downstream_dependency_reaches_min_to_act_with_ev13_and_ev01():
+    rule = RULES["causes"]["downstream_dependency"]
+    assert rule["required"] == ["EV-12", "EV-10"] and rule["supporting"] == ["EV-13", "EV-01"]
+    assert RULES["ev_codes"]["EV-13"]["from"] == ["trace", "rca"]
+    edge = {"EV-12": {"caller": "ts-gateway-service", "callee": "ts-route-service"}}
+    required_only = cause.infer(evset("EV-12", "EV-10", data=edge), incident())
+    with_ev01 = cause.infer(evset("EV-12", "EV-10", "EV-01", data=edge), incident())        # EV-12 한 개 → EV-13 없음 → 0.7
+    full = cause.infer(evset("EV-12", "EV-10", "EV-01", "EV-13", data=edge), incident())     # EV-13 까지 → 0.8
+    assert required_only.confidence == CONF["base"] == 0.6 and required_only.reason == "신뢰도 부족"
+    assert with_ev01.cause is None and with_ev01.reason == "신뢰도 부족" and with_ev01.confidence == 0.7
+    assert full.cause == "downstream_dependency" and full.confidence == CONF["min_to_act"] == 0.8
+    assert sorted(full.candidates[0].supporting) == ["EV-01", "EV-13"]
+    assert "resource_shortage" in reasons(full) and reasons(full)["resource_shortage"] == "필수 EV-04 없음"   # EV-01 만으론 자원 부족 아님

@@ -1,6 +1,7 @@
 """파이프라인 한 바퀴. 에이전트는 common/mocks fixture (clients.acall 을 바꿔 끼움), kubectl 은 없음."""
 import asyncio
 import time
+from datetime import timedelta
 
 import pytest
 
@@ -9,7 +10,7 @@ from rca import actuator, clients, pipeline
 from rca.evidence import EvidenceSet
 from rca.planner import load_policy
 
-from tests.cards import log_prediction, metric_prediction, trace_detection
+from tests.cards import log_detection, log_prediction, metric_prediction, trace_detection
 from tests.test_actuator import fake_deployment
 from tests.test_evidence import NOW, fake_agents, incident
 
@@ -117,7 +118,7 @@ def no_level_1_actions(monkeypatch):
     from rca.planner import Plan
     real = pipeline.planner.plan
     monkeypatch.setattr(pipeline.planner, "plan", lambda cause, level: real(cause, level) if level > 1 else
-                        Plan(cause, level, excluded=[{"action_id": "A11", "reason": f"levels [2, 3, 4]에 {level} 없음"}]))
+                        Plan(cause, level, excluded=[{"action_id": "A11", "reason": f"levels [2, 3, 4]에 {level} 없음", "kind": "level"}]))
 
 
 def test_no_candidate_at_level_1_keeps_diagnosing(monkeypatch, capsys):
@@ -157,7 +158,7 @@ def test_no_candidate_at_level_2_escalates(monkeypatch, capsys):
     from rca.planner import Plan
     fake_agents(monkeypatch)
     monkeypatch.setattr(pipeline.planner, "plan",
-                        lambda cause, level: Plan(cause, level, excluded=[{"action_id": "A3", "reason": f"levels [3, 4]에 {level} 없음"}]))
+                        lambda cause, level: Plan(cause, level, excluded=[{"action_id": "A3", "reason": f"levels [3, 4]에 {level} 없음", "kind": "level"}]))
     inc = run(incident(log_prediction(), metric_prediction()))   # incident() 는 level 2
     assert inc.level == 2 and inc.status == "escalated" and inc.cause == "memory_leak"
     assert inc.actions == [] and all(a.get("excluded") for a in inc.action_plan)
@@ -895,3 +896,83 @@ def test_run_cancels_pending_rediagnose_timer_and_records_last_run_at(monkeypatc
 
     timer = asyncio.run(main())
     assert timer.cancelled() and inc.rediagnose_timer is None and inc.last_run_at == NOW
+
+
+# ---- (11/29) 원인은 나왔는데 후보가 전부 "구현 없음"으로 제외 — 단계와 상관없이 escalated (L1 에서 30분 기다리지 않는다) ----
+def quiet_agents(monkeypatch):
+    """모든 도구가 증거 없는 정상 응답 — silent 감점도, 추가 증거도 없다."""
+    async def acall(agent, tool, timeout_s=5, **args):
+        if (agent, tool) == ("metric", "start_verification"):
+            return {"accepted": True, "max_wait_s": 120}
+        return {"type": "none", "source": agent, "evidence": [], "context": {}}
+
+    monkeypatch.setattr(clients, "acall", acall)
+
+
+def route_incident(level):
+    """ts-route-service: Metric EV-01 + Log EV-10 + Trace EV-12 두 장(gateway→route, basic→route) → EV-13 합성 → downstream_dependency 0.8."""
+    svc = "ts-route-service"
+    ev01 = [{"id": "met-ev-r1", "ev_code": "EV-01", "detail": "p99 1.9s (평소 0.3s)", "data": {"metric": "p99_ms", "value": 1900, "baseline": 300}}]
+    ev10 = [{"id": "log-ev-r1", "ev_code": "EV-10", "detail": "Read timed out 5분 40회", "data": {"template_id": "T0057", "count": 40, "baseline": 1}}]
+    cards = [metric_prediction(msg_id="met-r", service=svc, evidence=ev01), log_detection(msg_id="log-r", service=svc, evidence=ev10)]
+    for n, caller in enumerate(("ts-gateway-service", "ts-basic-service"), 1):
+        ev = {"id": f"tr-ev-r{n}", "ev_code": "EV-12", "detail": f"{caller} -> {svc} p95 latency 증가",
+              "data": {"caller": caller, "callee": svc, "p95_ms": 620}}
+        cards.append(trace_detection(msg_id=f"tr-r{n}", service=svc, evidence=[ev]))
+    inc = incident(*cards)
+    inc.level = level
+    return inc
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_all_candidates_unimplemented_escalates_even_at_level_1(monkeypatch, capsys, level):
+    quiet_agents(monkeypatch)
+    inc = run(route_incident(level))
+    assert inc.cause == "downstream_dependency" and inc.confidence == 0.8 and inc.cause_reason is None
+    assert inc.status == "escalated" and inc.is_open and inc.actions == [] and inc.gate_decisions == []
+    assert inc.note == "원인 downstream_dependency — 자동 조치 없음(미구현 A15, A17, A16), 사람 확인 필요"
+    assert [a["action_id"] for a in inc.action_plan] == ["A15", "A17", "A16"]
+    assert all(a["excluded"] and a["kind"] == "unimplemented" for a in inc.action_plan)
+    assert inc.diagnosing_timer is None                     # "조치 가능 단계 대기" 로 가지 않았다
+    out = capsys.readouterr().out
+    assert "EV-13 생성: ts-route-service 로 향하는 2개 호출자" in out and "escalated: 원인 downstream_dependency" in out
+    assert "조치 가능 단계 대기" not in out
+
+
+def test_level_excluded_candidate_keeps_waiting_at_level_1(monkeypatch, capsys):
+    """단계 때문에 제외된 후보가 하나라도 있으면 기존 동작 — L1 은 '조치 가능 단계 대기' diagnosing, L2+ 는 '단계 N … 후보 없음' escalated."""
+    from rca.planner import EXCLUDED_LEVEL, EXCLUDED_UNIMPLEMENTED, Plan
+    fake_agents(monkeypatch)
+    monkeypatch.setattr(pipeline.planner, "plan", lambda cause, level: Plan(cause, level, excluded=[
+        {"action_id": "A11", "reason": f"levels [2, 3, 4]에 {level} 없음", "kind": EXCLUDED_LEVEL},
+        {"action_id": "A99", "reason": "implemented_first에 없음 (1차 구현 밖)", "kind": EXCLUDED_UNIMPLEMENTED}]))
+    inc = incident(log_prediction(), metric_prediction())
+    inc.level = 1
+    run(inc)
+    assert inc.status == "diagnosing" and inc.cause == "memory_leak" and inc.note.startswith("조치 가능 단계 대기")
+    inc2 = run(incident(log_prediction(), metric_prediction()))
+    assert inc2.status == "escalated" and inc2.note == "단계 2에서 낼 수 있는 조치 후보 없음"
+
+
+def test_cached_tool_response_keeps_cause_across_reruns(monkeypatch, capsys):
+    """(11/29) 재진단에서 Trace 가 한 번 늦어도 직전 EV-12 응답을 써서 원인·EV-13 이 유지된다 (silent 감점 없음)."""
+    calls = {"trace": 0}
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        if (agent, tool) == ("trace", "get_evidence"):
+            calls["trace"] += 1
+            if calls["trace"] == 2:
+                return None                                  # 두 번째 호출만 10초 넘김
+            return {"type": "none", "source": "trace", "evidence": [
+                {"id": "tr-ev-tool", "ev_code": "EV-12", "detail": "ts-basic-service -> ts-route-service",
+                 "data": {"caller": "ts-basic-service", "callee": "ts-route-service"}}]}
+        return {"type": "none", "source": agent, "evidence": [], "context": {}}
+
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = route_incident(2)
+    inc.cards = inc.cards[:3]                                # Trace 카드는 gateway→route 한 장만 — basic→route 는 도구 응답에서
+    run(inc)
+    assert inc.cause == "downstream_dependency" and inc.silent_agents == []
+    asyncio.run(pipeline.run(inc, now=NOW + timedelta(seconds=120)))
+    assert inc.cause == "downstream_dependency" and inc.confidence == 0.8 and inc.silent_agents == []
+    assert "trace.get_evidence 확인 불가 — 직전 응답(120초 전) 사용" in capsys.readouterr().out

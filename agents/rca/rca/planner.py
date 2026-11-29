@@ -91,15 +91,23 @@ class ActionCandidate:
         return {"action_id": self.action_id, "name": self.name, "score": self.score}
 
 
+EXCLUDED_LEVEL = "level"                   # 카탈로그 levels 에 현재 단계가 없음 — 단계가 오르면 후보가 될 수 있다
+EXCLUDED_UNIMPLEMENTED = "unimplemented"   # implemented_first 에 없거나 actions 에 상세가 없음 — 단계가 올라도 후보가 안 된다
+
+
 @dataclass
 class Plan:
     cause: str
     level: int
     candidates: list[ActionCandidate] = field(default_factory=list)    # 점수 높은 순, 제외된 것 빼고
-    excluded: list[dict] = field(default_factory=list)                 # [{"action_id", "reason"}]
+    excluded: list[dict] = field(default_factory=list)                 # [{"action_id", "reason", "kind": EXCLUDED_LEVEL | EXCLUDED_UNIMPLEMENTED}]
 
     def ids(self) -> list[str]:
         return [c.action_id for c in self.candidates]
+
+    def excluded_ids(self, kind: str) -> list[str]:
+        """kind(EXCLUDED_LEVEL·EXCLUDED_UNIMPLEMENTED) 로 제외된 action_id 들 (점수 순)."""
+        return [e["action_id"] for e in self.excluded if e.get("kind") == kind]
 
 
 def load_catalog(path: Path = CATALOG_PATH) -> dict:
@@ -167,18 +175,19 @@ class Planner:
 
     # ---- 후보 ----
     def plan(self, cause: str, level: int) -> Plan:
-        """그 칸의 조치를 점수순으로. implemented_first에 없거나 카탈로그 levels에 현재 단계가 없으면 제외(이유 기록)."""
+        """그 칸의 조치를 점수순으로. implemented_first에 없거나 카탈로그 levels에 현재 단계가 없으면 제외(이유 기록).
+        제외 항목의 kind: 구현이 없어서(EXCLUDED_UNIMPLEMENTED — 단계가 올라도 후보가 안 됨) / 단계 때문에(EXCLUDED_LEVEL)."""
         plan = Plan(cause, level)
         implemented = set(self.catalog.get("implemented_first") or [])
         actions = self.catalog["actions"]
         for action_id, score in sorted(self.cell(cause, level).items(), key=lambda kv: -kv[1]):
             spec = actions.get(action_id)
             if action_id not in implemented:
-                plan.excluded.append({"action_id": action_id, "reason": "implemented_first에 없음 (1차 구현 밖)"})
+                plan.excluded.append({"action_id": action_id, "reason": "implemented_first에 없음 (1차 구현 밖)", "kind": EXCLUDED_UNIMPLEMENTED})
             elif spec is None:
-                plan.excluded.append({"action_id": action_id, "reason": "action_catalog.yaml actions에 상세 없음"})
+                plan.excluded.append({"action_id": action_id, "reason": "action_catalog.yaml actions에 상세 없음", "kind": EXCLUDED_UNIMPLEMENTED})
             elif level not in (spec.get("levels") or []):
-                plan.excluded.append({"action_id": action_id, "reason": f"levels {spec.get('levels')}에 {level} 없음"})
+                plan.excluded.append({"action_id": action_id, "reason": f"levels {spec.get('levels')}에 {level} 없음", "kind": EXCLUDED_LEVEL})
             else:
                 plan.candidates.append(ActionCandidate(action_id, score, spec))
         return plan
