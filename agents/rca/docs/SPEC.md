@@ -85,7 +85,19 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 L1 `diagnosing`("원인 불명 — 추가 증거 대기" · "조치 가능 단계 대기")은 열린 뒤 `policy.yaml diagnosing_close_s`(1800초) 안에 조치 단계로 못 가면
 `status: expired`, note `예측 뒤 추가 증거 없음 (1800초)`로 닫는다 (store_evaluation 없음). 그 뒤 같은 서비스 카드는 새 INC.
 
-**직전 장애 연결 (11/26)**: 새 장애가 열릴 때 같은 서비스의 직전 장애가 `policy.yaml relink_s`(600초) 안에 닫혔으면 `previous_incident_id`에 그 id를 둔다 (`get_incident`에 보임, 아니면 null). 증거는 이어받지 않는다.
+**직전 장애 연결 (11/26)**: 새 장애가 열릴 때 같은 서비스의 직전 장애가 `policy.yaml relink_s`(600초) 안에 닫혔으면 `previous_incident_id`에 그 id를 둔다 (`get_incident`에 보임, 아니면 null).
+(11/29) 앞 장애의 **카드 증거를 이어받는다**: 진단 때 앞 장애의 카드 중 RCA가 받은 시각이 지금부터 `policy.yaml evidence_reuse_s`(600초) 안인 것의 evidence를 함께 본다 (같은 증거 id는 한 번만). 더 오래된 카드는 안 본다 — 11/26 route INC-005가 "필수 EV-12 없음"으로 되돌아가던 문제.
+
+**증거 재사용 (11/29)**: 재진단마다 도구 6개를 다시 부르는데 한 번 실패(5초 타임아웃 → None)하면 직전에 받은 증거까지 사라졌다. 이제 도구별 **마지막 성공 응답**을 장애 안에 두고(`evidence_cache`, `get_incident`에는 안 보임),
+이번 호출이 None이면 그 응답이 `evidence_reuse_s` 안이면 대신 쓴다 — 로그 `trace.get_evidence 확인 불가 — 직전 응답(130초 전) 사용`. 이때 그 에이전트는 `silent_agents`(신뢰도 −0.1)에 넣지 않는다. 캐시가 없거나 오래됐으면 지금처럼 "확인 불가"·silent.
+
+**RCA가 만드는 증거 EV-13 (11/29)**: Trace는 EV-13(장애 전파 경로)을 보내지 않는다. 수집이 끝난 뒤 EV-12들의 `data.caller`/`data.callee`를 보고 **같은 callee로 향하는 서로 다른 caller가 2개 이상**이면 RCA가 EV-13 하나를 만든다 —
+`source: "rca"`, `id: rca-ev13-<callee>`, detail `ts-route-service 로 향하는 2개 호출자(ts-gateway-service, ts-basic-service)에서 구간 지연 — 전파`, data `{callee, callers, derived_from: "EV-12"}`. caller/callee 없는 EV-12는 세지 않고, 같은 caller가 여러 번이면 하나로 본다.
+`evidence_refs`(store_evaluation)에 `{source: "rca", evidence_id: "rca-ev13-…"}`로 들어간다. `cause_rules.yaml downstream_dependency.supporting`은 `[EV-13, EV-01]` — EV-12 두 장(두 caller) + EV-10 + EV-01이면 0.8(min_to_act), EV-12 한 장이면 0.7.
+
+**자동 조치가 없는 원인 (11/29)**: 원인은 나왔는데 `main_actions`가 전부 카탈로그에 실행 정의가 없어(`implemented_first` 밖 — downstream_dependency의 A15·A17·A16 등) 제외됐으면 단계와 상관없이(L1 포함) `escalated`,
+note `원인 downstream_dependency — 자동 조치 없음(미구현 A15, A17, A16), 사람 확인 필요`. 단계가 올라도 조치가 생기지 않으므로 L1 "조치 가능 단계 대기"(30분)로 기다리지 않는다. 단계 때문에 제외된 후보(`action_plan[].kind: "level"`)가 하나라도 있으면 기존 동작.
+`cause`·`confidence`·`action_plan`은 그대로 `get_incident`에 남고, `action_plan[]`의 제외 항목에 `kind` (`level` 단계 때문 · `unimplemented` 구현 없음)가 붙는다. `escalated_close_s` 뒤 닫힘(마지막 카드 기준)은 같다.
 
 ### approve_action(incident_id, action_id, decision, approver, note?) — 인자만 (11/19, 승인 대기)
 사람(운영자·시연자)이 부른다. `decision` ∈ `approve` `reject`. 봉투가 아니라 인자만. `awaiting_approval`(아래 **승인 모드** `wait`, 또는 `recommend`에서 auto 후보가 없을 때)에만 받는다.
@@ -134,6 +146,7 @@ status 값: `received diagnosing planned awaiting_approval executing verifying r
 11/19 추가(승인 대기): `pending_approval`(`awaiting_approval`일 때 `{kind: "waiting", action_id, gate, reason, requested_at, expires_at, cards_since, last_card_at}`,
 recommend 모드에서 추천만 남았으면 `{kind: "recommendation", …(expires_at 없음)}`, 아니면 null — 11/20 `kind`·`cards_since`·`last_card_at`) ·
 `gate_decisions[].approved_by`·`approved_at`(승인된 판정에만) · `actions[].gate`가 `require_approval`이면 사람이 승인해 실행된 조치.
+11/29 추가: `action_plan[]` 제외 항목(`excluded: true`)에 `kind` — `level`(카탈로그 levels에 현재 단계가 없음) · `unimplemented`(implemented_first 밖·상세 없음). 후보 항목(`score`)에는 없다.
 11/17 추가 필드: `symptom`(진단 때 search_cases에 보낸 query 문장) · `outcome`(검증 카드 값) · `evaluation`(store_evaluation 응답, 확인 불가면 null)
 · `actions[].target`(dry-run에 채운 값. A3면 `{value, current_memory, assumed}`) · `actions[].parameters`(start_verification에 보낸 것).
 11/17 추가(실행 주): `actions[].executed`(실제 적용 결과 `{ok, command, output, at}`, dry-run까지만이면 null) · `actions[].rollback_command`(실행 때 채운 롤백 명령, 없으면 null)

@@ -30,7 +30,7 @@ def test_plan_memory_leak_level2(p):
     plan = p.plan("memory_leak", 2)
     assert plan.ids() == ["A11", "A3"]                # A7은 levels [3, 4]라 제외
     assert plan.candidates[0].name == "rollback" and plan.candidates[0].reversible is True
-    assert plan.excluded == [{"action_id": "A7", "reason": f"levels {CATALOG['actions']['A7']['levels']}에 2 없음"}]
+    assert plan.excluded == [{"action_id": "A7", "reason": f"levels {CATALOG['actions']['A7']['levels']}에 2 없음", "kind": "level"}]
 
 
 def test_plan_memory_leak_level3_includes_a7(p):
@@ -111,3 +111,17 @@ def test_legacy_approval_wait_s_key_is_still_read(tmp_path):
     only_mode = tmp_path / "mode.yaml"
     only_mode.write_text("approval:\n  mode: wait\n", encoding="utf-8")
     assert planner.load_policy(only_mode)["approval"] == {"mode": "wait", "wait_s": 600}
+
+
+# ---- (11/29) 제외 종류: 단계 때문에(level) / 구현이 없어(unimplemented) — pipeline 이 "조치 가능 단계 대기"냐 "자동 조치 없음" 이냐를 가른다 ----
+def test_excluded_entries_carry_kind(p):
+    plan = p.plan("downstream_dependency", 2)
+    assert plan.ids() == [] and plan.excluded_ids(planner.EXCLUDED_UNIMPLEMENTED) == ["A15", "A17", "A16"]
+    assert plan.excluded_ids(planner.EXCLUDED_LEVEL) == []
+    assert all(e["kind"] == "unimplemented" and "implemented_first" in e["reason"] for e in plan.excluded)
+    leak = p.plan("memory_leak", 1)
+    assert leak.ids() == ["A3"] and leak.excluded_ids(planner.EXCLUDED_LEVEL) == ["A11", "A7"]
+    assert leak.excluded_ids(planner.EXCLUDED_UNIMPLEMENTED) == []
+    mixed = p.plan("resource_shortage", 4)                 # A1 은 levels [1, 2, 3] 밖, A2·A4 는 미구현
+    assert mixed.excluded_ids(planner.EXCLUDED_LEVEL) == ["A1"] and mixed.excluded_ids(planner.EXCLUDED_UNIMPLEMENTED) == ["A2", "A4"]
+    assert (planner.EXCLUDED_LEVEL, planner.EXCLUDED_UNIMPLEMENTED) == ("level", "unimplemented")

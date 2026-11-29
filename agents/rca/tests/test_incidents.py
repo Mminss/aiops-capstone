@@ -57,3 +57,18 @@ def test_previous_incident_id_links_incident_closed_within_relink_s():
     fourth, _ = s.attach_or_open(Envelope(**metric_prediction(msg_id="met-4")), 2, NOW + timedelta(seconds=1710))
     assert fourth.previous_incident_id is None                                            # relink_s 없음 → 안 본다
     assert s.last_closed_for("ts-order-service") is third and s.last_closed_for("ts-payment-service") is None
+
+
+def test_card_received_times_and_previous_reference():
+    """(11/29) 카드마다 받은 시각(card_received[msg_id]) — 보관됐던 Level 0 카드는 보관 시각. 직전 장애는 previous 로 객체 참조도 건다."""
+    s = IncidentStore()
+    assert s.attach_or_open(Envelope(**log_prediction()), 0, NOW) is None
+    inc, _ = s.attach_or_open(Envelope(**metric_prediction()), 2, NOW + timedelta(seconds=60))
+    s.attach_or_open(Envelope(**metric_prediction(msg_id="met-2")), 2, NOW + timedelta(seconds=90))
+    assert inc.card_received == {"log-20261109-052000-ts-order": NOW, "met-20261109-052100-ts-order": NOW + timedelta(seconds=60),
+                                 "met-2": NOW + timedelta(seconds=90)}
+    assert inc.previous is None
+    inc.close("escalated", "원인 없음", NOW + timedelta(seconds=100))
+    nxt, _ = s.attach_or_open(Envelope(**metric_prediction(msg_id="met-3")), 2, NOW + timedelta(seconds=200), relink_s=600)
+    assert nxt.previous is inc and nxt.previous_incident_id == inc.incident_id
+    assert "previous" not in nxt.view() and "card_received" not in nxt.view() and "evidence_cache" not in nxt.view()
