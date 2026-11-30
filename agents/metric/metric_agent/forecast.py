@@ -19,7 +19,7 @@ CTX, HOR, STEP_S, TOPK = 60, 30, 10, 3
 SD_FLOOR = 0.05   # 로그 공간 표준편차 하한 (≈5%). 평평하던 값이 튀면 정규화 값이 수천 배로 커지는 것 방지
 Z_CLIP = 10.0     # 학습 정답 상한 — 문맥이 0 근처였다가 튀는 창이 손실을 독차지하지 않게
 MODEL_VER = "patchtst-re2-v1"   # 체크포인트에 model_ver 가 없을 때
-MEM_LIMIT_MIB = 1024            # ponytail: worker01 대상 5개 서비스 limit 1Gi 고정. 서비스마다 다르면 KSM limit 조회로
+MEM_LIMIT_MIB = 1024            # worker01 학습 때 limit 1Gi. 운영은 promql mem_limit_mib 로 읽고, 못 읽을 때만 이 값
 
 
 def normalize(X: np.ndarray):
@@ -101,7 +101,11 @@ class PatchTSTPredictor:
         default_p99 = float(self.policy["normal"]["max_p99_ms"])
         targets = [("p99_ms", self.p99_thr_ms.get(service, default_p99), self.sigma.get("latency-99", self.sigma.get("latency-90")))]
         if "mem" in self.sigma:
-            targets.append(("mem_mib", 0.9 * MEM_LIMIT_MIB, self.sigma["mem"]))
+            try:   # 실제 limit (A3 로 올리면 기준도 올라감). 못 읽으면 학습 때 limit
+                limit = await self.source.instant(service, "mem_limit_mib", 60, at) or MEM_LIMIT_MIB
+            except Exception:
+                limit = MEM_LIMIT_MIB
+            targets.append(("mem_mib", 0.9 * limit, self.sigma["mem"]))
         out = []
         for metric, thr, sigma in targets:
             x = await self.source.series(service, metric, at - timedelta(seconds=CTX * self.step_s), at, self.step_s)

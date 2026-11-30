@@ -28,3 +28,6 @@ cpu_cores: sum(rate(container_cpu_usage_seconds_total{namespace="train-ticket",p
 mem_mib: sum(container_memory_working_set_bytes{namespace="train-ticket",pod=~"$service-.*",container!="",container!="POD"}) / 1048576
 
 restarts: sum(increase(kube_pod_container_status_restarts_total{namespace="train-ticket",pod=~"$service-.*"}[$window]))  # kube-state-metrics
+
+# 메모리 limit 합 (mem_mib 와 같은 범위로 합산). 예측 기준 = 0.9 × 이 값. A3 로 limit 을 올리면 기준도 따라 올라 검증이 맞게 나온다
+mem_limit_mib: sum(kube_pod_container_resource_limits{namespace="train-ticket",pod=~"$service-.*",resource="memory",container!=""}) / 1048576  # kube-state-metrics
