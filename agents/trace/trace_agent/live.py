@@ -141,7 +141,7 @@ class LiveAnalyzer:
         detections = [staged.update(row) for row in stats]
         return spans, topology, detections, staged
 
-    def _persist(self, start, end, spans, cards):
+    def _persist(self, start, end, spans, cards, observations):
         if spans:
             self.store.save_spans(spans)
         for card in cards:
@@ -150,7 +150,12 @@ class LiveAnalyzer:
                 self.emit("card_created", msg_id=card["msg_id"], service=card["service"],
                           evidence_ids=[e["id"] for e in card["evidence"]],
                           window_from=window["from"], window_to=window["to"])
+        self.store.save_latency_observations(observations)
         self.store.finish_window(start, end, "processed" if spans else "no_data")
+        if observations:
+            self.emit("latency_observations_saved", window_from=to_iso(start), window_to=to_iso(end),
+                      evidence_ids=[item["evidence"][0]["id"] for item in observations],
+                      observation_count=len(observations), services=list(self.services))
 
     async def skip(self, start, end):
         if self.pending is not None:
@@ -199,7 +204,7 @@ class LiveAnalyzer:
             context_start = perf_counter()
             contexts = dict(zip(targets, await asyncio.gather(*(context(s, *bounds[s]) for s in targets))))
             context_ms = (perf_counter() - context_start) * 1000
-            cards = []
+            cards, observations = [], []
             for detection in detections:
                 row = detection.assessment.stats
                 self.emit("edge_assessed", service=row.callee, caller=row.caller,
@@ -207,6 +212,9 @@ class LiveAnalyzer:
                           p95_ms=row.p95_ms, sample_count=row.sample_count,
                           status=detection.assessment.status, transition=detection.event)
                 card = self.builder.build_detection(detection, metric_context=contexts.get(row.callee))
+                should_report = card is not None
+                if card is None:
+                    card = self.builder.build_ongoing(detection, metric_context=contexts.get(row.callee))
                 if card is None:
                     continue
                 # 측정 구간의 caller/callee는 보존하고 장애가 관측된 서비스로 전송한다.
@@ -214,17 +222,19 @@ class LiveAnalyzer:
                 card["msg_id"] = self.ids.msg_id(row.callee)
                 card["context"].update({"data_mode": "tempo_live", "service_scope": "callee",
                                         "metric_context_status": "available" if contexts.get(row.callee) else "unavailable"})
-                cards.append(card)
-            self.pending = (start, end, spans, cards, staged)
+                observations.append(card)
+                if should_report:
+                    cards.append(card)
+            self.pending = (start, end, spans, cards, observations, staged)
             self.emit("window_staged", window_from=to_iso(start), window_to=to_iso(end),
                       collection_ms=round((fetched - began) * 1000, 3),
                       analysis_ms=round((analyzed - fetched) * 1000, 3),
                       metric_context_ms=round(context_ms, 3))
-        left, right, spans, cards, staged = self.pending
+        left, right, spans, cards, observations, staged = self.pending
         if (left, right) != (start, end):
             raise RuntimeError("저장에 실패한 구간을 먼저 재처리해야 합니다")
         storage_start = perf_counter()
-        write = asyncio.create_task(asyncio.to_thread(self._persist, start, end, spans, cards))
+        write = asyncio.create_task(asyncio.to_thread(self._persist, start, end, spans, cards, observations))
         try:
             await asyncio.shield(write)
         except asyncio.CancelledError:
@@ -272,13 +282,15 @@ async def collect_loop(analyzer, *, window_s, settle_s, poll_s, max_lag_s=60):
         cursor, failures = end, 0
 
 
-async def maintenance_loop(store, emit):
+async def maintenance_loop(store, emit, *, span_retention_hours=3):
     # Retention no longer scans the entire growing DB on every analysis window.
     while True:
         await asyncio.sleep(60)
         started = perf_counter()
-        await asyncio.to_thread(store.prune, now_utc() - timedelta(hours=24))
-        emit("retention_pruned", duration_ms=round((perf_counter() - started) * 1000, 3))
+        cutoff = now_utc() - timedelta(hours=span_retention_hours)
+        await asyncio.to_thread(store.prune, cutoff)
+        emit("retention_pruned", duration_ms=round((perf_counter() - started) * 1000, 3),
+             span_retention_hours=span_retention_hours, before=to_iso(cutoff))
 
 
 async def report_loop(reporter, store, emit, *, poll_s):
@@ -355,10 +367,12 @@ async def run_service(args, emit):
              rca_url=args.rca_url, services=list(args.services), baseline_version=groups[0].settings.version,
              service_windows=windows, collection_window_s=min(windows.values()), limit=args.limit,
              fetch_concurrency=getattr(args, "fetch_concurrency", 4),
-             max_lag_s=getattr(args, "max_lag_s", 60))
+             max_lag_s=getattr(args, "max_lag_s", 60),
+             span_retention_hours=getattr(args, "span_retention_hours", 3))
         tasks = [asyncio.create_task(mcp.run_streamable_http_async()),
                  asyncio.create_task(report_loop(reporter, store, emit, poll_s=args.poll_s)),
-                 asyncio.create_task(maintenance_loop(store, emit))]
+                 asyncio.create_task(maintenance_loop(store, emit,
+                     span_retention_hours=getattr(args, "span_retention_hours", 3)))]
         tasks.extend(asyncio.create_task(collect_loop(
             analyzer, window_s=group.window_s, settle_s=args.settle_s, poll_s=args.poll_s,
             max_lag_s=getattr(args, "max_lag_s", 60))) for group, analyzer in analyzers)
@@ -441,6 +455,8 @@ def main(argv=None):
                         help="수집 대기를 제외한 밀림 상한. 초과 시 최신 구간으로 이동")
     parser.add_argument("--calibration-max-traces", type=int, default=5000,
                         help="기준선 작성의 고유 Trace 상한")
+    parser.add_argument("--span-retention-hours", type=float, default=3,
+                        help="Span·처리 구간·조회 근거 보관 시간 (1~24시간, 기본 3)")
     parser.add_argument("--settle-s", type=int, default=15)
     parser.add_argument("--poll-s", type=float, default=5.0)
     parser.add_argument("--limit", type=int, default=100)
@@ -468,6 +484,8 @@ def main(argv=None):
         parser.error("max-lag-s는 0~3600이어야 합니다")
     if not 1 <= args.calibration_max_traces <= 100000:
         parser.error("calibration-max-traces는 1~100000이어야 합니다")
+    if not math.isfinite(args.span_retention_hours) or not 1 <= args.span_retention_hours <= 24:
+        parser.error("span-retention-hours는 1~24시간 범위의 유한한 수여야 합니다")
     try:
         service_windows(args.services, args.window_s, args.service_window)
     except ValueError as exc:
