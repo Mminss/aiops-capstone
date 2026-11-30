@@ -2,6 +2,8 @@
 import json
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from rca import actuator, gate, planner
 from rca.cause import CauseResult
 from rca.gate import State
@@ -50,10 +52,39 @@ def test_low_confidence_requires_approval():
 
 
 def test_high_cpu_holds_at_gate_2():
-    d = check(state=good_state(cpu_ratio=0.8))
+    d = check(c=cand("A11"), state=good_state(cpu_ratio=0.8))            # 기본(impact_check 없음): replicas·cpu_ratio 둘 다 본다
     assert d.result == "hold" and d.gate == 2 and d.gate_name == "impact"
-    assert str(POLICY["impact_check"]["max_cpu_ratio"]) in d.reason
+    assert str(POLICY["impact_check"]["max_cpu_ratio"]) in d.reason and "cpu_ratio 0.80" in d.reason
     assert len(d.checks) == 2 and d.dry_run is None       # 게이트 3까지 안 감
+
+
+# ---- (11/30, #51) 게이트 2 조건은 조치별 — A3(메모리 한도 상향)는 replicas 만 본다 (카탈로그 impact_check: [replicas]) ----
+def test_a3_ignores_cpu_ratio_at_gate_2():
+    """11/29 INC-004: OOM 뒤 JVM 재시작으로 cpu_ratio 0.99 → A3 가 "cpu_ratio 0.99 < 0.6 불만족" 으로 보류됐던 것. A3 는 cpu_ratio 를 안 본다."""
+    d = check(state=good_state(cpu_ratio=0.99))
+    assert d.result == "auto" and d.checks[1]["result"] == "pass"
+    assert d.checks[1]["reason"] == "대체 규칙 만족: replicas 3 ≥ 1, cpu_ratio 조건 제외 (A3 impact_check)"
+    held = check(c=cand("A11"), state=good_state(cpu_ratio=0.99))        # 다른 조치는 그대로 보류
+    assert held.result == "hold" and held.gate == 2 and "cpu_ratio 0.99 < 0.6" in held.reason and "조건 제외" not in held.reason
+    low = check(state=good_state(replicas=0, cpu_ratio=0.1))             # A3 도 replicas 조건은 본다
+    assert low.result == "hold" and low.gate == 2 and low.reason == "대체 규칙 불만족: replicas 0 ≥ 1, cpu_ratio 조건 제외 (A3 impact_check)"
+
+
+def test_a3_passes_gate_2_without_cpu_ratio_data():
+    """안 보는 값(cpu_ratio)은 None 이어도 insufficient_data 로 보류하지 않는다. 보는 값(replicas)이 없으면 보류."""
+    d = check(state=State(replicas=3, cpu_ratio=None))
+    assert d.result == "auto" and d.checks[1]["result"] == "pass" and "cpu_ratio 조건 제외" in d.checks[1]["reason"]
+    assert check(c=cand("A11"), state=State(replicas=3, cpu_ratio=None)).reason == "insufficient_data: cpu_ratio=None"
+    assert check(state=State(replicas=None, cpu_ratio=None)).reason == "insufficient_data: replicas=None"
+
+
+def test_impact_check_from_catalog_and_unknown_value_is_error():
+    from rca.planner import ActionCandidate, load_catalog
+    assert cand("A3").impact_check == ["replicas"] and cand("A11").impact_check == ["replicas", "cpu_ratio"]
+    assert load_catalog()["actions"]["A3"]["impact_check"] == ["replicas"]
+    bad = ActionCandidate("A3", 1.0, {**load_catalog()["actions"]["A3"], "impact_check": ["replicas", "latency"]})
+    with pytest.raises(ValueError, match="impact_check"):
+        check(c=bad)
 
 
 def test_insufficient_data_holds_at_gate_2():
@@ -97,12 +128,15 @@ def test_a11_needs_known_schema_changed():
 
 
 def test_assumed_values_are_marked_in_impact_reason():
-    marked = check(state=good_state(assumed=["replicas", "cpu_limit_cores"]))
-    plain = check()
-    assert marked.result == plain.result == "auto"
+    marked = check(c=cand("A11"), state=good_state(assumed=["replicas", "cpu_limit_cores"]))
+    plain = check(c=cand("A11"))
+    assert marked.result == plain.result == "require_approval" and marked.gate == plain.gate == 5    # 게이트 2 는 둘 다 통과
     assert marked.checks[1]["reason"].endswith("(가정값)") and "(가정값)" not in plain.checks[1]["reason"]
-    held = check(state=good_state(cpu_ratio=0.8, assumed=["cpu_limit_cores"]))
+    held = check(c=cand("A11"), state=good_state(cpu_ratio=0.8, assumed=["cpu_limit_cores"]))
     assert held.gate == 2 and held.reason.endswith("(가정값)")
+    # A3 는 cpu_ratio 를 안 보므로 cpu_limit_cores 가정값은 표시하지 않고, replicas 가정값만 표시한다
+    assert "(가정값)" not in check(state=good_state(assumed=["cpu_limit_cores"])).checks[1]["reason"]
+    assert check(state=good_state(assumed=["replicas"])).checks[1]["reason"] == "대체 규칙 만족: replicas 3 ≥ 1 (가정값), cpu_ratio 조건 제외 (A3 impact_check)"
 
 
 def test_dry_run_failure_blocks_at_gate_3(monkeypatch):

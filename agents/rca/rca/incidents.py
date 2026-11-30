@@ -1,10 +1,21 @@
-"""장애 묶기, incident_id 발급, 상태, msg_id 중복 제거. 상태는 메모리에만."""
+"""장애 묶기, incident_id 발급, 상태, msg_id 중복 제거. 상태는 메모리에만 — 단 INC 번호의 마지막 값만 data/incident_seq.json 에 (11/30).
+
+(11/30, #51) RCA 를 다시 띄우면 INC 번호가 001 부터 다시 시작해 그날 앞서 뽑은 결과 파일(data/INC-….json)이 덮어써졌다.
+IncidentStore.new_id 는 번호를 뽑을 때마다 {day, seq} 를 seq_path(기본 DATA_DIR/incident_seq.json)에 쓰고, 처음 뽑을 때 그 파일을 읽어 이어 간다.
+파일이 없거나 깨졌으면(JSON 아님·키 없음·형식 다름) 지금처럼 001 부터. 쓰기 실패는 로그만 (서버는 산다). 테스트는 conftest 가 DATA_DIR 을 tmp_path 로."""
+import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from common.envelope import Envelope
+from rca.logline import say
 
 KEEP_SECONDS = 600     # Level 0 카드를 보조 증거로 들고 있는 시간 (SPEC 2절 note)
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"      # planner.DATA_DIR 와 같은 곳. 테스트(conftest)가 tmp_path 로 바꿔 끼운다
+SEQ_FILE = "incident_seq.json"                               # {"day": "YYYYMMDD", "seq": N} — 마지막으로 발급한 INC 번호
+_DAY = re.compile(r"^\d{8}$")
 
 
 def iso(dt: datetime) -> str:
@@ -43,6 +54,8 @@ class Incident:
     card_received: dict[str, datetime] = field(default_factory=dict, repr=False)   # msg_id → 카드를 받은 시각 (evidence.collect 가 앞 장애 카드의 나이를 본다)
     evidence_cache: dict = field(default_factory=dict, repr=False)   # (agent, tool) → {at, response}: 도구별 마지막 성공 응답. 이번 호출이 실패하면 evidence_reuse_s 안이면 재사용. view() 에는 안 넣는다
     previous: object = field(default=None, repr=False)           # previous_incident_id 의 Incident 객체 (attach_or_open 이 건다) — 앞 장애의 카드 증거를 이어받기 위해
+    inherited_evidence: list[dict] = field(default_factory=list)  # (11/30) 앞 장애 카드에서 이어받은 증거 [{source, evidence_id, ev_code, msg_id, from_incident}] — evidence.collect 가 채운다
+    close_held_at: datetime | None = field(default=None, repr=False)   # (11/30) escalated 닫기 확인에서 "아직 이상" 으로 보류한 마지막 시각 — 닫기 타이머 기준에 들어간다
     last_run_at: datetime | None = None                          # 마지막 pipeline.run 시작 시각 — 카드가 붙을 때 재진단할지 보는 기준
     closed_at: datetime | None = None
     cards: list[Envelope] = field(default_factory=list)
@@ -102,6 +115,7 @@ class Incident:
             "pending_approval": self.pending_approval,
             "note": self.note,
             "symptom": self.symptom,
+            "inherited_evidence": self.inherited_evidence,
             "outcome": self.outcome,
             "evaluation": self.evaluation,
             "llm": self.llm,
@@ -112,19 +126,52 @@ class Incident:
 
 
 class IncidentStore:
-    def __init__(self):
+    def __init__(self, seq_path: Path | None = None):
         self.incidents: dict[str, Incident] = {}
         self.seen_msg: dict[str, dict] = {}            # msg_id → 처음 돌려준 응답
         self.kept: dict[str, list[tuple[datetime, Envelope]]] = {}   # 서비스별 Level 0 카드
+        self._seq_path = seq_path                       # None 이면 처음 쓸 때 DATA_DIR/SEQ_FILE (모듈 DATA_DIR 을 그때 읽는다 — 테스트가 바꿔 끼움)
         self._day = ""
         self._seq = 0
+        self._loaded = False
+
+    @property
+    def seq_path(self) -> Path:
+        return self._seq_path if self._seq_path is not None else DATA_DIR / SEQ_FILE
+
+    def _load_seq(self):
+        """처음 번호를 뽑을 때 한 번: 파일의 {day, seq} 를 읽어 이어 간다. 없거나 깨졌으면 001 부터 (로그 한 줄)."""
+        self._loaded = True
+        path = self.seq_path
+        if not path.exists():
+            return
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            day, seq = saved["day"], saved["seq"]
+            if not (isinstance(day, str) and _DAY.fullmatch(day) and isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0):
+                raise ValueError(f"형식 다름: {saved!r}")
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            say(f"{path.name} 읽기 실패 ({type(e).__name__}: {e}) — INC 번호는 001 부터")
+            return
+        self._day, self._seq = day, seq
+        say(f"INC 번호 이어 감: {path.name} 마지막 INC-{day}-{seq:03d}")
+
+    def _save_seq(self):
+        try:
+            self.seq_path.parent.mkdir(parents=True, exist_ok=True)
+            self.seq_path.write_text(json.dumps({"day": self._day, "seq": self._seq}), encoding="utf-8")
+        except OSError as e:                            # 번호 파일 때문에 서버가 죽지 않는다 — 다음 재시작에선 이어 가지 못할 뿐
+            say(f"{self.seq_path.name} 쓰기 실패 ({type(e).__name__}: {e})")
 
     def new_id(self, now: datetime) -> str:
-        """INC-YYYYMMDD-NNN. UTC 날짜가 바뀌면 001부터."""
+        """INC-YYYYMMDD-NNN. UTC 날짜가 바뀌면 001부터. 마지막 번호는 seq_path 에 남겨 재시작 뒤에도 이어 간다."""
+        if not self._loaded:
+            self._load_seq()
         day = now.astimezone(timezone.utc).strftime("%Y%m%d")
         if day != self._day:
             self._day, self._seq = day, 0
         self._seq += 1
+        self._save_seq()
         return f"INC-{day}-{self._seq:03d}"
 
     def open_for(self, service: str) -> Incident | None:

@@ -403,8 +403,16 @@ def test_report_strips_markdown_fence(monkeypatch):
     assert asyncio.run(llm.report({"incident_id": "INC-1"})) == REPORT
 
 
+def executed_a3(monkeypatch):
+    """(11/30) 검증 카드로 닫히는(resolved) 경로는 실제 실행된 조치뿐 — 가짜 kubectl + RCA_EXECUTE=1. dry-run 은 열린 escalated 로 남아 타이머로 닫힌다."""
+    from tests.test_actuator import fake_deployment
+    fake_deployment(monkeypatch)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+
+
 def test_report_after_close_goes_to_get_incident_only(monkeypatch, capsys):
     fake = llm_on(monkeypatch)
+    executed_a3(monkeypatch)
 
     async def then(inc_id):
         res = server.report_verification(verification_card(inc_id, 1))
@@ -418,7 +426,7 @@ def test_report_after_close_goes_to_get_incident_only(monkeypatch, capsys):
     assert inc["report"] == REPORT and inc["llm"]["cause_reason"] == EXPLAIN["cause_reason"]
     assert inc["evaluation"] == {"accepted": True, "knowledge_id": "KN-0032"}
     se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
-    assert len(se) == 1 and "report" not in se[0] and "llm" not in se[0]
+    assert len(se) == 1 and "report" not in se[0] and "llm" not in se[0] and se[0]["executed"] is True
     assert fake.features().count("report") == 1
     _, body = fake.requests[-1]
     assert '"status": "resolved"' in body["messages"][0]["content"]      # 닫힌 뒤의 incident_view
@@ -427,6 +435,7 @@ def test_report_after_close_goes_to_get_incident_only(monkeypatch, capsys):
 
 def test_provider_none_never_calls_transport(monkeypatch, capsys):
     hits = transport_counter(monkeypatch)
+    executed_a3(monkeypatch)
 
     async def then(inc_id):
         return server.report_verification(verification_card(inc_id, 1))
@@ -477,6 +486,9 @@ def test_prompts_explain_how_to_read_fields():
         assert "dry_run.ok" in t and "gate_decisions[].result" in t and "(가정값)" in t, name
         for status in ("verifying", "resolved", "escalated", "rolled_back", "expired"):
             assert status in t, (name, status)
+        # (11/30) dry-run 까지만인 장애의 검증 결과는 참고값 — "해결됐다" 금지 · reward null · evaluation.stored false · 이어받은 증거
+        assert '"dry-run 까지만 — …"' in t and "참고값" in t and "actions[].reward 가 없고" in t and "evaluation 은 null" in t, name
+        assert "inherited_evidence" in t, name
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openai"])
@@ -506,6 +518,7 @@ def test_truncated_report_is_kept_with_log(monkeypatch, capsys):
 # ---- 보고서는 설명 뒤에 (실제 호출에서 report 가 explain 과 동시에 돌아 "cause_reason은 null" 이라고 썼던 것) ----
 def test_report_waits_for_slow_explain(monkeypatch, capsys):
     fake = llm_on(monkeypatch, delay={"explain": 3.0})
+    executed_a3(monkeypatch)
 
     async def then(inc_id):
         assert server.store.incidents[inc_id].llm is None and not server.store.incidents[inc_id].llm_task.done()
@@ -526,6 +539,7 @@ def test_report_waits_for_slow_explain(monkeypatch, capsys):
 def test_report_goes_on_without_explain_after_wait(monkeypatch, capsys):
     monkeypatch.setattr(pipeline, "REPORT_WAIT_EXPLAIN_S", 0.2)
     fake = llm_on(monkeypatch, delay={"explain": 1.0})
+    executed_a3(monkeypatch)
 
     async def then(inc_id):
         res = server.report_verification(verification_card(inc_id, 1))

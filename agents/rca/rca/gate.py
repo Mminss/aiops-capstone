@@ -7,7 +7,9 @@
 
 1 단계 허용: 카탈로그 levels
 2 영향 검토: Trace 도구가 없으므로 RCA 대체 규칙 — replicas·cpu_ratio 를 rules/policy.yaml impact_check 와 비교.
-             값이 없으면 insufficient_data 로 보류. **2차에 trace.check_action_impact 로 교체**
+             (11/30) 어떤 값을 볼지는 조치별 카탈로그 actions.<id>.impact_check (없으면 둘 다). A3 는 [replicas] — cpu_ratio 는 안 본다
+             (reason 에 "cpu_ratio 조건 제외"). 보는 값이 없으면 insufficient_data 로 보류 — 안 보는 값은 None 이어도 보류하지 않는다.
+             **2차에 trace.check_action_impact 로 교체**
 3 dry-run:  actuator.dry_run. ok None(kubectl 없음)은 경고로 통과
 4 반복 제한: action_policy.yaml global_rules.repeat_limit 과 같은 규칙 — 같은 서비스·같은 조치 N분 안 n번째면 승인
 5 정책:     action_policy.yaml global_rules 위에서부터 → actions.<id>.auto_if 전부 만족하면 auto, 아니면 defaults.otherwise.
@@ -33,6 +35,8 @@ ACTION_POLICY_PATH = ROOT / "rules" / "action_policy.yaml"
 DATA_DIR = ROOT / "data"                      # planner.DATA_DIR 와 같은 곳. 테스트가 바꿔 끼운다
 GATE_NAMES = {1: "level", 2: "impact", 3: "dry_run", 4: "repeat", 5: "policy"}
 REPEAT_KEY = re.compile(r"same_action_same_service_within_(\d+)min_gte")
+IMPACT_CHECKS = ("replicas", "cpu_ratio")                       # 게이트 2 가 볼 수 있는 값 (카탈로그 impact_check 의 허용 목록, planner 가 검사)
+ASSUMED_FOR = {"replicas": "replicas", "cpu_limit_cores": "cpu_ratio"}   # state.assumed 항목 → 그 가정값이 들어가는 조건
 
 
 @dataclass
@@ -171,12 +175,25 @@ def check(incident: Incident, result: CauseResult, cand: ActionCandidate, state:
     passed(1, f"levels {cand.levels}에 {incident.level} 있음")
 
     # 2 영향 검토 — RCA 대체 규칙. 2차에 trace.check_action_impact 로 교체
+    #   (11/30) 보는 값은 조치별 — 카탈로그 impact_check (기본 replicas·cpu_ratio 둘 다). A3(메모리 한도 상향)는 replicas 만:
+    #   cpu_ratio 조건은 남은 파드가 부하를 떠안는 조치(스케일·재시작)를 위한 것이라, OOM 뒤 JVM 재시작으로 CPU 가 높은 A3 에는 맞지 않는다
     ic = pol["impact_check"]
-    if state.replicas is None or state.cpu_ratio is None:
-        return stop(2, "hold", f"insufficient_data: replicas={state.replicas} cpu_ratio={state.cpu_ratio}")
-    cond = f"replicas {state.replicas} ≥ {ic['min_replicas']}, cpu_ratio {state.cpu_ratio:.2f} < {ic['max_cpu_ratio']}"
-    cond += " (가정값)" if state.assumed else ""
-    if not (state.replicas >= ic["min_replicas"] and state.cpu_ratio < ic["max_cpu_ratio"]):
+    wanted = cand.impact_check
+    missing = {k: getattr(state, k) for k in wanted if getattr(state, k) is None}
+    if missing:
+        return stop(2, "hold", "insufficient_data: " + " ".join(f"{k}={v}" for k, v in missing.items()))
+    parts, ok = [], True
+    if "replicas" in wanted:
+        parts.append(f"replicas {state.replicas} ≥ {ic['min_replicas']}")
+        ok = ok and state.replicas >= ic["min_replicas"]
+    if "cpu_ratio" in wanted:
+        parts.append(f"cpu_ratio {state.cpu_ratio:.2f} < {ic['max_cpu_ratio']}")
+        ok = ok and state.cpu_ratio < ic["max_cpu_ratio"]
+    assumed = [a for a in state.assumed if ASSUMED_FOR.get(a) in wanted]      # 안 보는 값의 가정값은 표시하지 않는다
+    cond = ", ".join(parts) + (" (가정값)" if assumed else "")
+    skipped = [k for k in IMPACT_CHECKS if k not in wanted]
+    cond += "".join(f", {k} 조건 제외" for k in skipped) + (f" ({cand.action_id} impact_check)" if skipped else "")
+    if not ok:
         return stop(2, "hold", f"대체 규칙 불만족: {cond}")
     passed(2, f"대체 규칙 만족: {cond}")
 

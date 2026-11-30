@@ -44,20 +44,28 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 `context`에 `action_id, t0, outcome(+1/0/−1), decided_at_s, confidence, method, revised, before, after, side_effect`.
 응답 `{accepted: true, reply_to}`. 모르는 incident_id → `unknown_incident`. `outcome`이 +1/0/−1이 아니면 `invalid_envelope`(field `context.outcome`).
 
-처리 (11/17): `context.outcome`으로 장애를 **닫는다** — 세 경우 모두 `closed_at`을 채운다.
+처리 (11/17): `context.outcome`으로 장애를 **닫는다** — 세 경우 모두 `closed_at`을 채운다. 아래 표는 **조치가 실제로 적용됐을 때**(`actions[0].executed.ok` true — 11/30).
 
 | outcome | status | note |
 |---|---|---|
 | +1 | `resolved` | null |
 | 0 | `escalated` | `조치 효과 없음 — 사람 확인` |
-| −1 (조치가 실제 적용됐고 `RCA_EXECUTE=1`이고 카탈로그 `rollback_cmd`가 있으면) | 롤백 실행 → `rolled_back` (롤백 실패면 `escalated`) | null / `롤백 실패: …` |
-| −1 (그 밖에: dry-run까지만, RCA_EXECUTE 없음, A11처럼 rollback_cmd 없음) | `escalated` | `악화 — 수동 롤백 필요` |
+| −1 (`RCA_EXECUTE=1`이고 카탈로그 `rollback_cmd`가 있으면) | 롤백 실행 → `rolled_back` (롤백 실패면 `escalated`) | null / `롤백 실패: …` |
+| −1 (그 밖에: 검증 시점에 RCA_EXECUTE 없음, A11처럼 rollback_cmd 없음) | `escalated` | `악화 — 수동 롤백 필요` |
 
 −1 롤백은 뒤에서 돈다(kubectl subprocess, to_thread). 도는 동안 `status: executing`, `note: 악화 — 롤백 실행 중`, `closed_at: null`이고 끝나면 닫힌다.
 롤백 결과는 `actions[0].rolled_back = {ok, command, output, at}`. 8절 참고.
 
 닫힌 뒤 뒤에서(응답은 기다리지 않음) ① 보상 계산 `reward.compute`(9절) → 점수표 `planner.update(cause, level, action_id, reward)` → `actions[0].reward = {reward, terms}`
-② `knowledge.store_evaluation`(3절 payload). ②가 실패하면 "확인 불가"로 남기고 장애는 닫힌 채로 (`evaluation: null`).
+② `knowledge.store_evaluation`(3절 payload, `executed: true`). ②가 실패하면 "확인 불가"로 남기고 장애는 닫힌 채로 (`evaluation: null`).
+
+**실제 실행이 아닌 장애 (11/30, #51)**: "실제 실행" = `(actions[0].get("executed") or {}).get("ok") is True` (`pipeline.executed_ok` 한 곳 — dry-run까지면 `executed`가 null,
+가정값 때문에 안 돌렸으면 `{ok: null, reason}`, 실패면 `ok false`: 전부 아님). 11/29 서버는 `RCA_EXECUTE`가 꺼져 A3가 dry-run이었는데 +1로 `resolved`·점수표 갱신·Knowledge validated 저장까지 갔다 — 바뀐 것이 없으니 틀린 기록.
+이제 실제 실행이 아닌 장애에 검증 카드가 오면 **닫지 않고** outcome 과 **무관하게** `escalated`로 둔다(PR #58 리뷰 — `pipeline.escalate` 경유라 아래 `escalated_close_s` 닫기 타이머와 닫기 전 확인을 그대로 탄다. 바로 닫으면 "열림 → dry-run → 검증 → 닫힘 → 다음 카드에 새 INC"가 반복된다).
+note `dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 조치 A3 확인 필요` (가정값이면 `… 실제 적용 안 됨(가정값 있음 — 실행 안 함: memory_limit). …`). `outcome`은 참고로만 남고(`get_incident.outcome`), 검증 대기 타이머는 취소, 보상·점수표 갱신이 없다(`actions[0].reward` 없음, `score_history.jsonl`에도 안 씀).
+`store_evaluation`은 **보내지 않는다** (열린 장애라 `resolved_at`이 없어 Knowledge가 `missing_field`로 거절하고, 보내도 #56이 저장하지 않는다) — 로그 `store_evaluation 안 보냄 — 실제 실행 아님`, `evaluation: null`. 그 사이 같은 서비스 카드는 이 장애에 붙는다(닫기 타이머 다시).
+타이머로 닫힐 때(원인 있음)의 LLM 보고서는 `_escalated_close` 경로 그대로. 정정(`revised`) 카드는 열려 있든 닫혔든 `outcome`·note(`정정 — dry-run 까지만 …`)만 고친다 — 닫지도 다시 열지도 않는다 (응답 note `revised (dry-run 참고 — outcome −1, 열림|닫힘 그대로)`; 정정이 아닌 두 번째 카드는 `already_escalated (…, dry-run 참고)` / `already_closed (…, dry-run 참고)`).
+실제 실행된 장애는 위 표 그대로(`store_evaluation` `executed: true`). dry-run 뒤 `start_verification`을 보내 검증 카드를 기다리는 것 자체는 바꾸지 않았다. CI scenario job(kubectl 없음)과 `run_scenario.py`는 dry-run이라 기대값이 "열린 `escalated`, `closed_at` null, `evaluation` null".
 닫힌 장애에는 같은 서비스의 다음 카드가 붙지 않는다 → 새 INC. 이미 닫힌 장애에 검증 카드가 오면 기록만 하고 `note: "already_closed (…)"`.
 `metric.start_verification` 뒤 `rules/policy.yaml verification_timeout_s`(180초) 안에 검증 카드가 안 오면 `escalated` note `검증 응답 없음` + 닫음
 (store_evaluation은 보내지 않는다).
@@ -70,6 +78,7 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 | −1, 그 밖에 | `escalated` note `정정 — 악화, 수동 롤백 필요` | `revised (<이전> → escalated)` |
 | 0 | `escalated` note `정정 — 조치 효과 없음` | `revised (<이전> → escalated)` |
 | +1 | 기록만 (상태·closed_at 그대로) | `already_closed (…)` |
+| 실제 실행이 아닌 장애 (11/30), outcome 무관 | 닫지도 다시 열지도 않고 `outcome`·note `정정 — dry-run 까지만 — … 검증 결과(−1)는 참고. 조치 A3 확인 필요`만, 점수표·`store_evaluation` 없음 | `revised (dry-run 참고 — outcome −1, 열림\|닫힘 그대로)` |
 
 −1·0 은 `closed_at`을 지금으로 다시 채우고 뒤에서 점수표를 정정 reward로 한 번 더 갱신 + `knowledge.store_evaluation`을 **같은 incident_id**로 다시 보낸다 (Knowledge가 upsert).
 열린(verifying) 장애에 온 `revised: true`는 보통 검증 카드와 같다.
@@ -79,6 +88,13 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 카드가 붙을 때마다 닫기 타이머를 다시 건다 (11/26 — 고정 600초라 카드가 계속 오는 장애가 auth 4건·route 5건으로 쪼개졌던 문제).
 그 안에 카드가 와서 파이프라인이 다시 돌면 타이머는 취소하고, 다시 `escalated`가 되면 같은 기준(마지막 카드)으로 다시 건다 — 아래 재진단이 닫힘을 미루지 않는다.
 
+**닫기 전 확인 (11/30, #51 2번)**: 장애가 이어지는 동안에는 카드가 잘 오지 않는다 (Metric은 같은 예측을 10분 안에 다시 안 보내고 Trace는 지연 시작 때만 카드를 만든다) — 11/29 route 지연 중 INC-007(network_delay 0.8)이
+"마지막 카드 뒤 600초"로 닫히고 이어 열린 INC-008·009는 원인 불명이었다. 이제 닫기 타이머가 끝나면 바로 닫지 않고 **최근 구간**을 본다: `metric.get_burn_rate`(서비스 하나, **구간 인자가 없어** 현재값)와
+`trace.get_evidence`(`from`=now−`policy.yaml escalated_recheck_window_s`(300초), `to`=now). burn rate는 **1h·6h만** 본다(PR #58 리뷰 — 3d는 3일 누적이라 장애가 한 번 나면 회복 뒤에도 며칠 동안 1을 넘어 늘 보류가 된다. level.py는 그대로, 넘기는 값에서 3d를 뺀다 — `pipeline.RECHECK_BURN_WINDOWS`). 그 단계(level.py 호출만, 새 `LevelJudge` — 히스테리시스 없음)가 1 이상이거나 그 구간에 `ev_code` 증거가 있으면
+닫지 않고 `escalated_close_s` 뒤 다시 확인 — 로그 `닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12 (600초 뒤 다시 확인)` / `… burn rate 단계 2 ({'1h': 0.5, '6h': 6.5}) …`. 보류 시각은 닫기 타이머 기준에 마지막 카드와 함께 들어가(`close_held_at`) 재진단으로 다시 `escalated`가 돼도 바로 확인을 돌지 않는다.
+두 조회가 **모두** 실패(None)면 지금처럼 닫는다 (`닫기 전 확인 불가`). 열린 뒤(`opened_at`) `escalated_max_open_s`(3600초)를 넘으면 아직 이상이어도 확인 없이 닫는다 (끝없이 열려 있지 않게). `escalated_recheck_window_s: null`이면 확인 자체가 없다(11/29 동작).
+닫힘 로그는 `escalated 닫음 (마지막 카드 뒤 600초 경과 · 최근 300초 정상)` / `(… · 열린 뒤 3601초 ≥ 최대 3600초, 확인 없이 닫음)`.
+
 **원인 불명 장애의 재진단 · 만료 (11/26)**: 원인이 없는 채 열려 있는 장애(`diagnosing`, 또는 `escalated`인데 `cause: null`)는 `policy.yaml rediagnose_s`(120초) 뒤
 파이프라인(수집 → 진단 → 계획 → 게이트)을 다시 돈다 — 반복. Metric 예측 카드가 10분에 한 장만 오므로(#38) 카드만 기다리면 Log·Trace가 뒤에 내놓은 증거(타임아웃 로그 등)를 못 보기 때문.
 단계가 안 오른 카드가 붙을 때도 직전 실행에서 60초 지났으면 바로 다시 돈다. 재진단으로 원인이 나오면 정상 흐름(계획·게이트·실행). 겹쳐 돌지 않는다(pipeline_running·rerun).
@@ -86,7 +102,9 @@ L1 `diagnosing`("원인 불명 — 추가 증거 대기" · "조치 가능 단�
 `status: expired`, note `예측 뒤 추가 증거 없음 (1800초)`로 닫는다 (store_evaluation 없음). 그 뒤 같은 서비스 카드는 새 INC.
 
 **직전 장애 연결 (11/26)**: 새 장애가 열릴 때 같은 서비스의 직전 장애가 `policy.yaml relink_s`(600초) 안에 닫혔으면 `previous_incident_id`에 그 id를 둔다 (`get_incident`에 보임, 아니면 null).
-(11/29) 앞 장애의 **카드 증거를 이어받는다**: 진단 때 앞 장애의 카드 중 RCA가 받은 시각이 지금부터 `policy.yaml evidence_reuse_s`(600초) 안인 것의 evidence를 함께 본다 (같은 증거 id는 한 번만). 더 오래된 카드는 안 본다 — 11/26 route INC-005가 "필수 EV-12 없음"으로 되돌아가던 문제.
+(11/29) 앞 장애의 **카드 증거를 이어받는다**: 진단 때 앞 장애의 카드 중 RCA가 받은 시각이 **앞 장애의 마지막 카드**(`last_card_at`)부터 `policy.yaml evidence_reuse_s`(600초) 안인 것의 evidence를 함께 본다 (같은 증거 id는 한 번만). 더 오래된 카드는 안 본다 — 11/26 route INC-005가 "필수 EV-12 없음"으로 되돌아가던 문제.
+(11/30, #51) 기준을 "지금부터 600초"에서 "앞 장애의 마지막 카드부터 600초"로 — `escalated_close_s`도 600이라 앞 장애가 닫힌 시점에는 카드가 전부 범위 밖이었다(INC-008·009 원인 불명). 이어받은 증거는 `get_incident.inherited_evidence`
+`[{source, evidence_id, ev_code, msg_id, from_incident}]`와 로그 `직전 장애 INC-… 카드 3장의 증거를 이어받는다 (앞 장애 마지막 카드 기준 600초 안): 3개 EV-01, EV-12`에. 원인 이름은 복사하지 않는다 — 증거만 이어받고 판정은 규칙이 (route 지연이면 EV-12 두 장 + EV-01로 `network_delay` 0.8을 다시 낸다).
 
 **증거 재사용 (11/29)**: 재진단마다 도구 6개를 다시 부르는데 한 번 실패(5초 타임아웃 → None)하면 직전에 받은 증거까지 사라졌다. 이제 도구별 **마지막 성공 응답**을 장애 안에 두고(`evidence_cache`, `get_incident`에는 안 보임),
 이번 호출이 None이면 그 응답이 `evidence_reuse_s` 안이면 대신 쓴다 — 로그 `trace.get_evidence 확인 불가 — 직전 응답(130초 전) 사용`. 이때 그 에이전트는 `silent_agents`(신뢰도 −0.1)에 넣지 않는다. 캐시가 없거나 오래됐으면 지금처럼 "확인 불가"·silent.
@@ -152,6 +170,8 @@ status 값: `received diagnosing planned awaiting_approval executing verifying r
 recommend 모드에서 추천만 남았으면 `{kind: "recommendation", …(expires_at 없음)}`, 아니면 null — 11/20 `kind`·`cards_since`·`last_card_at`) ·
 `gate_decisions[].approved_by`·`approved_at`(승인된 판정에만) · `actions[].gate`가 `require_approval`이면 사람이 승인해 실행된 조치.
 11/29 추가: `action_plan[]` 제외 항목(`excluded: true`)에 `kind` — `level`(카탈로그 levels에 현재 단계가 없음) · `unimplemented`(implemented_first 밖·상세 없음). 후보 항목(`score`)에는 없다.
+11/30 추가: `inherited_evidence`(직전 장애 카드에서 이어받은 증거 목록, 없으면 `[]`) · 실제 실행이 아닌 장애는 검증 카드 뒤에도 열린 `escalated`(note `dry-run 까지만 …`, `outcome`은 참고값, `actions[].reward` 없음, `evaluation` null, `closed_at`은 닫기 타이머가 채움).
+`incident_id`의 번호는 `data/incident_seq.json`(`{day, seq}`)에 남겨 RCA를 다시 띄워도 그날 안에서 이어 간다 (11/30 — 재시작 뒤 001부터 다시 시작해 결과 파일이 덮어써지던 문제. 파일이 없거나 깨졌으면 001부터, 날짜가 바뀌면 001).
 11/17 추가 필드: `symptom`(진단 때 search_cases에 보낸 query 문장) · `outcome`(검증 카드 값) · `evaluation`(store_evaluation 응답, 확인 불가면 null)
 · `actions[].target`(dry-run에 채운 값. A3면 `{value, current_memory, assumed}`) · `actions[].parameters`(start_verification에 보낸 것).
 11/17 추가(실행 주): `actions[].executed`(실제 적용 결과 `{ok, command, output, at}`, dry-run까지만이면 null) · `actions[].rollback_command`(실행 때 채운 롤백 명령, 없으면 null)
@@ -185,10 +205,11 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 | knowledge :8104 | search_cases | service, incident_id, query, version?, config_version? | 봉투, evidence[] 최대 3건 (data에 사례) | 확정 |
 | knowledge | store_evaluation | 아래 | `{accepted, knowledge_id}` | 확정 |
 
-**store_evaluation 입력** (Knowledge 필수 7 + RCA 추가 + `symptom`):
+**store_evaluation 입력** (Knowledge 필수 7 + RCA 추가 + `symptom` + `executed`):
 ```json
 { "incident_id": "INC-20261109-001", "service": "ts-order-service", "status": "resolved",
   "opened_at": "...", "resolved_at": "...", "cause": "memory_leak", "action_id": "A3", "outcome": 1,
+  "executed": true,
   "confidence": 0.87, "recovery_s": 95, "refuted_causes": ["resource_shortage"],
   "actions": [ { "action_id": "A3", "t0": "...", "outcome": 1, "reward": 0.364, "side_effect": false } ],
   "evidence_refs": [ { "source": "log", "evidence_id": "log-ev-77", "usage": "selected", "template_id": "T0042" } ],
@@ -200,6 +221,7 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 - `actions[].side_effect`: 검증 카드 `context.side_effect` 값 그대로 (목록이든 null이든). `actions[].reward`: 9절 보상 공식 값 ([−1, 1], 소수 4자리).
 - `recovery_s`: 검증 카드 `decided_at_s`, 없으면 t0 → closed_at 초. `version`·`ground_truth_cause`: 1차엔 null.
 - `status` (11/19, #12): 보낼 때의 장애 status (`resolved` / `escalated` / `rolled_back`). 정정 카드(2절 revised)로 다시 보낼 때 같은 incident_id 에 바뀐 status·outcome 이 간다.
+- `executed` (11/30, Knowledge #56): 조치가 실제로 적용됐는지(`pipeline.executed_ok`). `true`일 때만 Knowledge가 validated 사례로 저장한다 (아니면 `{accepted: true, stored: false, reason: "action_not_executed"}`). RCA는 실제 실행이 아닌 장애에는 `store_evaluation`을 아예 보내지 않으므로(2절) 지금은 늘 `true`로 간다.
 타임아웃: 기본 5초, 상한 10초, 1회 재시도. 초과·실패 → None, "확인 불가"로 기록하고 진행.
 
 ## 4. 단계 판정 입력 (level.py)
@@ -281,6 +303,10 @@ kind 확인 결과(11/17): A3 2Gi → 실행 `3072Mi`(k8s 표기 `3Gi`) → −1
 `{replicas, cpu_limit_cores, memory_limit}`를 읽는다. `replicas` = Metric 응답 → snapshot `.spec.replicas` → `policy.yaml assume_replicas`(가정값 표시),
 `cpu_limit_cores` = snapshot `limits.cpu`("2"·"500m" → 코어) → `policy.yaml cpu_limit_cores`(가정값 표시), A3 현재 한도 = snapshot `limits.memory` → `default_value`(가정값 표시).
 snapshot을 못 읽으면(kubectl·클러스터 없음) 전부 가정값 경로. 둘 다 Deployment에서 읽히면 게이트 2 reason에 "(가정값)"이 없다.
+
+**게이트 2 조건은 조치별 (11/30, #51)**: `rules/action_catalog.yaml actions.<id>.impact_check`에 게이트 2가 볼 값 목록(`replicas`·`cpu_ratio` 중에서). 키가 없으면 지금처럼 둘 다.
+`A3`(메모리 한도 상향)는 `[replicas]` — 11/29 INC-004에서 A3가 "cpu_ratio 0.99 < 0.6 불만족"으로 보류됐는데(OOM 뒤 JVM 재시작으로 CPU가 높았던 것), cpu_ratio 조건은 남은 파드가 부하를 떠안는 조치(스케일·재시작)를 위한 것이라 A3에는 맞지 않는다.
+안 보는 값은 None이어도 `insufficient_data`로 보류하지 않고, 그 값의 가정값("(가정값)")도 표시하지 않는다. reason: `대체 규칙 만족: replicas 2 ≥ 1, cpu_ratio 조건 제외 (A3 impact_check)`. 모르는 이름은 ValueError(파이프라인 실패).
 
 ## 9. 보상 공식 (11/17, `rca/reward.py` — 검증 카드 한 장으로 점수표에 넘길 reward 를 만든다)
 
