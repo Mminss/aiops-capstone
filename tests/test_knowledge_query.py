@@ -196,3 +196,59 @@ def test_rca_queries_rank_right_cause_first(store, tmp_path, service, query, cau
     agent = KnowledgeAgent(store, IdGen("knowledge", tmp_path / "ids.json"))
     card = agent.search_cases(service, query)
     assert card["evidence"][0]["data"]["cause"] == cause
+
+
+# ---------- RCA 가 증거 코드 목록(ev_codes)을 같이 보낼 때 (#43 리뷰 합의) ----------
+
+MEMORY_QUERY = "mem_mib 412MiB → 810MiB, 20분간 우상향 · T0311 \"OOMKilled container <*>\" 10분 1회 (평소 0회)"
+
+
+def test_given_ev_codes_replace_guessing_from_text():
+    """ev_codes 가 오면 글에서 짐작한 코드 대신 그것을 쓴다. 검색어 · 조각은 그대로 글에서 만든다."""
+    guessed = parse(MEMORY_QUERY, "ts-order-service")
+    given = parse(MEMORY_QUERY, "ts-order-service", ["EV-07", "EV-10"])
+    assert "EV-05" in guessed.ev_codes and given.ev_codes == {"EV-07", "EV-10"}
+    assert given.words == guessed.words and given.fragments == guessed.fragments
+    assert given.fragment_codes == guessed.fragment_codes      # 임베딩 조각 가중치는 글 기준 그대로
+
+
+def test_without_ev_codes_parse_is_unchanged_and_empty_list_means_no_codes():
+    assert parse(MEMORY_QUERY, "ts-order-service", None) == parse(MEMORY_QUERY, "ts-order-service")
+    assert parse(MEMORY_QUERY, "ts-order-service", []).ev_codes == frozenset()
+
+
+def test_given_ev12_takes_segment_from_trace_fragment_else_downstream():
+    """사례는 EV-12 를 자기 구간(EV-12s) / 하위 구간(EV-12d)으로 나눠 저장돼 있어 RCA 의 EV-12 를 거기에 맞춘다."""
+    own = "ts-gateway-service -> ts-route-service p95 1900ms (baseline 220ms, 8.64배)"
+    down = "ts-route-service -> ts-station-service p95 2600ms (baseline 140ms, 18.57배)"
+    assert parse(own, "ts-route-service", ["EV-12"]).ev_codes == {"EV-12s"}
+    assert parse(down, "ts-route-service", ["EV-12"]).ev_codes == {"EV-12d"}
+    assert parse(f"{own} · {down}", "ts-route-service", ["EV-12"]).ev_codes == {"EV-12s", "EV-12d"}
+    assert parse("지연 급증", "ts-route-service", ["EV-12", "EV-01"]).ev_codes == {"EV-12d", "EV-01"}   # 구간을 모르면 하위 (RCA 와 같음)
+    assert parse(down, "ts-route-service", ["ev-12S"]).ev_codes == {"EV-12s"}                         # 나눠 보내면 그대로
+
+
+def test_given_ev_codes_drop_values_that_are_not_codes():
+    assert parse(MEMORY_QUERY, "ts-order-service", ["EV-05", "oom", "", 5, "EV-5", " ev-06 "]).ev_codes == {"EV-05", "EV-06"}
+
+
+def test_given_ev_codes_change_case_ranking_through_kinds_only(store, tmp_path):
+    """글에서 짐작한 것과 같은 코드를 주면 결과가 같고, 다른 코드를 주면 증거 종류 겹침만 바뀐다."""
+    agent = KnowledgeAgent(store, IdGen("knowledge", tmp_path / "ids.json"))
+    guessed = parse(MEMORY_QUERY, "ts-order-service")
+    same = agent.search_cases("ts-order-service", MEMORY_QUERY, ev_codes=sorted(guessed.ev_codes))
+    plain = agent.search_cases("ts-order-service", MEMORY_QUERY)
+    assert [e["data"]["knowledge_id"] for e in same["evidence"]] == [e["data"]["knowledge_id"] for e in plain["evidence"]]
+    assert plain["evidence"][0]["data"]["cause"] == "memory_leak"
+
+
+async def test_mcp_search_cases_accepts_ev_codes(store, tmp_path):
+    from knowledge_agent.server import build_server
+    from mcp.shared.memory import create_connected_server_and_client_session as Client
+    import json
+    agent = KnowledgeAgent(store, IdGen("knowledge", tmp_path / "ids.json"))
+    async with Client(build_server(agent)) as client:
+        res = await client.call_tool("search_cases", {
+            "service": "ts-order-service", "query": MEMORY_QUERY, "ev_codes": ["EV-05", "EV-06"], "msg_id": "rca-req-7"})
+    body = json.loads(res.content[0].text)
+    assert not res.isError and body["reply_to"] == "rca-req-7" and 1 <= len(body["evidence"]) <= 3

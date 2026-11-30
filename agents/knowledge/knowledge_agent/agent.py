@@ -10,6 +10,7 @@ from typing import Any
 
 from aiops_common.envelope import IdGen, evidence, make_card, now_utc
 
+from . import brief
 from .models import Incident, KnowledgeRecord
 from .query import ParsedQuery, evidence_overlap, parse, text_codes
 from .store import KnowledgeStore, record_search_text
@@ -113,11 +114,11 @@ class KnowledgeAgent:
 
     def search_cases(self, service: str, query: str, incident_id: str | None = None,
                      version: str | None = None, config_version: str | None = None,
-                     msg_id: str | None = None) -> dict[str, Any]:
+                     msg_id: str | None = None, ev_codes: list[str] | None = None) -> dict[str, Any]:
         started = time.perf_counter()
         if incident_id is not None and not INCIDENT_ID.fullmatch(incident_id):
             raise Rejected("invalid_value", "incident_id", "incident_id must match INC-YYYYMMDD-NNN")
-        parsed = parse(query, service)
+        parsed = parse(query, service, ev_codes)
         vector, similarity = None, {}
         if self.retriever is not None:
             try:
@@ -148,13 +149,13 @@ class KnowledgeAgent:
             }
             items.append(evidence(
                 self.ids.evidence_id(),
-                f"유사 사례 {past.incident_id}: {past.cause} → {best.action_id} outcome={best.outcome}, "
-                f"{past.recovery_s or '미상'}초 회복",
+                brief.case_line(past.incident_id, past.symptom, data),   # 증상 → 원인 → 조치 → 결과 (RCA 합의 11/29)
                 data,
                 "EV-15",
             ))
 
         runbooks = self.runbook_context(parsed, vector) if vector is not None else []
+        summary, sources = brief.build(items, runbooks)
         return make_card(
             msg_id=self.ids.msg_id(service), reply_to=msg_id, type="none", source="knowledge",
             incident_id=incident_id, service=service, observed_at=now_utc(), basis="case",
@@ -163,6 +164,8 @@ class KnowledgeAgent:
                 "retrieval": "hybrid" if vector is not None else "structured",
                 "latency_ms": round((time.perf_counter() - started) * 1000),
                 "runbooks": runbooks,
+                "brief": summary,        # RCA LLM 입력용 정리본 (brief.py). LLM 을 부르지 않는다
+                "sources": sources,      # 라벨 → evidence id(kn-ev-N) 또는 런북 chunk_id
             },
             evidence=items,
         )
@@ -172,7 +175,7 @@ class KnowledgeAgent:
 
         런북은 원인 판단 증거가 아니라 참고 문서라 evidence 에 넣지 않는다:
         evidence 는 명세대로 EV-15 사례 최대 3건. RCA 는 필요하면 context.runbooks 를 읽고,
-        Knowledge 설명 생성(9·10단계)도 이걸 재료로 쓴다.
+        context.brief 정리본(brief.py)도 이걸 재료로 쓴다.
         런북도 원인 가점 없이 의미 유사도 · 단어 일치 · 증거 종류 적합도 · query 가 말한 조치로 고른다.
         """
         try:

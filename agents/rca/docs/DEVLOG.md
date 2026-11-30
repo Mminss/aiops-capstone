@@ -683,6 +683,94 @@ outcome 0이면 이득 항 0, −1이면 −1 고정. `store_evaluation actions[
 - `rules/action_catalog.yaml` 의 levels 는 그대로 — A3(levels [2,3])를 L1 에서도 낼지는 팀 결정 대기.
 - `[card]`·`[approve]` 줄에도 시각을 붙일지(지금은 새 `[rca]` 줄이 대신한다).
 
+## 2026-11-24 (화) — LLM 자리 (브랜치 rca/llm) — 규칙이 결정, LLM 은 후보 안 선택·설명·보고서
+
+### 시킨 것
+RCA 에 LLM 자리를 넣되 **키 없으면 지금과 100% 같은 동작**. 새 라이브러리 없이 httpx 로 messages API 직접 호출.
+1. `rca/llm.py`: 환경변수 `RCA_LLM_PROVIDER`(anthropic | openai | none, 기본 none) · `RCA_LLM_API_KEY` · `RCA_LLM_MODEL`(기본 claude-sonnet-5-5 / gpt-4o-mini) · `RCA_LLM_TIMEOUT_S`(15).
+   `ask(system, user) → str | None` 위에 `pick_cause`(후보 안에서만, 밖이면 None) · `explain`(cause_reason·action_reason 각 2~3문장) · `report`(markdown 500자 안팎).
+   실패·타임아웃·provider none → None + `say("llm 확인 불가 (이유)")` 한 줄, 예외는 밖으로 안 나감. 프롬프트는 `rca/prompts/*.md`.
+2. 연결: `pipeline.run` 에서 `cause.infer` 가 "원인 불명"(동점) + 후보 2개 이상일 때만 `pick_cause`, 고른 후보 confidence ≥ `min_to_act` 면 cause 로 (`cause_reason "LLM 선택: …"`, `inc.llm`).
+   게이트 뒤 `explain` 은 `asyncio.create_task` 로 뒤에서. 서버 `_finish` 뒤 `report → inc.report` (store_evaluation payload 엔 안 넣음). `get_incident` 에 `llm`·`report`.
+3. 테스트 `httpx.MockTransport`, conftest 에 `RCA_LLM_*` 지우기. 4. SPEC "LLM 역할" 절 · DEVLOG · README 환경변수 표 · CLAUDE.md "LLM 호출 없음" 줄.
+하지 말 것: cause.py·gate.py·actuator.py·level.py·카탈로그 로직 변경. 줄끝 유지.
+
+### 결과
+- pytest **244개 통과** (이 브랜치 기준 222 → +22, 전부 `tests/test_llm.py`). 기존 222개는 손대지 않았다 — provider none 이면 `llm.enabled()` 가 False 라 파이프라인·서버 어디서도 LLM 코드가 호출되지 않는다.
+- mock 4개 + `python tests/run_scenario.py --inproc` (provider none, kind 꺼짐 → dry-run 경고 통과) — 11/20 과 같은 recommend 결과, exit 0, 28초:
+```
+   cause   = memory_leak (0.9)  OK · actions = ['A3']  OK · status = resolved (기대 resolved)  OK
+   gate    = A11→require_approval, A3→auto · approval= 승인 대기 없음 — A11 추천만 (recommend 모드)
+   store_evaluation = {'accepted': True, 'knowledge_id': 'KN-0032'}  OK
+```
+  출력에 `llm` 로그 줄 0개 — 키가 없으니 호출 자체가 없다. `get_incident` 응답에 `llm: null`, `report: null` 만 늘었다.
+- 테스트가 보는 LLM 경로 (MockTransport, 네트워크 없음):
+  | 경우 | 결과 |
+  |---|---|
+  | 동점 카드(EV-05·EV-14·EV-16·EV-09 → memory_leak 0.8 = deploy_regression 0.8) + 규칙만 | escalated "원인 없음 (원인 불명)", transport 0회 |
+  | 같은 카드 + anthropic 이 `{"cause": "memory_leak"}` | cause memory_leak · `cause_reason "LLM 선택: …"` · `llm {provider, model, picked, reason, cause_reason, action_reason}` · verifying(A3). 요청 순서 pick_cause → explain |
+  | 후보 밖 `node_issue` 를 골라옴 | 무시 → escalated 그대로, `llm` None, 로그 "후보 밖 'node_issue'" |
+  | ReadTimeout | None → escalated 그대로, 로그 "llm 확인 불가 (anthropic 15초 타임아웃)" |
+  | trace 확인 불가로 둘 다 0.7 동점 | LLM 이 골라도 min_to_act 아래 → 안 씀, 로그 "쓰지 않음" |
+  | 규칙만으로 memory_leak 이 나오는 기본 대본 | pick_cause 안 부름(explain 만) · wait 모드면 승인 대기 시작 때 explain |
+  | 검증 +1 → `_finish` | `get_incident.report` 에 markdown, `store_evaluation` 인자에 report·llm 없음 |
+  | openai | `Authorization: Bearer`, messages[0] system, `RCA_LLM_MODEL` 우선 |
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| llm.py | `settings()` 가 환경변수를 `Settings(provider, api_key, model, timeout_s)` 로. `enabled` = provider ∈ {anthropic, openai} and 키 있음. `ask` 는 `httpx.AsyncClient(timeout, transport=_transport)` 로 한 번 POST — anthropic `x-api-key`+`anthropic-version`, `{model, max_tokens, system, messages}` / openai `Bearer`, `{model, max_completion_tokens, messages[system, user]}`. `TimeoutException`·`HTTPStatusError`·그 외 전부 잡아 `say` 한 줄 + None. `_transport` 는 테스트가 `httpx.MockTransport` 로 바꿈 (conftest 가 매 테스트 None 으로) |
+| 프롬프트 | `rca/prompts/<기능>.md` 를 `## system` · `## user` 절로 쪼개 `string.Template.safe_substitute` (JSON 의 `{}` 와 안 겹치게 `$이름`). `$glossary` 는 `cause_rules.yaml` 의 `ev_codes`·`causes` 한글 설명을 `rules_glossary()` 로 만든 것 — 두 절 모두에서 치환. 응답 JSON 은 `parse_json` 이 ```json 울타리·앞뒤 말을 걷어낸다 |
+| pick_cause | `pipeline._llm_pick(inc, result, es)`: 조건(`cause None` · `reason "원인 불명"` · 후보 ≥ 2 · enabled) 아니면 result 그대로. 후보는 `{cause, confidence, matched: supporting, missing: 규칙 supporting − matched}`, 증거는 `es.items` 의 `{source, ev_code, detail}`. 고른 이름이 후보 밖이면 llm.py 에서 None. confidence < `min_to_act` 면 로그만. 채택하면 `dataclasses.replace(result, cause, confidence, reason="LLM 선택: …")` 로 새 CauseResult — cause.py 는 그대로, 뒤의 `inc.cause = result.cause` 줄이 그대로 받는다 |
+| explain | `pipeline._explain_later(inc)`: enabled 이고 루프 안이면 `create_task(_explain)` 을 `pipeline._bg` 에 (GC 방지). `_act`(조치 기록 직후) 와 `_await_approval`(승인 대기 시작) 두 자리. 결과는 `inc.llm = {provider, model, **기존, cause_reason, action_reason}`. 테스트는 `gather(*pipeline._bg)` 로 기다린다 |
+| report | `server._finish` 끝에 `if llm.enabled(): rep = await llm.report(inc.view()); if rep: inc.report = rep`. `evaluation_payload` 는 손대지 않음 |
+| incident | `Incident.llm: dict | None` · `report: str | None`, `view()` 에 둘 추가. `run()` 시작에서 `inc.llm = None` (다른 상태들과 같이 리셋). `report` 는 닫힐 때만 쓰니 리셋 안 함 |
+| 서버 로그 | `python -m rca.server` 시작 줄에 `[rca] LLM: anthropic claude-sonnet-5-5 …` 또는 `[rca] LLM: 없음 (… 규칙만)` 한 줄 |
+| 테스트 | `tests/test_llm.py` 22개. `Fake(provider, answers, fail)` 가 요청을 기록하고 user 메시지 끝 문장으로 기능(pick_cause / explain / report)을 알아내 답한다. 동점은 `quiet_agents`(에이전트가 응답은 하되 증거 없음 — silent 감점 없이 카드 증거만, get_series 는 fixture 시계열로 게이트 2 통과) + `tie_card()` |
+
+### 남은 것
+- 실제 키로 한 번 돌려 보는 것은 안 했다 (MockTransport 만). 돌릴 때는 `RCA_LLM_PROVIDER=anthropic RCA_LLM_API_KEY=… python -m rca.server` 뒤 대본 → `get_incident.llm`·`report` 확인.
+- anthropic 기본 모델은 `claude-sonnet-5-5` (처음 `claude-sonnet-4-5` 로 넣었다가 같은 날 5-5 로 바꿈). 다른 모델은 `RCA_LLM_MODEL` 로.
+- 이 브랜치의 `say` 는 llm.py 안의 `print("[rca] …")` — `rca/integration-prep` 의 `logline.say`(시각 접두) 가 합쳐지면 그것으로 바꾼다.
+- explain 은 wait 모드에서 승인 대기 시작·실행 두 번 불린다 (뒤에 것이 덮어씀). 비용이 걸리면 한 번으로.
+- `report` 는 `get_incident` 에만. Knowledge 가 받을지(봉투 필드 추가)는 팀 합의 뒤.
+
+## 2026-11-24 (화) 저녁 — 실제 키로 돌려 보고 고친 것 2개 (브랜치 rca/llm)
+
+### 실제 키로 처음 돌린 결과 (고치기 전)
+mock 4개 + `run_scenario.py --inproc`, anthropic claude-sonnet-5-5. 시나리오는 exit 0 이었지만 LLM 쪽에 문제 둘.
+| 호출 | 시간 | 결과 |
+|---|---|---|
+| explain | 7.9초 | 751자 응답이 `max_tokens 1024` 에 걸려 `}` 전에 잘림 → `parse_json` None → `get_incident.llm` **null** |
+| report | 8.5초 | 595자 붙음. 그런데 explain 과 **동시에** 돌아 보고서 본문에 "cause_reason은 null입니다" 라고 씀 |
+둘 다 검증 카드 뒤에 같이 시작했다 — InProc 에선 파이프라인 뒤 첫 `await` 가 검증 카드 보내는 자리라 explain 이 그때 비로소 돌았고, 닫히면서 report 도 바로 돌았다.
+
+### 고친 것
+| # | 방법 |
+|---|---|
+| explain 잘림 | `llm.MAX_TOKENS` 상수 하나 → 기능별 dict `{pick_cause 512, explain 2048, report 2048}` (`ask` 를 직접 부르면 `DEFAULT_MAX_TOKENS` 1024). `prompts/explain.md` 에 "cause_reason·action_reason 합쳐 400자 이내" 한 줄 |
+| 잘림이 보이게 | `ask` → `_call(system, user, s, max_tokens) → (text, truncated)`. anthropic `stop_reason == max_tokens` / openai `finish_reason == length` 면 `[rca] llm 응답 잘림(max_tokens N) — 길이, 끝 40자`. `_ask_json` 이 parse 실패하면 `(기능) 응답 잘림(max_tokens)으로 JSON 객체가 아님: N자, 끝 '…'` (잘린 게 아니면 "응답이 JSON 객체가 아님: …"). report 는 잘려도 그대로 쓴다 |
+| 보고서가 설명 뒤에 | `Incident.llm_task`(view 엔 없음) 에 `_explain_later` 가 만든 task. `server._finish` 가 `llm.report` 전에 `_wait_explain`: `asyncio.wait_for(asyncio.shield(task), REPORT_WAIT_EXPLAIN_S=20)`. 타임아웃이면 `LLM 설명이 20초 안에 안 끝남 — 보고서는 설명 없이` 로그 뒤 진행, shield 라 explain 은 계속 돌아 뒤에 `llm` 에 붙는다. 실패·취소도 보고서는 막지 않는다 |
+| 테스트 (+9, 253) | `Fake` 에 `delay={기능: 초}`(핸들러 async) · `truncated`. explain 3초 Fake → report 요청이 3초 뒤에 오고 **입력에 cause_reason 이 담김** · `REPORT_WAIT_EXPLAIN_S=0.2` 로 explain 1초 → 보고서 먼저(입력 `"llm": null`), 로그 "안 끝남", explain 은 뒤에 붙음 · 잘린 JSON(anthropic·openai) → None + "잘림" 로그 · 기능별 max_tokens 512/2048/2048 · `_wait_explain` 이 task 없음·끝남이면 즉시 |
+
+### 고친 뒤 실제 키로 다시 (같은 대본)
+| 실행 | explain | report | 비고 |
+|---|---|---|---|
+| 1 (기본 TIMEOUT 15초) | 8.2초, 453자, 잘림 없음 → `llm.cause_reason·action_reason` 채워짐 | **15초 타임아웃** → report null | report 가 explain 뒤에 돌긴 했지만 2048 토큰을 받자 응답이 길어져 15초를 넘김 |
+| 2·3 (`RCA_LLM_TIMEOUT_S=45`) | 7.9초, 453자 | 12.5초 / ~13초, 1432자 / 1486자 | 보고서 "원인과 증거" 절에 `cause_reason(llm): …` 이 들어옴 — 설명 뒤에 쓴 게 확인됨 |
+`get_incident.llm` 예: cause_reason "mem_mib 412→810MiB의 20분 우상향(EV-05)에 OOMKilled(EV-06), 전조 패턴(EV-16), SLO 위반 예측 0.78(EV-17)이 겹쳐 memory_leak(신뢰도 0.9)로 판정했다. …", action_reason "rollback(A11, 0.5319)은 점수가 가장 높지만 schema_changed를 알 수 없어 require_approval … A3 … auto …".
+
+### 마무리 2개 (같은 날)
+- report 가 1400자 안팎·12~15초로 길어져 기본 타임아웃 15초에 걸리던 것 →
+  `prompts/report.md` 에 "**전체 700자 이내.** 절마다 1~3줄, 타임라인은 한 줄에 하나" (제목·규칙 줄에도). report max_tokens 2048 은 잘림 방지용으로 그대로.
+  `DEFAULT_TIMEOUT_S` 15 → **30** (`.env.example`·README·SPEC 10절·CLAUDE.md·테스트 3곳의 15 도 30 으로). 테스트 +1 (254).
+- 실제 키로 다시 (mock 4개, `RCA_LLM_TIMEOUT_S` 지워 기본 30초): exit 0, explain 3.7초 451자 → `llm.cause_reason·action_reason` 채워짐, report **8.4초 806자** (전보다 절반, 잘림 없음).
+  보고서 "원인과 증거" 에 explain 과 같은 EV 코드가 들어옴 — 설명 뒤에 쓴 것.
+
+### 남은 것
+- report 806자는 프롬프트의 700자 상한을 조금 넘는다 — 모델이 상한을 대략만 지킨다. 더 줄여야 하면 "600자" 로 적거나 절을 5개로.
+- explain 은 wait 모드에서 두 번 불린다(승인 대기 시작·실행) — `llm_task` 는 뒤의 것으로 덮인다. 보고서는 뒤의 것을 기다리니 문제 없음.
+
 ## 2026-11-26 (목) — 11/25 실환경 통합 테스트에서 나온 문제 수정 (브랜치 rca/fix-integ-1125)
 
 ### 시킨 것
@@ -784,6 +872,64 @@ outcome 0이면 이득 항 0, −1이면 −1 고정. `store_evaluation actions[
 - `evidence_reuse_s` 600 은 relink_s 와 같은 값으로 둔 제안값. 실제 Trace 응답 지연 분포를 보고 조정.
 - 앞 장애 카드는 바로 직전 장애(`previous`) 한 단계만 본다 (앞앞 장애는 안 봄).
 
+## 2026-11-29 (일) — rca/llm 을 fix-integ-1126 위로 rebase + 사람에게 넘기는 escalated 에 설명·보고서 (브랜치 rca/llm)
+
+### 시킨 것
+1. `rca/llm` 5커밋을 `origin/rca/fix-integ-1126` 위로 rebase. rca/llm 은 #31(logline.say) 이전 main 에서 갈라져 #31·#37·#40·#44 와
+   `pipeline.py`·`server.py`·`incidents.py`·`conftest.py`·문서에서 충돌. 기준: 기반 동작은 전부 유지(logline.say·재진단 타이머·last_card_at·previous·expired·
+   strong_prediction·A3 L1·evidence_cache·EV-13·미구현 escalate·planner kind), rca/llm 이 추가한 것만 얹는다. 남은 `print("[rca] …")` 와 llm.py 자체 `say()` 는 `rca.logline.say` 로.
+2. 원인이 정해진 채 escalated 되는 장애(예: "원인 downstream_dependency — 자동 조치 없음(미구현 …), 사람 확인 필요", auto 후보 없음)에도 `_explain_later`,
+   그 장애가 `escalated_close_s` 타이머로 닫힐 때 `llm.report` → `inc.report`. cause None escalated·expired 는 호출 0회. `prompts/report.md` 에 조치 없는 장애 줄.
+3. push 는 하지 않는다 (rebase 라 force push 가 필요 — 확인 뒤 직접).
+
+### rebase 충돌 정리
+| 파일 | 충돌 | 정리 |
+|---|---|---|
+| `pipeline.py` | `escalate` 시그니처(기반 `now=` 추가) 앞에 LLM 함수 블록이 끼어듦 · `evidence.collect(... reuse_s=)` vs `_llm_pick(...)` | 기반 `escalate(inc, note, pol, now)` 그대로 두고 그 위에 `_llm_pick`·`_explain_later`·`_explain` · `es = await evidence.collect(inc, now=now, reuse_s=pol.get("evidence_reuse_s")); result = await _llm_pick(inc, cause.infer(es, inc), es)` |
+| `server.py` | `_finish` 끝 로그 줄(`say` vs `print`) + LLM 보고서 블록 · `__main__` 시작 로그 | 기반 `say` 줄 + 보고서 블록(`say` 로) · `say("MCP 서버 …")` + `say("LLM: …")` |
+| `CLAUDE.md` | pipeline 타이머 줄 vs llm.py 줄 (두 번 — 두 번째는 TIMEOUT 15→30 커밋) | 둘 다 |
+| `DEVLOG.md` | 11/24 LLM 절이 11/23 절 중간에 끼어듦 (두 번 — "11/24 저녁" 절도) | 기반 전체를 두고 11/24 두 절을 11/23 과 11/26 사이에 날짜 순으로 |
+| `incidents.py`·`conftest.py`·`SPEC.md`·`README.md`·`.env.example`·`llm.py` | 자동 병합 | — |
+`print(f"[rca] …", flush=True)` 는 pipeline 3곳·server 3곳(보고서·시작 로그·`_wait_explain` 타임아웃) → `say`. `llm.py` 의 자체 `say()` 삭제, `from rca.logline import say`.
+rebase 뒤 커밋 5개(e8983b4 → 68fde31) 각각 pytest 통과 (282 → 291 → 292). `[rca] ` 접두는 `logline.say` 가 붙이므로 테스트의 부분 문자열 검사는 그대로.
+
+### 추가한 것 (사람에게 넘기는 장애에 설명·보고서)
+| # | 방법 |
+|---|---|
+| explain | `pipeline._escalate_to_human(inc, note, pol, now)` = `escalate` + `_explain_later`. `run()` 의 미구현만 남음·L2+ 단계 후보 없음, `_gate_from` 끝의 auto 후보 없음·남은 후보 없음 세 자리가 이것을 쓴다. cause None 인 `escalate("원인 없음 …")`·`expired`·server 의 "파이프라인 실패" 는 그대로 `escalate` — explain 없음 |
+| report | `_wait_explain`·`REPORT_WAIT_EXPLAIN_S` 를 server → **pipeline** 으로 옮기고 `pipeline.write_report(inc)` (키 없으면 즉시 return · `_wait_explain` · `llm.report` → `inc.report`). `server._finish` 는 `await pipeline.write_report(inc)` 한 줄. `_escalated_close` 가 닫은 뒤 `inc.cause is not None` 이면 `await write_report(inc)` — 타이머 task 안에서 돈다 (서버 코드를 pipeline 이 부를 수 없어 옮긴 것) |
+| 덮기 | `_explain_later` 가 아직 도는 `inc.llm_task` 를 취소하고 새 task 로. `run()` 시작에서도 취소 — 재진단으로 `inc.llm` 이 리셋된 뒤 옛 설명이 늦게 붙지 않게. `_wait_explain` 은 취소된 task 면 그냥 넘어간다 |
+| 프롬프트 | `report.md` 규칙에 "조치가 없는 장애(actions 가 비어 있음)는 '조치와 게이트 판정' 절에 조치가 나가지 않은 이유(note · action_plan 의 제외 사유)를 쓰고, '다음에 할 것'에 사람이 확인할 것을 쓴다" |
+| 테스트 (+4, 296) | `route_incident(2)`(downstream_dependency 0.8, 전부 미구현) + MockTransport → escalated → `features() == ["explain"]`, `llm.cause_reason` 붙음, `escalated_close_s` 0.3 뒤 닫히며 `report` 붙음 — 보고서 입력에 `"status": "escalated"`·`"actions": []`·설명·`closed_at` · cause None escalated(L2) + expired(L1) → `fake.requests == []`, 로그에 llm 없음 · `_explain_later` 두 번 → 앞 task cancelled · 재진단 `run` 이 앞 explain 취소 후 새 explain. 기존 테스트 2곳 `server.REPORT_WAIT_EXPLAIN_S`·`server._wait_explain` → `pipeline.` |
+
+### 결과
+- `pytest` **296 passed** (기반 260 + LLM 32 + 새 4). 줄끝: 작업 트리 CRLF(core.autocrlf), 인덱스 LF (`git ls-files --eol` i/lf) — 바뀐 파일 전부.
+- mock 4개 + `python tests/run_scenario.py --inproc` (provider none): exit 0 — memory_leak 0.95 · A11 추천 + A3 auto · resolved · store_evaluation KN-0032. 로그에 `llm` 줄 0개.
+- push 안 함. `rca/llm-before-rebase` 에 rebase 전 브랜치를 남겨 두었다 (확인 뒤 지우면 됨).
+- (저녁) 실제 키로 run_scenario·downstream_dependency escalated 를 돌려 보니 explain 이 executed null 인 A3 를 "실행됐습니다", recommend 모드의 A11 추천을 "승인 대기" 라고 썼다 → `explain.md`·`report.md` 에 "칸 읽는 법"(executed null = dry-run 까지 · dry_run.ok · pending_approval.kind recommendation = 추천만 · gate result 4종 · (가정값) · status 5종) 추가, 코드 변경 없음, 테스트 +1(297). 다시 돌리니 action_reason "추천만 기록한 뒤 다음 후보로 … 실제 적용은 안 됐다", 보고서 "A11: require_approval … 추천만 기록" 로 바뀜 (explain 8.4초·report 13.4초, 보고서 835자 — 700자 상한은 여전히 넘는다).
+
+### 남은 것
+- 검증 응답 없음(`_verification_timeout`)으로 escalated 닫히는 경우는 보고서를 안 쓴다 — 조치가 나간 뒤 Metric 이 침묵한 경우라 쓸 가치는 있는데 이번 범위 밖. 필요하면 `inc.close(...)` 뒤 `write_report`.
+- `_gate_from` 의 "남은 후보 없음"(승인 거절·시간 초과 뒤)은 승인 대기 때 explain 을 한 번 불렀고 escalated 에서 또 부른다 — 장애 모양이 바뀌어 설명도 바뀌는 게 맞지만 호출 2회. 비용이 걸리면 이 자리만 뺀다.
+- 실제 키로 downstream_dependency escalated 장애의 보고서를 한 번 받아 보고 "조치와 게이트 판정" 절이 note·제외 사유를 제대로 쓰는지 확인.
+
+## 2026-11-29 (일, 저녁) — PR #45 리뷰 반영 (브랜치 rca/llm)
+
+### 왜 — 팀장 리뷰 3가지
+1. pick_cause 로 고른 원인이 min_to_act 이상이면 게이트를 거쳐 auto 실행까지 간다 — "규칙이 결정하고 LLM 은 보조"와 다르다.
+2. 원인 불명이면 rediagnose_s(120초)마다 run 이 돌고, 동점이 이어지면 매번 pick_cause 를 불러 최대 30초씩 파이프라인 안에서 기다린다.
+3. worker01 은 공용 계정이라 600 권한 파일로도 키를 못 지키고, incident view(로그 줄 포함)가 외부 API 로 나간다.
+
+### 고친 방법
+- (1) `pipeline._gate_from`: 원인을 LLM 이 골랐으면(`_llm_picked` — incident.llm.picked) auto 후보도 `_act` 로 가지 않고 `_await_approval(held_auto=True)`. pending_approval reason 앞에 `LLM_PICK_HOLD`, gate_decisions 는 auto 그대로. 승인하면 그 auto 판정에 approved_by 가 붙고 실행.
+- (2) `pipeline._llm_pick`: (후보 cause·confidence, 증거 source·ev_code 집합)을 키로 `incident.llm_pick_cache` 에 답을 두고, 같으면 호출 없이 재사용(`llm.reused`). 실패는 캐시하지 않는다.
+- (3) 코드 변경 없음. 다음 통합 테스트에서는 서버 LLM 을 끈다(기본 none). 설명·보고서는 테스트 뒤 저장된 incident JSON 으로 노트북에서 만든다. 서버에서 켤지는 팀 결정.
+
+### 결과
+- pytest 304 (297 → +7). LLM 고른 원인: recommend 모드 A3 에서 대기 → approve 면 verifying, reject 면 escalated / wait 모드 A11 대기 → reject → A3 도 대기. 재사용: 같은 입력 2회 run 에 호출 1회, 0.7 동점 3회 run 에 1회, 증거가 바뀌면 2회, 타임아웃은 매번.
+
+### 남은 것
+- LLM 이 계속 실패하는 동안에는 재진단마다 타임아웃(30초)을 기다린다 — 실패를 일정 시간 기억해 건너뛰는 것은 하지 않았다.
 ## 2026-11-29 (일, 저녁) — network_delay 원인 추가 · EV-12 자기 구간/하위 구간 구분 (브랜치 rca/network-delay, main 최신 위)
 
 ### 왜 — #44 리뷰 · #46

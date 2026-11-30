@@ -74,13 +74,13 @@ def build_server(agent: KnowledgeAgent, collector: Collector | None = None) -> F
         stateless_http=True,
     )
 
-    @mcp.tool(name="search_cases", description="과거 유사 사례 최대 3건을 EV-15로 반환")
+    @mcp.tool(name="search_cases", description="과거 유사 사례 최대 3건을 EV-15로 반환. ev_codes(증거 코드 목록)를 주면 query 에서 짐작하지 않고 그것을 쓴다")
     async def search_cases(service: str, query: str, incident_id: str | None = None,
                            version: str | None = None, config_version: str | None = None,
-                           msg_id: str | None = None) -> dict:
+                           msg_id: str | None = None, ev_codes: list[str] | None = None) -> dict:
         received, started = now_utc(), time.perf_counter()
         try:
-            result = agent.search_cases(service, query, incident_id, version, config_version, msg_id)
+            result = agent.search_cases(service, query, incident_id, version, config_version, msg_id, ev_codes)
         except Rejected as error:
             result = agent.reject(error, service, msg_id)
         log_request("search_cases", received, started, service, incident_id, msg_id, result)

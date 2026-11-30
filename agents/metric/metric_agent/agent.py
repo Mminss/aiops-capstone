@@ -25,7 +25,12 @@ LEVEL_BY_WINDOW = {"1h": 3, "6h": 2, "3d": 1}
 MAX_SERIES_S = 3600
 RESTART_WINDOW_S = 120
 STRONG_PRED = 0.7  # 이 확률 이상이면 한 분만이어도 예측 카드를 보냄 (RCA cause_rules strong_prediction 과 같은 값)  # 재시작 탐지 창 (kube-state-metrics 수집 간격보다 넉넉히)
-QUIET = timedelta(minutes=10)  # 같은 서비스·지표 예측 카드 중복 억제 (Log 와 같은 규칙: 10분 안엔 확률이 0.1 넘게 올라야 다시)
+PRED_WATCH = timedelta(minutes=30)  # 조치 검증: 이 안에 보낸 예측 카드가 있으면 그 지표 확률로 판정 (verify forecast)
+# 같은 서비스·지표 예측 카드 중복 억제 (Log 와 같은 규칙: 5분 안엔 확률이 0.1 넘게 올라야 다시).
+# RCA escalated_close_s(600초)보다 짧아야 한다: 11/29 route 는 10분이라 장애가 이어지는데 다음 카드(20:28:21)가
+# RCA 가 INC-007 을 닫은 시각(20:28:19)보다 2초 늦어 INC-008 로 쪼개졌다
+QUIET = timedelta(minutes=5)
+RESTART_QUIET = timedelta(minutes=10)  # 재시작 탐지 카드는 서비스별 10분에 한 장
 NORMAL = "normal"
 
 
@@ -55,11 +60,13 @@ RECOVER_TAIL = 10   # 회복 판정: 최근 10칸과 그 앞 10칸 평균 비교
 def recovering(values: list[float], thr: float) -> bool:
     """장애가 지나간 뒤인가. 문맥 안에서 기준을 넘은 적이 있고, 지금은 기준 아래이며, 최근 평균이 앞보다 10% 넘게 오르지 않음.
     11/25: 장애 제거 뒤에도 문맥 30분에 장애 구간이 남아 확률이 0.3 위 (auth 0.94 → 0.56) → RCA 장애가 닫히고 다시 열림.
-    ponytail: 회복 중 30분 안에 같은 지표가 10% 미만으로 천천히 다시 오르면 못 봄 — 그땐 탐지 카드가 맡음."""
+    11/29 route: 장애 뒤 평소값(50ms 안팎)끼리 비교하니 10% 흔들림에 판정이 꺼졌다 켜졌다 → 20:45 카드 → INC-009.
+    최근 값이 모두 기준의 절반 아래면 조금 오르더라도 회복 중으로 본다.
+    ponytail: 회복 중 30분 안에 같은 지표가 기준 절반 아래에서 다시 오르거나, 10% 미만으로 천천히 오르면 못 봄 — 그땐 탐지 카드가 맡음."""
     if len(values) < 2 * RECOVER_TAIL or max(values) < thr or values[-1] >= thr:
         return False
     tail, before = values[-RECOVER_TAIL:], values[-2 * RECOVER_TAIL:-RECOVER_TAIL]
-    return sum(tail) <= 1.1 * sum(before)
+    return max(tail) < 0.5 * thr or sum(tail) <= 1.1 * sum(before)
 
 
 class FixedPredictor:
@@ -135,7 +142,7 @@ class MetricAgent:
         prev = self._level.get(service, 0)
         self._level[service] = level  # 내려가면 기억도 내려서 다시 오를 때 보낸다
         last = self._last_restart.get(service)
-        restarted = not (last and at - last < QUIET) and bool(
+        restarted = not (last and at - last < RESTART_QUIET) and bool(
             await self.source.instant(service, "restarts", RESTART_WINDOW_S, at))
         if level <= prev and not restarted:
             return None
@@ -196,7 +203,7 @@ class MetricAgent:
 
     async def predict(self, service: str) -> list[dict]:
         """1분마다 부른다. 확률이 전송 하한(0.3) 이상인 것만 보낸다. 0.7 미만이면 2분 연속일 때만.
-        중복 억제: 같은 지표는 10분 안에 다시 안 보냄, 단 확률이 0.1 넘게 오르면 보냄."""
+        중복 억제: 같은 지표는 5분 안에 다시 안 보냄, 단 확률이 0.1 넘게 오르면 보냄."""
         at = self.clock()
         floor = self.policy["send_floor"]["metric_prediction"]
         cards = []
@@ -350,6 +357,9 @@ class MetricAgent:
         t0: str, affected_services: list[str], level: int,
     ) -> list[dict]:
         """조치 검증. policy verification.method 로 고른다.
+        forecast: 조치 전에도 에러율·p99 가 정상이고 30분 안에 이 서비스 예측 카드를 보냈으면 (예측으로 연 장애),
+               그 지표의 예측 확률이 하한 아래로 내려가야 정상. 체크포인트는 fixed 와 같음 (모델 칸이 30초라 매초 볼 필요 없음).
+               11/29 INC-001·002: 에러율·p99 만 보니 메모리가 오르는 중인데도 dry-run 10초 만에 +1.
         fixed: t0 기준 30 · 60 · 120초에 확인, 연속 2회 정상이면 +1.
         sprt : 매초 확인. "정상인가"를 베르누이로 보고 누적 로그우도비가 경계를 넘으면 +1 (조기 판정).
                조치 전보다 나쁜 게 worse_streak 초 이어지면 바로 -1.
@@ -367,6 +377,9 @@ class MetricAgent:
             checkpoints = v["checkpoints_s"]
         t0_dt = from_iso(t0)
         before = await self.snapshot(service, t0_dt - timedelta(seconds=1))
+        watch = {m for (s, m), (ts, _) in self._last_pred.items() if s == service and t0_dt - ts <= PRED_WATCH}
+        if watch and self.is_normal(before):
+            method, checkpoints = "forecast", v["checkpoints_s"]
         normals: list[bool] = []
         sent: list[dict] = []
         decided = None
@@ -378,8 +391,9 @@ class MetricAgent:
             wait = (t0_dt + timedelta(seconds=off) - self.clock()).total_seconds()
             if wait > 0:
                 await self.sleep(wait)
-            after = await self.snapshot(service, t0_dt + timedelta(seconds=off))
-            normals.append(self.is_normal(after))
+            at = t0_dt + timedelta(seconds=off)
+            after = await self.snapshot(service, at)
+            normals.append(self.is_normal(after) and (method != "forecast" or await self._risk_gone(service, at, watch)))
             if decided is not None:
                 continue
             if method == "sprt":
@@ -402,6 +416,10 @@ class MetricAgent:
         elif not normals[-1]:
             sent.append(await send(-1 if self.is_worse(before, after) else 0, last_off, 0.7, True))
         return sent
+
+    async def _risk_gone(self, service: str, at: datetime, watch: set[str]) -> bool:
+        floor = self.policy["send_floor"]["metric_prediction"]
+        return all(p.probability < floor for p in await self.predictor.predict(service, at) if p.metric in watch)
 
     async def _send_verification(
         self, incident_id, service, action_id, t0, outcome, decided_at_s, confidence, before, after,
