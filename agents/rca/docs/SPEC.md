@@ -144,7 +144,7 @@ memory_leak의 첫 후보 A11은 `schema_changed`를 몰라 늘 `require_approva
 ```json
 { "found": true, "incident_id": "INC-20261109-001", "previous_incident_id": null, "service": "ts-order-service", "status": "diagnosing",
   "level": 2, "cause": null, "confidence": null, "actions": [], "opened_at": "...", "closed_at": null,
-  "symptom": null, "outcome": null, "evaluation": null, "pending_approval": null }
+  "symptom": null, "outcome": null, "evaluation": null, "pending_approval": null, "llm": null, "report": null }
 ```
 status 값: `received diagnosing planned awaiting_approval executing verifying resolved rolled_back escalated expired`
 (11/26 `expired`: L1 `diagnosing`이 `diagnosing_close_s` 안에 조치 단계로 못 감 · `previous_incident_id`: 같은 서비스의 직전 장애가 `relink_s` 안에 닫힌 뒤 열렸으면 그 id, 아니면 null)
@@ -157,6 +157,9 @@ recommend 모드에서 추천만 남았으면 `{kind: "recommendation", …(expi
 11/17 추가(실행 주): `actions[].executed`(실제 적용 결과 `{ok, command, output, at}`, dry-run까지만이면 null) · `actions[].rollback_command`(실행 때 채운 롤백 명령, 없으면 null)
 · `actions[].rolled_back`(outcome −1 롤백 결과, 같은 모양. 안 돌렸으면 null). 8절.
 11/17 추가(보상): `max_level`(열린 뒤 가장 높았던 단계) · `opened_by`(장애를 연 카드의 type) · `actions[].reward`(`{reward, terms}`, 검증 뒤 채움, 그 전엔 없음). 9절.
+11/24 추가(LLM, 10절): `llm`(`{provider, model, picked?, reason?, cause_reason?, action_reason?}` — LLM 이 후보 안에서 골랐으면 `picked`·`reason`과 `cause_reason`이
+`"LLM 선택: …"`, 게이트 뒤 설명이 붙으면 `cause_reason`·`action_reason`) · `report`(장애가 닫힌 뒤 LLM 이 쓴 markdown 보고서 문자열). 키가 없으면(`RCA_LLM_PROVIDER` none) 둘 다 null.
+`report`는 get_incident 에만 — `store_evaluation` payload 에는 넣지 않는다 (Knowledge 봉투가 모르는 필드를 거절할 수 있음).
 service로 조회하면 열린 장애, 없으면 가장 최근 것.
 
 ### 거절 응답 (네 도구 공통)
@@ -307,3 +310,28 @@ outcome 별: **+1** 식 그대로 · **0** 이득 항(ΔSLO·Δlat·proactive)�
 ```
 6절 대본 값(p99 820→210, error_rate 없음, decided 95s/120, side_effect false, 예측으로 열려 L2, A3)이면 R = 0.3·0.744 − 0.1·0.2 − 0.2·0.3 − 0.1·0.792 + 0.3·1 = **0.364**.
 `policy.yaml`에 `reward:` 절이 없으면 계산하지 않고 1차 방식(reward = outcome)으로 대신하고 로그에 "보상 계산 실패"를 남긴다.
+
+## 10. LLM 역할 (11/24, `rca/llm.py` — 다른 에이전트와의 메시지는 바뀌지 않는다)
+
+**규칙이 결정하고 LLM 은 보조만 한다.** 원인은 `cause_rules.yaml`(cause.py), 조치 순서는 점수표(planner.py), 실행 여부는 게이트 5단계(gate.py)가 정하고
+LLM 은 그 결정을 바꾸지 못한다. 하는 일은 세 가지:
+
+| 기능 | 언제 | 입력 | 결과 | 실패하면 |
+|---|---|---|---|---|
+| `pick_cause` | `cause.infer` 가 1·2위 동점(`tie_margin`)으로 "원인 불명"을 남기고 후보가 2개 이상일 때 | 후보 `[{cause, confidence, matched, missing}]` + 증거 `[{source, ev_code, detail}]` + 증거 코드 한글 설명 | 후보 **안의** 이름 하나 + 이유. 고른 후보의 confidence 가 `min_to_act` 이상일 때만 cause 로 쓴다 (`cause_reason: "LLM 선택: …"`, `llm.picked`) | 규칙 결과 그대로 (escalated "원인 없음 (원인 불명)") |
+| `explain` | 게이트 뒤 (조치가 나가기 전·승인 대기 시작), 그리고 (11/29) 원인은 정해졌는데 조치가 못 나가 사람에게 넘기는 escalated(미구현만 남음 · 단계 후보 없음 · auto 후보 없음 · 남은 후보 없음) — `asyncio.create_task` 로 뒤에서, 파이프라인 시간에 붙지 않음. 아직 도는 explain 이 있으면 취소하고 새 것으로 | `get_incident` 응답 그대로 | `llm.cause_reason`(어떤 증거가 결정적이었는지) · `llm.action_reason`(조치 순서·게이트 판정 이유), 각 2~3문장 한국어 | `llm` 에 설명 없음 |
+| `report` | 장애가 닫힌 뒤 — 검증 카드로 닫힐 때(`store_evaluation` 다음)와 (11/29) 원인 있는 escalated 가 `escalated_close_s` 타이머로 닫힐 때. 뒤에서 도는 `explain` 이 아직이면 최대 20초 기다려 설명을 입력에 담는다 — 넘으면 설명 없이. 조치가 없는 장애는 '조치와 게이트 판정' 절에 조치가 나가지 않은 이유, '다음에 할 것'에 사람이 확인할 것 | `get_incident` 응답 그대로 | `report`: markdown 전체 700자 이내(절마다 1~3줄) — 요약 / 타임라인 / 원인과 증거 / 조치와 게이트 판정 / 결과 / 다음에 할 것 | `report` null |
+
+- 후보 밖 이름·JSON 아님·빈 응답은 전부 "확인 불가"(None) 로 보고 규칙만으로 간다. 로그 `[rca] llm 확인 불가 (이유)` 한 줄.
+- cause 가 None 인 escalated("원인 없음")와 expired 에는 설명·보고서를 쓰지 않는다 — 쓸 내용이 없고 호출 비용만 든다. 재진단으로 파이프라인이 다시 돌면 `llm` 은 리셋된다.
+- **LLM 이 고른 원인은 자동 실행하지 않는다 (11/29, #45 리뷰)**: `pick_cause` 로 cause 가 정해진 실행에서는 게이트가 `auto` 를 줘도 실행하지 않고 그 후보에서 `awaiting_approval`.
+  `pending_approval` 은 `{kind: "waiting", action_id, reason: "LLM 이 고른 원인 — 자동 실행하지 않음 (게이트 판정 auto: …)", expires_at}`, `gate_decisions` 에는 게이트 결과 `auto` 그대로.
+  `approve_action` 으로 승인하면 실행(그 판정에 `approved_by`·`approved_at`), 거절·시간 초과면 다음 후보 — 다음 auto 후보도 같은 이유로 다시 대기, 없으면 escalated. 승인 모드(recommend·wait)와 무관. 규칙만으로 정해진 원인은 그대로 auto 실행.
+- **pick_cause 재사용 (11/29, #45 리뷰)**: 후보(cause·confidence)와 증거(source·ev_code 집합)가 직전에 물었을 때와 같으면 LLM 을 다시 부르지 않고 앞 답을 쓴다 (`[rca] … LLM 선택 재사용`, `llm.reused: true`).
+  원인 불명으로 재진단(`rediagnose_s`)이 반복될 때 매번 최대 타임아웃만큼 파이프라인이 서는 것을 막는다. `min_to_act` 미달이라 안 쓴 답도 재사용. 실패·타임아웃·후보 밖 답은 캐시하지 않고 다음 재진단에서 다시 묻는다.
+- 응답 상한(max_tokens)은 기능별: pick_cause 512 · explain 2048 · report 2048. 상한에 걸려 잘리면(anthropic `stop_reason: max_tokens`, openai `finish_reason: length`)
+  `[rca] llm 응답 잘림(max_tokens N) — 길이, 끝 40자` 로그. JSON 기능(pick_cause·explain)은 잘린 응답을 버리고(None), report 는 잘린 채로 쓴다.
+- 설정은 환경변수만: `RCA_LLM_PROVIDER`(anthropic | openai | none, 기본 none) · `RCA_LLM_API_KEY` · `RCA_LLM_MODEL`(기본 anthropic `claude-sonnet-5-5`, openai `gpt-4o-mini`) · `RCA_LLM_TIMEOUT_S`(기본 30).
+  provider none 이거나 키가 없으면 **호출 자체가 없다** — `llm`·`report` 는 null 이고 나머지 동작은 LLM 이 없을 때와 같다.
+- 호출은 httpx 로 messages API 직접 (anthropic `/v1/messages`, openai `/v1/chat/completions`). 프롬프트는 `rca/prompts/*.md`.
+- Knowledge 로 가는 `store_evaluation` 에는 `llm`·`report` 를 넣지 않는다 (3절 입력 그대로).

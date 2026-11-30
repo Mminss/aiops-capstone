@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from mcp.server.fastmcp import FastMCP
 
 from common.envelope import Envelope, new_res_id, parse_card, reject
-from rca import actuator, clients, gate, pipeline, planner, reward
+from rca import actuator, clients, gate, llm, pipeline, planner, reward
 from rca.incidents import KEEP_SECONDS, Incident, IncidentStore, iso
 from rca.level import LevelJudge
 from rca.logline import say
@@ -418,6 +418,7 @@ async def _finish(inc: Incident, ver: Envelope):
         say(f"{inc.incident_id} knowledge.store_evaluation 확인 불가 — 장애는 {inc.status} 로 닫힌 채로")
     else:
         say(f"{inc.incident_id} store_evaluation → {res}")
+    await pipeline.write_report(inc)    # LLM 보고서 (키 있을 때만, explain 을 기다린 뒤). get_incident 의 report 로만 — payload 엔 안 넣는다
 
 
 # Metric·Log 명세 v1이 쓰는 이름. 동작은 같다.
@@ -499,4 +500,7 @@ if __name__ == "__main__":
     # Windows 콘솔(cp949)에서 로그의 '—' 같은 글자가 UnicodeEncodeError 로 파이프라인을 죽이지 않게
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     say(f"MCP 서버 http://{HOST}:{PORT}/mcp (RCA_HOST·RCA_PORT 로 바꿈)")
+    _s = llm.settings()
+    say(f"LLM: {_s.provider} {_s.model} (후보 안 선택·설명·보고서, 실패 시 규칙만)" if _s.enabled
+        else "LLM: 없음 (RCA_LLM_PROVIDER none 또는 RCA_LLM_API_KEY 없음 — 규칙만)")
     mcp.run(transport="streamable-http")

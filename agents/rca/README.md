@@ -20,6 +20,25 @@ pytest                               # 서버 없이 도구 함수 직접 검증
 
 공용 서버는 127.0.0.1(연구실 규칙, 외부는 SSH 터널), 노트북에서 팀원이 직접 붙을 땐 `RCA_HOST=0.0.0.0`.
 
+## 환경변수 (`.env.example`)
+
+| 변수 | 기본 | 뜻 |
+|---|---|---|
+| `METRIC_MCP_URL` `LOG_MCP_URL` `TRACE_MCP_URL` `KNOWLEDGE_MCP_URL` | `http://localhost:810N/mcp` | 상대 에이전트 주소 (5초 타임아웃, 실패하면 "확인 불가"로 진행) |
+| `RCA_HOST` · `RCA_PORT` | `127.0.0.1` · `8105` | RCA 서버 바인드 주소 |
+| `RCA_NAMESPACE` | `default` | kubectl 명령마다 붙는 `-n` |
+| `RCA_EXECUTE` | 없음 | `1`이면 게이트 auto + dry-run ok True 인 조치를 실제 적용 (아니면 dry-run까지) |
+| `RCA_KILL_SWITCH` | 없음 | `1`이면 게이트 1에서 전부 멈춤 |
+| `RCA_APPROVAL_MODE` | policy.yaml `approval.mode` (recommend) | `recommend` 추천만 기록 + auto 즉시 · `wait` 첫 require_approval 에서 승인 대기 |
+| `RCA_LLM_PROVIDER` | `none` | `anthropic` · `openai` · `none`. none 이면 LLM 호출 자체가 없다 (규칙만, 지금과 같은 동작) |
+| `RCA_LLM_API_KEY` | 없음 | provider 의 키. 없으면 provider 가 있어도 "llm 확인 불가" |
+| `RCA_LLM_MODEL` | anthropic `claude-sonnet-5-5` · openai `gpt-4o-mini` | 모델 이름 |
+| `RCA_LLM_TIMEOUT_S` | `30` | LLM 호출 하나의 타임아웃 (초) |
+
+LLM 은 규칙의 보조만 한다 (SPEC 10절): 규칙이 동점으로 못 가른 원인 후보 **안에서** 하나 고르기(`cause_reason: "LLM 선택: …"`) · 게이트 뒤 원인·조치 설명(뒤에서,
+`get_incident.llm`) · 닫힌 뒤 markdown 보고서(`get_incident.report`). 원인은 있는데 조치가 못 나가 사람에게 넘기는 escalated 에도 설명을 붙이고 닫힐 때 보고서를 쓴다
+(원인 없는 escalated·expired 는 호출 없음). 실패·타임아웃이면 규칙 결과 그대로. 새 라이브러리 없이 httpx 로 직접 부르고 프롬프트는 `rca/prompts/*.md`.
+
 ## 상대 에이전트 mock 4개
 
 `common/mocks/<agent>/<tool>.json` 파일 하나가 도구 하나이고, 내용이 그대로 응답이 된다.
