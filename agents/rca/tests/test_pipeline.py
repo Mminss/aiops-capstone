@@ -1051,8 +1051,8 @@ def test_escalated_close_is_held_while_trace_still_shows_delay(monkeypatch, caps
 
 
 def test_escalated_close_is_held_on_burn_rate_level_alone(monkeypatch, capsys):
-    """trace 는 정상인데 burn rate 가 단계 1 이상(3d ≥ 1.0) → 보류. level.py 를 호출만 (새 LevelJudge)."""
-    recheck_agents(monkeypatch, burn={"1h": 2.0, "6h": 1.5, "3d": 1.2})
+    """trace 는 정상인데 burn rate 1h 가 단계 3(≥ 14.4) → 보류. level.py 를 호출만 (새 LevelJudge). 로그엔 본 값(1h·6h)만."""
+    recheck_agents(monkeypatch, burn={"1h": 15.0, "6h": 1.5, "3d": 0.4})
     inc, now = escalated_now(monkeypatch)
 
     async def main():
@@ -1061,7 +1061,33 @@ def test_escalated_close_is_held_on_burn_rate_level_alone(monkeypatch, capsys):
         return inc.is_open
 
     assert asyncio.run(main()) is True
-    assert "닫기 보류 — 아직 이상: burn rate 단계 1 ({'1h': 2.0, '6h': 1.5, '3d': 1.2})" in capsys.readouterr().out
+    assert "닫기 보류 — 아직 이상: burn rate 단계 3 ({'1h': 15.0, '6h': 1.5})" in capsys.readouterr().out
+
+
+def test_escalated_close_ignores_3d_burn_rate(monkeypatch, capsys):
+    """(PR #58 리뷰) 3d 는 3일 누적이라 장애 뒤 며칠 동안 1 을 넘는다 — 3d 만 높고 1h·6h 정상이면 닫는다. 6h 가 단계 2(≥ 6)면 보류."""
+    recheck_agents(monkeypatch, burn={"1h": 0.5, "6h": 0.3, "3d": 1.8})
+    inc, now = escalated_now(monkeypatch)
+
+    async def main():
+        await pipeline.run(inc, now=now)
+        await asyncio.sleep(0.2)
+
+    asyncio.run(main())
+    assert inc.closed_at is not None
+    out = capsys.readouterr().out
+    assert "닫기 보류" not in out and "· 최근 300초 정상)" in out
+    recheck_agents(monkeypatch, burn={"1h": 0.5, "6h": 6.5, "3d": 1.8})
+    inc2, now2 = escalated_now(monkeypatch)
+
+    async def main2():
+        await pipeline.run(inc2, now=now2)
+        await asyncio.sleep(0.15)
+        return inc2.is_open
+
+    assert asyncio.run(main2()) is True
+    assert "닫기 보류 — 아직 이상: burn rate 단계 2 ({'1h': 0.5, '6h': 6.5})" in capsys.readouterr().out
+    assert pipeline.RECHECK_BURN_WINDOWS == ("1h", "6h")
 
 
 def test_escalated_closes_when_recent_window_is_normal(monkeypatch, capsys):

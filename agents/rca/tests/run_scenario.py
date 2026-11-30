@@ -17,10 +17,10 @@
       대본은 pending_approval 을 찍고 approve_action 을 부른다 — --approve 면 approve(A11 실행 경로), 아니면 reject(다음 후보 A3 auto).
       (사람이 직접 답하려면 python tests/approve.py INC-… A11 approve|reject)
 끝에 cause == memory_leak, actions[0] ∈ {A3, A11}, status 가 기대값, store_evaluation 응답(evaluation) 있음이면 종료 코드 0.
-기대 status (11/30, #51): 조치가 **실제로 적용됐을 때**(actions[0].executed.ok true — pipeline.executed_ok) outcome +1 → resolved · 0 → escalated ·
-      −1 → rollback_command 있으면 rolled_back, 아니면 escalated. 실제 적용이 아니면(kubectl 없음 → dry-run 까지, CI scenario job 이 이 경우)
-      outcome 과 무관하게 escalated(note "dry-run 까지만 — … 검증 결과(+1)는 참고") — 점수표 갱신 없음, store_evaluation 은 executed false
-      (Knowledge #56 은 저장 안 하고 {accepted: true, stored: false, reason: action_not_executed}, mock 은 그대로 {accepted, knowledge_id}).
+기대 status (11/30, #51 · PR #58): 조치가 **실제로 적용됐을 때**(actions[0].executed.ok true — pipeline.executed_ok) outcome +1 → resolved · 0 → escalated ·
+      −1 → rollback_command 있으면 rolled_back, 아니면 escalated, closed_at 있음, evaluation(store_evaluation 응답) 있음.
+      실제 적용이 아니면(kubectl 없음 → dry-run 까지, CI scenario job 이 이 경우) outcome 과 무관하게 **열린** escalated(note "dry-run 까지만 — … 검증 결과(+1)는 참고",
+      closed_at null — escalated_close_s 타이머와 닫기 전 확인이 닫는다) — 점수표 갱신 없음, store_evaluation 안 보냄(evaluation null).
 RCA_EXECUTE=1 이면 (kind 등 진짜 클러스터에서) 조치가 실제로 적용된다 — actions[0].executed 가 찍힌다.
 """
 import asyncio
@@ -69,11 +69,12 @@ class Http:
             await asyncio.sleep(0.5)
         return inc
 
-    async def settle_close(self, incident_id):
-        """검증 카드 뒤 store_evaluation 응답(evaluation)이 기록될 때까지. Knowledge 가 없으면 CLOSE_WAIT_S 뒤 그대로."""
-        for _ in range(CLOSE_WAIT_S * 2):
+    async def settle_close(self, incident_id, wait_eval=True):
+        """검증 카드 뒤 store_evaluation 응답(evaluation)이 기록될 때까지. Knowledge 가 없으면 CLOSE_WAIT_S 뒤 그대로.
+        wait_eval=False(dry-run — store_evaluation 을 안 보낸다)면 바로 상태만 읽는다."""
+        for _ in range(CLOSE_WAIT_S * 2 if wait_eval else 1):
             inc = await self.call("get_incident", incident_id=incident_id)
-            if inc["evaluation"] is not None:
+            if not wait_eval or inc["evaluation"] is not None:
                 return inc
             await asyncio.sleep(0.5)
         return inc
@@ -95,7 +96,8 @@ class InProc:
             await asyncio.gather(*list(self.server._tasks))
         return self.server.get_incident(incident_id=incident_id)
 
-    settle_close = settle
+    async def settle_close(self, incident_id, wait_eval=True):
+        return await self.settle(incident_id)
 
 
 def step(title, res):
@@ -147,9 +149,10 @@ async def main(rca, outcome=1, approve=False):
         print(f"       executed={a.get('executed')}\n       rollback_command={a.get('rollback_command')}")
 
     expected = EXPECTED_STATUS[outcome]
+    executed = bool(inc["actions"]) and executed_ok(inc["actions"][0])
     if inc["actions"]:
         a = inc["actions"][0]
-        if not executed_ok(a):                                   # dry-run 까지 → 검증 결과는 참고, escalated
+        if not executed:                                         # dry-run 까지 → 검증 결과는 참고, 열린 escalated (타이머가 닫는다)
             expected = NOT_EXECUTED_STATUS
         elif outcome == -1 and a.get("rollback_command"):
             expected = "rolled_back"
@@ -159,8 +162,9 @@ async def main(rca, outcome=1, approve=False):
                                          "confidence": 0.9, "method": "checkpoints", "revised": False,
                                          "before": {"p99_ms": 820}, "after": {"p99_ms": 210}, "side_effect": False})
         step(f"T+5m Metric 검증 카드 (outcome {outcome:+d})", await rca.call("report_verification", card=ver))
-        inc = await rca.settle_close(inc_id)
-        step("닫힌 뒤 — get_incident", {k: inc[k] for k in ("status", "note", "outcome", "closed_at", "evaluation")})
+        inc = await rca.settle_close(inc_id, wait_eval=executed)
+        step("검증 뒤 — get_incident" + (" (닫힘)" if executed else " (dry-run — 열린 escalated, 타이머가 닫는다)"),
+             {k: inc[k] for k in ("status", "note", "outcome", "closed_at", "evaluation")})
         if inc["actions"][0].get("rolled_back") is not None:
             print(f"   rolled_back={inc['actions'][0]['rolled_back']}")
         if inc["actions"][0].get("reward") is not None:
@@ -168,8 +172,12 @@ async def main(rca, outcome=1, approve=False):
 
     ok_cause = inc["cause"] == "memory_leak"
     ok_action = bool(inc["actions"]) and inc["actions"][0]["action_id"] in ("A3", "A11")
-    ok_status = inc["status"] == expected and inc["closed_at"] is not None
-    ok_eval = isinstance(inc["evaluation"], dict) and inc["evaluation"].get("accepted") is True
+    if executed:
+        ok_status = inc["status"] == expected and inc["closed_at"] is not None
+        ok_eval = isinstance(inc["evaluation"], dict) and inc["evaluation"].get("accepted") is True
+    else:                                                        # dry-run: 열린 escalated, store_evaluation 없음
+        ok_status = inc["status"] == expected and inc["closed_at"] is None
+        ok_eval = inc["evaluation"] is None
     print(f"\n== 요약 {inc_id} · {inc['service']} · level {inc['level']}")
     print(f"   cause   = {inc['cause']} ({inc['confidence']})  {'OK' if ok_cause else 'FAIL'}")
     print(f"   actions = {[a['action_id'] for a in inc['actions']]}  {'OK' if ok_action else 'FAIL'}")
@@ -184,8 +192,8 @@ async def main(rca, outcome=1, approve=False):
             how = f"RCA_EXECUTE=1 — 적용 안 됨({ex.get('reason') or ex.get('output')})"      # 가정값 있음 등
         else:
             how = f"RCA_EXECUTE=1 — 적용됨 ok={ex['ok']}"
-        if not executed_ok(inc["actions"][0]):
-            how += " → 검증 결과는 참고만, 점수표 갱신 없음, Knowledge 저장 없음(executed false)"
+        if not executed:
+            how += " → 검증 결과는 참고만, 열린 escalated(닫기 타이머·닫기 전 확인), 점수표 갱신 없음, store_evaluation 안 보냄"
         print(f"   execute = {how}")
     print(f"   gate    = " + ", ".join(f"{d['action_id']}→{d['result']}" for d in inc["gate_decisions"]))
     p = inc.get("pending_approval") or {}
@@ -196,7 +204,7 @@ async def main(rca, outcome=1, approve=False):
     else:
         approval = "승인 대기 없음"
     print(f"   approval= {approval}")
-    print(f"   store_evaluation = {inc['evaluation']}  {'OK' if ok_eval else 'FAIL (확인 불가)'}")
+    print(f"   store_evaluation = {inc['evaluation']}  " + ("OK" if ok_eval else "FAIL (확인 불가)" if executed else "FAIL (dry-run 인데 보냄)"))
     return 0 if ok_cause and ok_action and ok_status and ok_eval else 1
 
 

@@ -997,3 +997,25 @@ rebase 뒤 커밋 5개(e8983b4 → 68fde31) 각각 pytest 통과 (282 → 291 �
 - 닫기 전 확인은 Metric·Trace 두 도구만 본다 — Log(EV-10 등)는 안 본다. 필요하면 `recent_signals` 에 `log.get_evidence` 를 같은 창으로.
 - Knowledge 가 `executed: false` 를 받으면 저장하지 않으므로 dry-run 통합(지금 CI)에서는 Knowledge 에 사례가 쌓이지 않는다 — 의도한 것. 실제 조치 결과는 팀장 OK 뒤 `RCA_EXECUTE=1` 로.
 
+## 2026-11-30 (월, 저녁) — PR #58 리뷰 반영 + CI 실패 수정 (브랜치 rca/fix-integ-1129, rebase 없음)
+
+### 시킨 것
+1. 닫기 전 확인에서 3d 소진율 제외 (리뷰 1) — 3d 는 3일 누적이라 장애가 한 번 나면 회복 뒤에도 며칠 동안 1 을 넘어 늘 "닫기 보류".
+2. dry-run 장애는 검증 카드가 와도 닫지 말고 열린 escalated 로 (리뷰 2) — `inc.close` 로 바로 닫아 새 닫기 타이머·닫기 전 확인을 안 타고 "열림 → dry-run → 검증 → 닫힘 → 다음 카드에 새 INC" 가 반복됐다.
+3. CI pytest(3.11) 실패 — `test_revised_card_on_dry_run_incident_follows_same_rule` 의 `closed_at != closed_at` 이 같은 밀리초면 깨진다.
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| 1 | `pipeline.RECHECK_BURN_WINDOWS = ("1h", "6h")`. `still_abnormal` 이 `recent_signals` 의 burn rate 에서 이 창만 골라 새 `LevelJudge` 에 넣는다 (level.py 는 그대로). 로그 `burn rate 단계 2 ({'1h': 0.5, '6h': 6.5})` 처럼 본 값만 |
+| 2 | `server._verify_not_executed(inc, env, outcome, now)`: 첫 검증 카드(열려 있고 escalated 가 아님)면 `inc.outcome` 기록 + 검증 타이머 취소 + `pipeline.escalate(inc, note, now=now)` — 닫지 않는다, 닫기 타이머(마지막 카드 기준)·닫기 전 확인·타이머 닫힘 때 LLM 보고서(원인 있음)를 그대로 탄다. 로그 `검증 outcome +1 는 참고 — 실제 실행 아님, 열린 escalated 로 두고 닫기 전 확인을 기다린다` + `store_evaluation 안 보냄 — 실제 실행 아님` (`_after_close` 안 부름 — 열린 장애라 resolved_at 이 없어 Knowledge 가 거절하고, #56 도 저장 안 함). revised 카드는 열렸든 타이머로 닫혔든 `outcome`·note(`정정 — dry-run 까지만 …`)만, 응답 `revised (dry-run 참고 — outcome −1, 열림\|닫힘 그대로)`. 정정 아닌 두 번째 카드는 `already_escalated (…, dry-run 참고)` / `already_closed (…)`. `_revise`·`_finish` 는 실제 실행된 장애 전용으로 되돌림 (`evaluation_payload` 의 `executed` 는 늘 true). 그 사이 같은 서비스 카드는 붙는다(touch_escalated) |
+| 3 | 2번으로 동작이 바뀌어 그 테스트는 "열린 채 outcome·note 만 → 타이머로 닫힘 → 닫힌 채 outcome·note 만, `closed_at` 은 그대로(==)" 로 다시 씀. 실제 실행 revised 테스트 2곳의 `closed_at != closed_at` 도 `>=` 로 (같은 밀리초 가능) |
+| run_scenario | dry-run 이면 기대 = 열린 `escalated` + `closed_at` null + `evaluation` null, `settle_close(wait_eval=False)` 로 store_evaluation 을 기다리지 않음. 실제 실행이면 전과 같음. CI scenario job 은 dry-run 경로 |
+| 프롬프트 | 칸 읽는 법: dry-run escalated 는 `actions[].reward` 없음 · `evaluation` null(보내지 않음) · `closed_at` null 이면 닫기 전 확인 대기 중 |
+| 테스트 | server: dry-run + 검증 +1/0/−1 → 열린 escalated(검증 타이머 취소·닫기 타이머 걸림), 그 사이 카드는 붙음, 타이머로 닫혀도 store_evaluation 0건·점수표 그대로 / dry-run escalated 가 닫기 전 확인(mock Trace EV-12)으로 "닫기 보류" / revised 열림·닫힘 각각 outcome·note 만 / 가정값 경우 열린 채. 검증 카드로 닫히는(resolved) 테스트들(next_card·store_evaluation 실패·LLM 보고서 4개)은 실제 실행 경로(가짜 kubectl + RCA_EXECUTE=1)로. pipeline: 3d 만 1.8 → 닫힘, 6h 6.5 → 보류 "단계 2 ({'1h': 0.5, '6h': 6.5})" |
+
+### 결과
+- `pytest` 3번 연속 **335 passed** (333 → +2).
+- mock 4개 + `run_scenario.py --inproc` / `--inproc --approve` exit 0 — 검증 +1 뒤 열린 escalated(closed_at null, evaluation null).
+- push 안 함.
+

@@ -71,15 +71,15 @@ python tests/run_scenario.py --inproc   # RCA 서버 없이 이 프로세스에�
 T+5m 검증 카드(outcome +1)를 받으면 **조치가 실제로 적용된 경우**(`RCA_EXECUTE=1` + 클러스터, `actions[0].executed.ok` true) 장애는 `resolved`로 닫히고(`closed_at`),
 뒤에서 점수표 갱신과 `knowledge.store_evaluation`(`executed: true`)이 나간다 — 대본은 그 응답이 `get_incident`의 `evaluation`에 찍힐 때까지 기다린다.
 outcome 0·−1이면 `escalated`(note "조치 효과 없음" / "악화 — 수동 롤백 필요")로 닫힌다.
-**dry-run까지만이면**(kubectl 없음, `RCA_EXECUTE` 없음 — mock 통합·CI가 이 경우) 검증 결과는 참고일 뿐이라 +1이어도 `escalated`(note "dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 조치 A3 확인 필요")로 닫히고,
-점수표 갱신이 없으며 `store_evaluation`은 `executed: false`로 간다(Knowledge는 저장하지 않고 `{accepted, stored: false, reason: action_not_executed}`, mock은 그냥 `{accepted, knowledge_id}`). 11/30, #51.
-끝에 `cause == memory_leak`, `actions[0] ∈ {A3, A11}`, `status`가 기대값(실제 적용이면 `resolved`, dry-run이면 `escalated`), `evaluation.accepted` 이면 종료 코드 0. 조치 후보·게이트 5단계 판정이 그대로 찍힌다.
+**dry-run까지만이면**(kubectl 없음, `RCA_EXECUTE` 없음 — mock 통합·CI가 이 경우) 검증 결과는 참고일 뿐이라 +1이어도 닫히지 않고 **열린** `escalated`(note "dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 조치 A3 확인 필요")로 남는다 —
+`escalated_close_s`(600초) 타이머와 닫기 전 확인이 닫는다. 점수표 갱신이 없고 `store_evaluation`도 보내지 않는다(`evaluation` null). 11/30, #51 · PR #58.
+끝에 `cause == memory_leak`, `actions[0] ∈ {A3, A11}`, `status`가 기대값(실제 적용이면 `resolved`+`closed_at`+`evaluation.accepted`, dry-run이면 열린 `escalated`+`evaluation` null) 이면 종료 코드 0. 조치 후보·게이트 5단계 판정이 그대로 찍힌다.
 `kubectl`이 없으면 dry-run은 "kubectl 없음"으로 경고 통과하고 A3 메모리 한도는 `policy.yaml action_params.A3.default_value`(1Gi) 가정값을 쓴다
 (클러스터가 있으면 현재 한도 × 1.5, 최대 4Gi). 실제 적용(`execute`)은 `RCA_EXECUTE=1`이 아니면 항상 거부.
 검증 카드가 `policy.yaml verification_timeout_s`(180초) 안에 안 오면 `escalated` "검증 응답 없음"으로 닫힌다.
 파이프라인이 `escalated`로 끝난 장애(원인 불명 L2+·auto 후보 없음·실행 실패 등)는 **마지막 카드**에서 `policy.yaml escalated_close_s`(600초) 조용하면 닫힌다(note 유지) — 그 뒤 같은 서비스 카드는 새 INC
 (직전 장애가 `relink_s` 안에 닫혔으면 `previous_incident_id`로 연결하고, 앞 장애의 마지막 카드부터 `evidence_reuse_s` 안에 받은 카드의 증거를 이어받는다 → `get_incident.inherited_evidence`).
-닫기 직전에는 최근 `escalated_recheck_window_s`(300초)를 `metric.get_burn_rate`·`trace.get_evidence`로 한 번 더 본다 — 아직 이상(증거 있음·burn rate 단계 ≥ 1)이면 "닫기 보류"로 두고 600초 뒤 다시,
+닫기 직전에는 최근 `escalated_recheck_window_s`(300초)를 `metric.get_burn_rate`(1h·6h만 — 3d는 회복 뒤에도 오래 1을 넘는다)·`trace.get_evidence`로 한 번 더 본다 — 아직 이상(증거 있음·burn rate 단계 ≥ 1)이면 "닫기 보류"로 두고 600초 뒤 다시,
 둘 다 확인 불가면 닫고, 열린 뒤 `escalated_max_open_s`(3600초)를 넘으면 확인 없이 닫는다 (11/30). 원인이 없는 채 열려 있는 장애는 `rediagnose_s`(120초)마다 다시 진단하고,
 L1 `diagnosing`은 `diagnosing_close_s`(1800초) 안에 조치 단계로 못 가면 `expired`로 닫힌다. 로그는 stdout 과 `data/rca.log`(`RCA_LOG_FILE`) 양쪽에, 시각은 UTC ms Z.
 판정 기록은 `data/gate_decisions.jsonl`, 점수표는 `data/scoreboard.json`·`score_history.jsonl`, 마지막 INC 번호는 `data/incident_seq.json`(재시작 뒤 이어 감, 지우면 001부터) (모두 gitignore).
@@ -133,7 +133,7 @@ python tests/run_scenario.py --inproc --outcome -1  # 검증 −1 → rollback_c
   `executed = {ok: null, reason: "가정값 있음 — 실행 안 함: memory_limit"}`, 롤백 명령도 없음(null). limit 없는 Deployment가 그 경우.
 - 닫힌 장애에 `revised: true` 검증 카드(Metric 정정)가 오면: −1은 실행됐으면 롤백 → `rolled_back`, 0은 `escalated` "정정 — 조치 효과 없음",
   +1은 기록만. −1·0은 점수표를 정정 reward로 다시 갱신하고 `store_evaluation`을 같은 incident_id로 다시 보낸다 (Knowledge upsert).
-  실제 실행이 아닌(dry-run) 장애의 정정 카드는 outcome과 무관하게 `escalated` "정정 — dry-run 까지만 …", 점수표 없음, `executed: false` 재전송.
+  실제 실행이 아닌(dry-run) 장애의 정정 카드는 닫지도 다시 열지도 않고 outcome·note("정정 — dry-run 까지만 …")만 고친다 — 점수표·`store_evaluation` 없음.
 - 롤백은 카탈로그 `rollback_cmd`가 있는 조치(A1·A3·A12)만. A11(rollout undo)·A6·A7은 −1이어도 `escalated` "수동 롤백 필요".
 - A3 롤백 값은 실행 전에 읽은 한도, A1 롤백 값(`<current>`)은 Metric 응답 → Deployment `.spec.replicas`(kubectl) 순으로 읽은 replicas. 둘 다 없을 때만 `policy.yaml assume_replicas` 가정값(게이트 2 reason에 "(가정값)").
 - 게이트 2의 CPU limit도 Deployment `limits.cpu`에서 읽고, 못 읽으면 `policy.yaml cpu_limit_cores` 가정값.

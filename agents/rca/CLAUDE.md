@@ -22,7 +22,8 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
                  원인이 없는 채 열려 있으면(diagnosing, escalated+cause None) rediagnose_s 뒤 타이머로 다시 돌린다 · 카드가 붙을 때도 직전 실행 60초 지났으면 다시
                  escalated 에 카드만 붙으면 pipeline.touch_escalated 로 닫기 타이머를 마지막 카드 기준으로 다시 건다
                  검증 카드(11/30): 실제 실행(pipeline.action_executed — executed.ok True)일 때만 outcome 으로 닫음(resolved/escalated/rolled_back + 보상·점수표·store_evaluation executed true)
-                 아니면(dry-run 까지) outcome 과 무관하게 escalated "dry-run 까지만 — … 검증 결과(+1)는 참고. 조치 A3 확인 필요", 점수표 없음(reward None), store_evaluation executed false. revised 도 같은 규칙
+                 아니면(dry-run 까지) 닫지 않고 outcome 과 무관하게 열린 escalated "dry-run 까지만 — … 검증 결과(+1)는 참고. 조치 A3 확인 필요" (pipeline.escalate → 닫기 타이머·닫기 전 확인),
+                 점수표 없음, store_evaluation 안 보냄. revised 는 열렸든 닫혔든 outcome·note 만 고침 (PR #58 리뷰)
   clients.py     다른 에이전트 도구를 부르는 쪽. 주소는 환경변수(METRIC_MCP_URL …, .env.example), 기본 localhost
   adapters.py    다른 에이전트 응답 읽기 (extra="ignore"). evidence_data()로 data/case/Log 최상위 키 통일
   evidence.py    증거 모으기: 카드 evidence + 도구 6개 (get_burn_rate → log.get_evidence → log.get_k8s_reasons → trace → get_series → search_cases)
@@ -37,7 +38,7 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
   pipeline.py    collect → infer → plan → gate → dry-run → (RCA_EXECUTE=1 + dry-run ok True 면 execute) → metric.start_verification, incident 에 기록
                  검증 outcome −1 이면 server 가 actions[0].rollback_command 를 돌려 rolled_back (SPEC 8절)
                  타이머: escalated 닫기(마지막 카드 + escalated_close_s) · L1 diagnosing 만료(opened_at + diagnosing_close_s → expired) · 검증 대기 · 승인 대기
-                 escalated 닫기 전 still_abnormal: 최근 escalated_recheck_window_s 를 metric.get_burn_rate·trace.get_evidence 로 보고 아직 이상이면 "닫기 보류" + close_s 뒤 다시,
+                 escalated 닫기 전 still_abnormal: 최근 escalated_recheck_window_s 를 metric.get_burn_rate(1h·6h 만 — 3d 제외, RECHECK_BURN_WINDOWS)·trace.get_evidence 로 보고 아직 이상이면 "닫기 보류" + close_s 뒤 다시,
                  둘 다 확인 불가면 닫음, 열린 뒤 escalated_max_open_s 넘으면 확인 없이 닫음. executed_ok/action_executed = "실제 실행" 판정 한 곳
   llm.py         LLM 자리 (httpx 직접 호출, 새 라이브러리 없음). 환경변수 RCA_LLM_PROVIDER anthropic|openai|none(기본) · RCA_LLM_API_KEY · RCA_LLM_MODEL · RCA_LLM_TIMEOUT_S(30)
                  ask() 위에 pick_cause(규칙 동점 후보 안에서만, 밖이면 None) · explain(원인·조치 설명, pipeline._explain_later 가 create_task 로 뒤에서, task 는 incident.llm_task — 게이트 뒤와 원인 있는 escalated(_escalate_to_human)) · report(닫힌 뒤 markdown, get_incident.report 만)

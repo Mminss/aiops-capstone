@@ -67,9 +67,11 @@ LLM 자리 (rca/llm.py, 11/24): 규칙이 결정하고 LLM 은 보조만. ① ca
 (11/30, #51 11/29 재테스트 후속)
   · "실제 실행" 판정은 executed_ok(action) / action_executed(inc) 한 곳 — (actions[0].get("executed") or {}).get("ok") is True.
     server 의 검증 처리·롤백·점수표·store_evaluation·run_scenario 가 전부 이것을 쓴다. 실제 실행이 아니면(dry-run 까지·가정값으로 안 돌림)
-    검증 카드가 와도 outcome 과 무관하게 escalated("dry-run 까지만 — …")로 닫고 점수표·Knowledge 저장(executed false)은 없다 (server.py 머리).
+    검증 카드가 와도 닫지 않고 outcome 과 무관하게 **열린** escalated("dry-run 까지만 — …", escalate() 경유라 아래 닫기 타이머·닫기 전 확인을 탄다)로 두며
+    점수표·store_evaluation 은 없다 (server.py 머리, PR #58 리뷰).
   · escalated 닫기 전 확인(_escalated_close → still_abnormal): 타이머가 끝나면 바로 닫지 않고 evidence.recent_signals 로 최근
-    policy escalated_recheck_window_s 구간을 본다 — metric.get_burn_rate(현재값, 구간 인자 없음)의 단계(level.py 호출만, 새 LevelJudge) ≥ 1 이거나
+    policy escalated_recheck_window_s 구간을 본다 — metric.get_burn_rate(현재값, 구간 인자 없음)의 1h·6h 만(RECHECK_BURN_WINDOWS — 3d 는 3일 누적이라
+    회복 뒤에도 오래 1 을 넘는다, PR #58 리뷰) 새 LevelJudge 에 넣은 단계(level.py 호출만) ≥ 1 이거나
     trace.get_evidence([now−window, now)) 에 ev_code 증거가 있으면 "닫기 보류 — 아직 이상" 으로 닫지 않고 close_s 뒤 다시 (incident.close_held_at —
     escalate() 의 타이머 기준에 마지막 카드와 함께 들어가 재진단마다 바로 확인을 돌지 않는다). 둘 다 확인 불가면 지금처럼 닫는다.
     열린 뒤 policy escalated_max_open_s 를 넘으면 확인 없이 닫는다. window 가 null 이면 확인 자체가 없다 (11/29 동작).
@@ -98,6 +100,7 @@ APPROVAL_MODES = ("recommend", "wait")
 APPROVAL_MODE_ENV = "RCA_APPROVAL_MODE"
 _bg: set[asyncio.Task] = set()      # 뒤에서 도는 llm.explain (GC 방지용 참조). 테스트는 gather(*pipeline._bg) 로 기다린다
 REPORT_WAIT_EXPLAIN_S = 20.0        # 보고서 전에 뒤에서 도는 explain 을 기다리는 최대 초 — 넘으면 설명 없이 보고서
+RECHECK_BURN_WINDOWS = ("1h", "6h")  # escalated 닫기 전 확인(still_abnormal)에서 보는 burn rate 창 — 3d(3일 누적)는 회복 뒤에도 오래 1 을 넘어 뺀다
 
 
 def approval_settings(pol: dict) -> tuple[str, float]:
@@ -416,9 +419,11 @@ async def still_abnormal(inc: Incident, pol: dict, now: datetime) -> str | None:
         return None
     reasons = []
     if sig["burn_rate"] is not None:
-        level = LevelJudge().judge(current={"burn_rate": sig["burn_rate"], "no_response": False}, forecasts=[]).level
+        # (PR #58 리뷰) 3d 는 3일 누적이라 장애가 한 번 나면 회복 뒤에도 며칠 동안 1 을 넘는다 — 이 확인은 1h·6h 만 (level.py 는 그대로, 넘기는 값만 뺀다)
+        recent = {w: v for w, v in sig["burn_rate"].items() if w in RECHECK_BURN_WINDOWS}
+        level = LevelJudge().judge(current={"burn_rate": recent, "no_response": False}, forecasts=[]).level
         if level >= 1:
-            reasons.append(f"burn rate 단계 {level} ({sig['burn_rate']})")
+            reasons.append(f"burn rate 단계 {level} ({recent})")
     if sig["trace_codes"]:
         reasons.append(f"trace 최근 {window_s:g}초 증거 {', '.join(sig['trace_codes'])}")
     return "; ".join(reasons)

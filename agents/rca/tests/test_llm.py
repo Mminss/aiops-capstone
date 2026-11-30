@@ -403,8 +403,16 @@ def test_report_strips_markdown_fence(monkeypatch):
     assert asyncio.run(llm.report({"incident_id": "INC-1"})) == REPORT
 
 
+def executed_a3(monkeypatch):
+    """(11/30) 검증 카드로 닫히는(resolved) 경로는 실제 실행된 조치뿐 — 가짜 kubectl + RCA_EXECUTE=1. dry-run 은 열린 escalated 로 남아 타이머로 닫힌다."""
+    from tests.test_actuator import fake_deployment
+    fake_deployment(monkeypatch)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+
+
 def test_report_after_close_goes_to_get_incident_only(monkeypatch, capsys):
     fake = llm_on(monkeypatch)
+    executed_a3(monkeypatch)
 
     async def then(inc_id):
         res = server.report_verification(verification_card(inc_id, 1))
@@ -414,27 +422,27 @@ def test_report_after_close_goes_to_get_incident_only(monkeypatch, capsys):
 
     res, ver_res, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
-    # (11/30) kubectl 없음 → dry-run 까지 → 검증 +1 이어도 resolved 가 아니라 escalated(참고) — 보고서는 그래도 닫힌 뒤 쓴다
-    assert ver_res["accepted"] is True and inc["status"] == "escalated" and inc["note"].startswith("dry-run 까지만")
+    assert ver_res["accepted"] is True and inc["status"] == "resolved"
     assert inc["report"] == REPORT and inc["llm"]["cause_reason"] == EXPLAIN["cause_reason"]
     assert inc["evaluation"] == {"accepted": True, "knowledge_id": "KN-0032"}
     se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
-    assert len(se) == 1 and "report" not in se[0] and "llm" not in se[0] and se[0]["executed"] is False
+    assert len(se) == 1 and "report" not in se[0] and "llm" not in se[0] and se[0]["executed"] is True
     assert fake.features().count("report") == 1
     _, body = fake.requests[-1]
-    assert '"status": "escalated"' in body["messages"][0]["content"]      # 닫힌 뒤의 incident_view
+    assert '"status": "resolved"' in body["messages"][0]["content"]      # 닫힌 뒤의 incident_view
     assert "LLM 보고서 붙임" in capsys.readouterr().out
 
 
 def test_provider_none_never_calls_transport(monkeypatch, capsys):
     hits = transport_counter(monkeypatch)
+    executed_a3(monkeypatch)
 
     async def then(inc_id):
         return server.report_verification(verification_card(inc_id, 1))
 
     res, ver_res, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
-    assert inc["status"] == "escalated" and inc["closed_at"] and inc["llm"] is None and inc["report"] is None   # dry-run → escalated(참고)
+    assert inc["status"] == "resolved" and inc["llm"] is None and inc["report"] is None
     assert hits == [] and pipeline._bg == set()
     assert "llm" not in capsys.readouterr().out.lower()
 
@@ -479,7 +487,7 @@ def test_prompts_explain_how_to_read_fields():
         for status in ("verifying", "resolved", "escalated", "rolled_back", "expired"):
             assert status in t, (name, status)
         # (11/30) dry-run 까지만인 장애의 검증 결과는 참고값 — "해결됐다" 금지 · reward null · evaluation.stored false · 이어받은 증거
-        assert '"dry-run 까지만 — …"' in t and "참고값" in t and "actions[].reward 는 null" in t and "evaluation.stored" in t, name
+        assert '"dry-run 까지만 — …"' in t and "참고값" in t and "actions[].reward 가 없고" in t and "evaluation 은 null" in t, name
         assert "inherited_evidence" in t, name
 
 
@@ -510,6 +518,7 @@ def test_truncated_report_is_kept_with_log(monkeypatch, capsys):
 # ---- 보고서는 설명 뒤에 (실제 호출에서 report 가 explain 과 동시에 돌아 "cause_reason은 null" 이라고 썼던 것) ----
 def test_report_waits_for_slow_explain(monkeypatch, capsys):
     fake = llm_on(monkeypatch, delay={"explain": 3.0})
+    executed_a3(monkeypatch)
 
     async def then(inc_id):
         assert server.store.incidents[inc_id].llm is None and not server.store.incidents[inc_id].llm_task.done()
@@ -517,7 +526,7 @@ def test_report_waits_for_slow_explain(monkeypatch, capsys):
 
     res, ver_res, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
-    assert ver_res["accepted"] is True and inc["status"] == "escalated" and inc["closed_at"]     # dry-run → escalated(참고)
+    assert ver_res["accepted"] is True and inc["status"] == "resolved"
     assert fake.features() == ["explain", "report"]
     assert fake.at[1] - fake.at[0] >= 2.9                                  # report 요청은 explain 응답(3초) 뒤
     _, report_body = fake.requests[1]
@@ -530,6 +539,7 @@ def test_report_waits_for_slow_explain(monkeypatch, capsys):
 def test_report_goes_on_without_explain_after_wait(monkeypatch, capsys):
     monkeypatch.setattr(pipeline, "REPORT_WAIT_EXPLAIN_S", 0.2)
     fake = llm_on(monkeypatch, delay={"explain": 1.0})
+    executed_a3(monkeypatch)
 
     async def then(inc_id):
         res = server.report_verification(verification_card(inc_id, 1))
