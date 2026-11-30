@@ -59,6 +59,8 @@ def log_request(tool: str, received, started: float, service: str | None, incide
     elif tool == "search_cases":
         found = [item.get("data", {}).get("past_incident_id") for item in result.get("evidence") or []]
         outcome, level = f"사례 {len(found)}건 {','.join(found)}".rstrip(), logging.INFO
+    elif result.get("stored") is False:
+        outcome, level = f"저장 안 함 {result.get('reason')}", logging.INFO
     else:
         outcome, level = f"저장 {result.get('knowledge_id')}", logging.INFO
     log.log(level, "[knowledge] %s 받음=%s 보냄=%s (%dms) %s %s msg_id=%s → %s %s",
@@ -90,6 +92,7 @@ def build_server(agent: KnowledgeAgent, collector: Collector | None = None) -> F
     async def store_evaluation(
         incident_id: str, service: str, opened_at: str, resolved_at: str,
         cause: str, action_id: str, outcome: int, confidence: float | None = None,
+        executed: bool | None = None,
         recovery_s: float | None = None, refuted_causes: list[str] | None = None,
         actions: list[dict[str, Any]] | None = None,
         evidence_refs: list[dict[str, Any]] | None = None,
@@ -105,7 +108,7 @@ def build_server(agent: KnowledgeAgent, collector: Collector | None = None) -> F
         except Rejected as error:  # 재시도해도 같은 결과라 isError 대신 어느 칸이 틀렸는지 돌려준다
             result = agent.reject(error, service, msg_id)
         else:
-            if collector is not None:
+            if collector is not None and result.get("stored", True):
                 collector.start(incident_id)
         log_request("store_evaluation", received, started, service, incident_id, msg_id, result)
         return result

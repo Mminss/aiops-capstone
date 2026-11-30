@@ -82,6 +82,7 @@ def test_new_case_is_embedded_on_next_search(store, tmp_path):
         "incident_id": "INC-20261125-009", "service": "ts-route-service",
         "opened_at": "2026-11-25T10:00:00.000Z", "resolved_at": "2026-11-25T10:02:00.000Z",
         "cause": "resource_shortage", "action_id": "A1", "outcome": 1, "confidence": 0.9,
+        "executed": True,
         "symptom": "경로 계산 요청 폭증으로 스레드 포화",
     })
     vector = agent.retriever.embed_query("경로 계산 스레드 포화")
