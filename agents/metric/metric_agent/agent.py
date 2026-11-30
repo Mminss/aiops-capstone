@@ -26,7 +26,11 @@ MAX_SERIES_S = 3600
 RESTART_WINDOW_S = 120
 STRONG_PRED = 0.7  # 이 확률 이상이면 한 분만이어도 예측 카드를 보냄 (RCA cause_rules strong_prediction 과 같은 값)  # 재시작 탐지 창 (kube-state-metrics 수집 간격보다 넉넉히)
 PRED_WATCH = timedelta(minutes=30)  # 조치 검증: 이 안에 보낸 예측 카드가 있으면 그 지표 확률로 판정 (verify forecast)
-QUIET = timedelta(minutes=10)  # 같은 서비스·지표 예측 카드 중복 억제 (Log 와 같은 규칙: 10분 안엔 확률이 0.1 넘게 올라야 다시)
+# 같은 서비스·지표 예측 카드 중복 억제 (Log 와 같은 규칙: 5분 안엔 확률이 0.1 넘게 올라야 다시).
+# RCA escalated_close_s(600초)보다 짧아야 한다: 11/29 route 는 10분이라 장애가 이어지는데 다음 카드(20:28:21)가
+# RCA 가 INC-007 을 닫은 시각(20:28:19)보다 2초 늦어 INC-008 로 쪼개졌다
+QUIET = timedelta(minutes=5)
+RESTART_QUIET = timedelta(minutes=10)  # 재시작 탐지 카드는 서비스별 10분에 한 장
 NORMAL = "normal"
 
 
@@ -138,7 +142,7 @@ class MetricAgent:
         prev = self._level.get(service, 0)
         self._level[service] = level  # 내려가면 기억도 내려서 다시 오를 때 보낸다
         last = self._last_restart.get(service)
-        restarted = not (last and at - last < QUIET) and bool(
+        restarted = not (last and at - last < RESTART_QUIET) and bool(
             await self.source.instant(service, "restarts", RESTART_WINDOW_S, at))
         if level <= prev and not restarted:
             return None
@@ -199,7 +203,7 @@ class MetricAgent:
 
     async def predict(self, service: str) -> list[dict]:
         """1분마다 부른다. 확률이 전송 하한(0.3) 이상인 것만 보낸다. 0.7 미만이면 2분 연속일 때만.
-        중복 억제: 같은 지표는 10분 안에 다시 안 보냄, 단 확률이 0.1 넘게 오르면 보냄."""
+        중복 억제: 같은 지표는 5분 안에 다시 안 보냄, 단 확률이 0.1 넘게 오르면 보냄."""
         at = self.clock()
         floor = self.policy["send_floor"]["metric_prediction"]
         cards = []

@@ -56,7 +56,7 @@ def ev_code_for(tc: TemplateCount) -> str | None:
     return "EV-09" if tc.baseline == 0 else None  # 평소에 없던 템플릿 = 처음 보는 에러
 
 
-QUIET = timedelta(minutes=10)  # 같은 서비스 예측 카드 중복 억제
+QUIET = timedelta(minutes=5)   # 같은 서비스 예측 카드 중복 억제 (Metric 과 같은 값, RCA escalated_close_s 600초보다 짧게)
 HISTORY_SEQ = 256              # 예측 모델 입력: 최근 템플릿 256개 (model.SEQ 와 같게)
 HISTORY_LEN = 4096             # 보관 줄 수 — 최근 60초 로그 양도 여기서 센다 (분당 4천 줄 넘는 서비스면 늘리기)
 HISTORY_WIN = timedelta(minutes=10)
@@ -208,19 +208,27 @@ class LogAgent:
 
     async def detect(self, service: str) -> dict | None:
         """ERROR · FATAL 템플릿 10분 횟수가 평소의 3배 이상이면 detection 카드. 같은 템플릿은 내려갔다 다시 오를 때만."""
-        await self.ingest(service)
+        new_lines = await self.ingest(service)
         at = self.clock()
         rule = self.policy["log_detection"]
         hot = []
         still_high = set()
+        errors = []
         for tc in self.window_counts(service, at):
             if self._levels.get(tc.template_id) not in ERROR_LEVELS:
                 continue
+            errors.append(tc)
             if tc.count >= rule["min_count"] and tc.count >= rule["ratio"] * tc.baseline:
                 still_high.add(tc.template_id)
                 if tc.template_id not in self._active[service]:
                     hot.append(tc)
         self._active[service] = still_high
+        # 판단 기록 (서비스마다 1분에 한 줄, Metric "예측 …" 줄과 같은 역할): 11/29 엔 카드가 0장이었는데 기준 미달인지 알 수 없었다
+        top = max(errors, key=lambda tc: tc.ratio, default=None)
+        log.info("탐지 %s 새 줄 %d · %d분 ERROR·FATAL 템플릿 %d개 · 최고 %s · 기준 %d회 이상·평소 %g배 · 새로 넘음 %d",
+                 service, new_lines, rule["window_min"], len(errors),
+                 f'{top.template_id} {top.count}회 (평소 {top.baseline:g}회) "{top.text[:60]}"' if top else "없음",
+                 rule["min_count"], rule["ratio"], len(hot))
         if not hot:
             return None
         window = timedelta(minutes=rule["window_min"])
