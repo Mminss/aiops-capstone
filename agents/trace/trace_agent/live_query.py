@@ -4,7 +4,7 @@ import asyncio
 from datetime import timedelta
 from uuid import uuid4
 
-from aiops_common.envelope import make_card, now_utc
+from aiops_common.envelope import make_card, now_utc, to_iso
 
 from .lookup import TraceIdLookup, validate_lookup_args
 from .store import _check_incident_id
@@ -26,13 +26,15 @@ class LiveQueryService:
         )
         self.emit("mcp_response_sent", tool=tool, service=service,
                   msg_id=result["msg_id"], reply_to=msg_id, incident_id=incident_id,
-                  status=context.get("status"))
+                  status=context.get("status"), evidence_count=len(result["evidence"]),
+                  evidence_ids=[item["id"] for item in result["evidence"]])
         return result
 
     def get_evidence(self, service, from_ts, to_ts, *, incident_id=None, top_n=5, msg_id=None):
-        self.emit("mcp_request_received", tool="get_evidence", service=service,
-                  msg_id=msg_id, incident_id=incident_id)
         start, end = analysis_window(from_ts, to_ts)
+        self.emit("mcp_request_received", tool="get_evidence", service=service,
+                  msg_id=msg_id, incident_id=incident_id,
+                  window_from=to_iso(start), window_to=to_iso(end))
         items = self.store.get_evidence(service, start, end, incident_id=incident_id, top_n=top_n)
         coverage = self.store.coverage(start, end, service=service)
         status = "evidence_available" if items else "no_evidence" if coverage["complete"] else "unavailable"
@@ -40,9 +42,10 @@ class LiveQueryService:
                               {"status": status, "window_filter": "overlap", "coverage": coverage}, items)
 
     def get_incident_summary(self, incident_id, service, from_ts, to_ts, *, msg_id=None):
-        self.emit("mcp_request_received", tool="get_incident_summary", service=service,
-                  msg_id=msg_id, incident_id=incident_id)
         start, end = validate_summary_args(incident_id, service, from_ts, to_ts)
+        self.emit("mcp_request_received", tool="get_incident_summary", service=service,
+                  msg_id=msg_id, incident_id=incident_id,
+                  window_from=to_iso(start), window_to=to_iso(end))
         records = self.store.get_summary_records(service, start, end, incident_id)
         spans = self.store.spans_for_window(service, start, end)
         coverage = self.store.coverage(start, end, service=service)

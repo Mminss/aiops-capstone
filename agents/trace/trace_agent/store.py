@@ -59,7 +59,7 @@ class SQLiteEvidenceStore:
         finally:
             connection.close()
 
-    def save_card(self, card: dict[str, Any]) -> bool:
+    def _encode_card(self, card: dict[str, Any]):
         payload = json.dumps(card, ensure_ascii=False, sort_keys=True, allow_nan=False)
         envelope, rejected = parse_card(json.loads(payload))
         if rejected is not None or envelope is None:
@@ -88,6 +88,10 @@ class SQLiteEvidenceStore:
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"EV-12 조회 데이터가 올바르지 않습니다: {exc}") from exc
 
+        return payload, envelope, item, start, end, ratio
+
+    def save_card(self, card: dict[str, Any]) -> bool:
+        payload, envelope, item, start, end, ratio = self._encode_card(card)
         with self._connect() as connection:
             inserted = connection.execute("""
                 INSERT INTO trace_cards

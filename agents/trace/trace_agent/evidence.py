@@ -1,4 +1,4 @@
-"""확정된 지연 이상 시작 이벤트를 EV-12 detection 카드로 변환한다."""
+"""확정된 지연 시작 카드와 구간별 EV-12 조회 근거를 만든다."""
 
 import json
 from collections.abc import Callable
@@ -27,6 +27,19 @@ class TraceCardBuilder:
     ) -> dict[str, Any] | None:
         if result.event != "latency_started" or result.duplicate_window:
             return None
+
+        return self._build_confirmed(result, incident_id=incident_id, metric_context=metric_context)
+
+    def build_ongoing(
+        self, result: DetectionResult, *, metric_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """이미 확인된 지연의 실제 후속 구간. 자동 전송 여부는 호출자가 결정한다."""
+        if (result.duplicate_window or not result.active
+                or result.assessment.status != "latency_candidate"):
+            return None
+        return self._build_confirmed(result, incident_id=None, metric_context=metric_context)
+
+    def _build_confirmed(self, result, *, incident_id, metric_context):
 
         assessment = result.assessment
         stats, baseline = assessment.stats, assessment.baseline

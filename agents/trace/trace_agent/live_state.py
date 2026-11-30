@@ -6,7 +6,7 @@ from datetime import timedelta
 from aiops_common.envelope import to_iso
 
 from .span import CommonSpan
-from .store import SQLiteEvidenceStore
+from .store import SQLiteEvidenceStore, _utc_ms
 
 
 class LiveStore(SQLiteEvidenceStore):
@@ -38,7 +38,77 @@ class LiveStore(SQLiteEvidenceStore):
                     response_json TEXT NOT NULL,
                     PRIMARY KEY (destination, msg_id)
                 );
+                CREATE TABLE IF NOT EXISTS live_latency_observations (
+                    msg_id TEXT PRIMARY KEY NOT NULL,
+                    evidence_id TEXT UNIQUE NOT NULL,
+                    service TEXT NOT NULL,
+                    window_from TEXT NOT NULL,
+                    window_to TEXT NOT NULL,
+                    p95_ratio REAL NOT NULL,
+                    card_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS live_latency_observation_window
+                    ON live_latency_observations(service, window_from, window_to);
+                CREATE INDEX IF NOT EXISTS live_latency_observation_retention
+                    ON live_latency_observations(window_to);
             """)
+
+    def save_latency_observations(self, cards):
+        """실측 구간의 불변 근거를 저장한다. RCA 전송 큐에는 넣지 않는다."""
+        encoded = [self._encode_card(card) for card in cards]
+        if not encoded:
+            return
+        with self._connect() as db:
+            for payload, envelope, item, start, end, ratio in encoded:
+                if envelope.service != item.data["callee"]:
+                    raise ValueError("조회 근거의 서비스는 지연이 관측된 callee여야 합니다")
+                inserted = db.execute("""
+                    INSERT INTO live_latency_observations
+                        (msg_id, evidence_id, service, window_from, window_to, p95_ratio, card_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+                """, (envelope.msg_id, item.id, envelope.service, start, end, ratio, payload))
+                if not inserted.rowcount:
+                    existing = db.execute(
+                        "SELECT card_json FROM live_latency_observations WHERE msg_id=?",
+                        (envelope.msg_id,)).fetchone()
+                    if existing is None or existing[0] != payload:
+                        raise ValueError("조회 근거 ID가 기존 내용과 충돌합니다")
+
+    def _latency_observations(self, service, start, end, limit=None):
+        sql = """SELECT msg_id, card_json FROM live_latency_observations
+                 WHERE service=? AND window_from<? AND window_to>?
+                 ORDER BY p95_ratio DESC, window_to DESC, evidence_id"""
+        params = [service, end, start]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self._connect() as db:
+            rows = db.execute(sql, params).fetchall()
+        return [{"msg_id": row[0], "bound_incident_id": None,
+                 "evidence": json.loads(row[1])["evidence"][0]} for row in rows]
+
+    def get_evidence(self, service, from_ts, to_ts, *, incident_id=None, top_n=5):
+        # 원래 카드의 incident 필터는 유지한다. 별도로 확인한 실제 측정 구간만 보탠다.
+        items = super().get_evidence(service, from_ts, to_ts, incident_id=incident_id, top_n=top_n)
+        start, end = _utc_ms(from_ts), _utc_ms(to_ts)
+        observations = self._latency_observations(service, start, end, top_n)
+        by_id = {item["id"]: item for item in items}
+        for row in observations:
+            by_id.setdefault(row["evidence"]["id"], row["evidence"])
+        ranked = list(by_id.values())
+        # Stable passes reproduce the stored-card ordering, including tie breaks.
+        ranked.sort(key=lambda item: item["id"])
+        ranked.sort(key=lambda item: item["data"]["window"]["to"], reverse=True)
+        ranked.sort(key=lambda item: item["data"]["p95_ms"] / item["data"]["baseline"]["p95_ms"], reverse=True)
+        return ranked[:top_n]
+
+    def get_summary_records(self, service, from_ts, to_ts, incident_id):
+        records = super().get_summary_records(service, from_ts, to_ts, incident_id)
+        by_id = {row["evidence"]["id"]: row for row in records}
+        for row in self._latency_observations(service, _utc_ms(from_ts), _utc_ms(to_ts)):
+            # 같은 시작 근거가 원래 장애에 확정 연결됐으면 그 연결을 우선한다.
+            by_id.setdefault(row["evidence"]["id"], row)
+        return list(by_id.values())
 
     def save_spans(self, spans):
         with self._connect() as db:
@@ -150,6 +220,7 @@ class LiveStore(SQLiteEvidenceStore):
             )""", (to_iso(before), to_iso(before)))
             db.execute("DELETE FROM live_windows WHERE end_ts<?", (to_iso(before),))
             db.execute("DELETE FROM live_service_windows WHERE end_ts<?", (to_iso(before),))
+            db.execute("DELETE FROM live_latency_observations WHERE window_to<?", (to_iso(before),))
 
 
 class ScopedLiveStore:
