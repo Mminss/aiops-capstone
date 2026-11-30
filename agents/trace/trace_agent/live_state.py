@@ -13,6 +13,7 @@ class LiveStore(SQLiteEvidenceStore):
     def __init__(self, path):
         super().__init__(path)
         with self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS live_spans (
                     trace_id TEXT, span_id TEXT, service TEXT, start_ts TEXT,
@@ -20,9 +21,15 @@ class LiveStore(SQLiteEvidenceStore):
                 );
                 CREATE INDEX IF NOT EXISTS live_span_window
                     ON live_spans(service, start_ts);
+                CREATE INDEX IF NOT EXISTS live_span_retention ON live_spans(start_ts);
                 CREATE TABLE IF NOT EXISTS live_windows (
                     start_ts TEXT PRIMARY KEY, end_ts TEXT, status TEXT, detail TEXT
                 );
+                CREATE TABLE IF NOT EXISTS live_service_windows (
+                    service TEXT, start_ts TEXT, end_ts TEXT, status TEXT, detail TEXT,
+                    PRIMARY KEY(service, start_ts)
+                );
+                CREATE TABLE IF NOT EXISTS live_window_services (service TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS live_delivery (
                     msg_id TEXT PRIMARY KEY, status TEXT, next_try TEXT
                 );
@@ -40,6 +47,7 @@ class LiveStore(SQLiteEvidenceStore):
                 ON CONFLICT(trace_id, span_id) DO UPDATE SET
                     service=excluded.service, start_ts=excluded.start_ts,
                     payload=excluded.payload
+                WHERE live_spans.payload != excluded.payload
             """, [(s.trace_id, s.span_id, s.service, to_iso(s.start_ts), s.model_dump_json())
                   for s in spans])
 
@@ -65,22 +73,45 @@ class LiveStore(SQLiteEvidenceStore):
             """, (service, to_iso(start), to_iso(end))).fetchall()
         return [CommonSpan.model_validate_json(row[0]) for row in rows]
 
-    def finish_window(self, start, end, status, detail=None):
+    def scoped(self, services):
+        services = tuple(services)
         with self._connect() as db:
-            db.execute("INSERT OR REPLACE INTO live_windows VALUES (?, ?, ?, ?)",
-                       (to_iso(start), to_iso(end), status, detail))
+            # Legacy windows do not identify monitored services. Preserve them
+            # but never present them as complete auth (or other service) data.
+            db.executemany("INSERT OR IGNORE INTO live_window_services VALUES (?)",
+                           [(service,) for service in services])
+        return ScopedLiveStore(self, services)
 
-    def window_done(self, start, end):
+    def finish_window(self, start, end, status, detail=None, *, services=None):
         with self._connect() as db:
+            values = (to_iso(start), to_iso(end), status, detail)
+            if services is None:
+                db.execute("INSERT OR REPLACE INTO live_windows VALUES (?, ?, ?, ?)", values)
+            else:
+                db.executemany("INSERT OR REPLACE INTO live_service_windows VALUES (?, ?, ?, ?, ?)",
+                               [(service, *values) for service in services])
+
+    def window_done(self, start, end, *, services=None):
+        with self._connect() as db:
+            if services is not None:
+                return all(db.execute("SELECT 1 FROM live_service_windows WHERE service=? AND start_ts=? AND end_ts=?",
+                                      (service, to_iso(start), to_iso(end))).fetchone() is not None
+                           for service in services)
             row = db.execute("SELECT end_ts FROM live_windows WHERE start_ts=?", (to_iso(start),)).fetchone()
         return row is not None and row[0] == to_iso(end)
 
-    def coverage(self, start, end):
+    def coverage(self, start, end, *, service=None):
         with self._connect() as db:
-            rows = db.execute("""
-                SELECT start_ts, end_ts, status FROM live_windows
-                WHERE start_ts<? AND end_ts>? ORDER BY start_ts
-            """, (to_iso(end), to_iso(start))).fetchall()
+            scoped = service is not None and db.execute(
+                "SELECT 1 FROM live_window_services WHERE service=?", (service,)).fetchone() is not None
+            if scoped:
+                rows = db.execute("""SELECT start_ts, end_ts, status FROM live_service_windows
+                    WHERE service=? AND start_ts<? AND end_ts>? ORDER BY start_ts
+                """, (service, to_iso(end), to_iso(start))).fetchall()
+            else:
+                rows = db.execute("""SELECT start_ts, end_ts, status FROM live_windows
+                    WHERE start_ts<? AND end_ts>? ORDER BY start_ts
+                """, (to_iso(end), to_iso(start))).fetchall()
         cursor = to_iso(start)
         complete = bool(rows)
         for left, right, status in rows:
@@ -111,6 +142,27 @@ class LiveStore(SQLiteEvidenceStore):
         # 같은 Trace의 부모만 따로 지우지 않는다. 카드와 수신 기록은 보존한다.
         with self._connect() as db:
             db.execute("""DELETE FROM live_spans WHERE trace_id IN (
-                SELECT trace_id FROM live_spans GROUP BY trace_id HAVING MAX(start_ts)<?
-            )""", (to_iso(before),))
+                SELECT DISTINCT old.trace_id FROM live_spans old
+                WHERE old.start_ts<? AND NOT EXISTS (
+                    SELECT 1 FROM live_spans recent
+                    WHERE recent.trace_id=old.trace_id AND recent.start_ts>=?
+                ) LIMIT 2000
+            )""", (to_iso(before), to_iso(before)))
             db.execute("DELETE FROM live_windows WHERE end_ts<?", (to_iso(before),))
+            db.execute("DELETE FROM live_service_windows WHERE end_ts<?", (to_iso(before),))
+
+
+class ScopedLiveStore:
+    """One DB and shared cards, with independent per-service window coverage."""
+
+    def __init__(self, store, services):
+        self.store, self.services = store, services
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+    def window_done(self, start, end):
+        return self.store.window_done(start, end, services=self.services)
+
+    def finish_window(self, start, end, status, detail=None):
+        self.store.finish_window(start, end, status, detail, services=self.services)

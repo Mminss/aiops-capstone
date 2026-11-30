@@ -34,7 +34,7 @@ class LiveQueryService:
                   msg_id=msg_id, incident_id=incident_id)
         start, end = analysis_window(from_ts, to_ts)
         items = self.store.get_evidence(service, start, end, incident_id=incident_id, top_n=top_n)
-        coverage = self.store.coverage(start, end)
+        coverage = self.store.coverage(start, end, service=service)
         status = "evidence_available" if items else "no_evidence" if coverage["complete"] else "unavailable"
         return self._response("get_evidence", service, msg_id, incident_id,
                               {"status": status, "window_filter": "overlap", "coverage": coverage}, items)
@@ -45,7 +45,7 @@ class LiveQueryService:
         start, end = validate_summary_args(incident_id, service, from_ts, to_ts)
         records = self.store.get_summary_records(service, start, end, incident_id)
         spans = self.store.spans_for_window(service, start, end)
-        coverage = self.store.coverage(start, end)
+        coverage = self.store.coverage(start, end, service=service)
         status, data = summarize_incident(spans, records, incident_id, service, from_ts, to_ts)
         if not coverage["complete"]:
             status = "partial" if spans or records else "unavailable"
@@ -61,7 +61,7 @@ class LiveQueryService:
         self.emit("mcp_request_received", tool="check_trace_ids", service=service,
                   msg_id=msg_id, incident_id=incident_id)
         canonical = [_id(value) for value in trace_ids]
-        cached = self.store.spans_for_ids(canonical)
+        cached = await asyncio.to_thread(self.store.spans_for_ids, canonical)
         present = {span.trace_id for span in cached}
         missing = sorted(set(canonical) - present)
         semaphore = asyncio.Semaphore(2)
@@ -74,7 +74,7 @@ class LiveQueryService:
                 if raw is None:
                     outcomes[trace_id] = ("not_found", [])
                 else:
-                    spans = decode_tempo_trace(raw, expected_trace_id=trace_id)
+                    spans = await asyncio.to_thread(decode_tempo_trace, raw, expected_trace_id=trace_id)
                     outcomes[trace_id] = ("available", spans)
             except (TempoQueryError, ValueError):
                 outcomes[trace_id] = ("unavailable", [])
@@ -90,9 +90,10 @@ class LiveQueryService:
         if spans:
             start = min(s.start_ts for s in spans).replace(microsecond=0)
             end = max(s.start_ts for s in spans).replace(microsecond=0) + timedelta(seconds=1)
-            evidence = self.store.get_evidence(service, start, end, incident_id=incident_id, top_n=100)
-        lookup = TraceIdLookup(spans, evidence)
-        rows = lookup.check_trace_ids(canonical, service)
+            evidence = await asyncio.to_thread(self.store.get_evidence, service, start, end,
+                                               incident_id=incident_id, top_n=100)
+        lookup = await asyncio.to_thread(TraceIdLookup, spans, evidence)
+        rows = await asyncio.to_thread(lookup.check_trace_ids, canonical, service)
         unavailable = False
         for original, value, row in zip(trace_ids, canonical, rows):
             row["trace_id"] = original

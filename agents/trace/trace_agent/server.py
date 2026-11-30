@@ -1,6 +1,7 @@
 """저장된 데모 Evidence를 제공하는 Trace MCP 조회 서버."""
 
 import argparse
+import asyncio
 import inspect
 import json
 from pathlib import Path
@@ -117,7 +118,10 @@ def build_server(query: TraceQueryService, host="127.0.0.1", port=8103) -> FastM
     mcp = FastMCP("trace", host=host, port=port, stateless_http=True,
                   instructions="저장된 EV-12, Trace ID, 사건 요약 조회. 조회는 분석 상태를 변경하지 않는다.")
 
-    async def resolve(value):
+    async def invoke(method, *args, **kwargs):
+        if inspect.iscoroutinefunction(method):
+            return await method(*args, **kwargs)
+        value = await asyncio.to_thread(method, *args, **kwargs)
         return await value if inspect.isawaitable(value) else value
 
     @mcp.tool(name="get_incident_summary", description="서비스/구간 요약. 사건 확정 근거와 미연결 근거를 구분한다.")
@@ -129,7 +133,7 @@ def build_server(query: TraceQueryService, host="127.0.0.1", port=8103) -> FastM
         to: str,
         msg_id: Annotated[str | None, Field(strict=True, min_length=1, pattern=r"^\S+$")] = None,
     ) -> dict[str, Any]:
-        return await resolve(query.get_incident_summary(incident_id, service, from_, to, msg_id=msg_id))
+        return await invoke(query.get_incident_summary, incident_id, service, from_, to, msg_id=msg_id)
 
     @mcp.tool(name="check_trace_ids", description="Trace ID 최대 20개 조회. 미조회는 정상 판정이 아니다.")
     async def check_trace_ids(
@@ -139,7 +143,7 @@ def build_server(query: TraceQueryService, host="127.0.0.1", port=8103) -> FastM
         msg_id: Annotated[str | None, Field(strict=True, min_length=1, pattern=r"^\S+$")] = None,
         incident_id: Annotated[str | None, Field(pattern=r"^INC-\d{8}-\d{3}$")] = None,
     ) -> dict[str, Any]:
-        return await resolve(query.check_trace_ids(trace_ids, service, msg_id=msg_id, incident_id=incident_id))
+        return await invoke(query.check_trace_ids, trace_ids, service, msg_id=msg_id, incident_id=incident_id)
 
     @mcp.tool(name="get_evidence", description="저장된 EV-12 상위 N개. 각 Evidence의 원래 window를 보존한다.")
     @from_alias
@@ -151,9 +155,9 @@ def build_server(query: TraceQueryService, host="127.0.0.1", port=8103) -> FastM
         top_n: Annotated[int, Field(ge=1, strict=True)] = 5,
         msg_id: str | None = None,
     ) -> dict[str, Any]:
-        return await resolve(query.get_evidence(
+        return await invoke(query.get_evidence,
             service, from_, to, incident_id=incident_id, top_n=top_n, msg_id=msg_id,
-        ))
+        )
 
     return mcp
 

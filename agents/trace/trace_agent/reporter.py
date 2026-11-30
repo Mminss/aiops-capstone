@@ -101,10 +101,10 @@ class RcaReporter:
             """, (self.url, msg_id, payload))
 
     async def report(self, msg_id):
-        card = self.store.get_card(msg_id)
+        card = await asyncio.to_thread(self.store.get_card, msg_id)
         if card is None:
             raise KeyError(f"저장된 카드가 없습니다: {msg_id}")
-        cached = self._receipt(msg_id)
+        cached = await asyncio.to_thread(self._receipt, msg_id)
         if cached is not None:
             return {"msg_id": msg_id, "status": "accepted", "attempts": 0,
                     "cached": True, "response": cached}
@@ -125,8 +125,8 @@ class RcaReporter:
                     "cached": False, "response": response}
         # 로컬 기록 실패 시 예외를 알린다. 다음 실행도 같은 원본 카드로 재시도한다.
         if response["incident_id"] is not None:
-            self.store.bind_incident(msg_id, response["incident_id"])
-        self._remember(msg_id, response)
+            await asyncio.to_thread(self.store.bind_incident, msg_id, response["incident_id"])
+        await asyncio.to_thread(self._remember, msg_id, response)
         return {"msg_id": msg_id, "status": "accepted", "attempts": attempt,
                 "cached": False, "response": response}
 

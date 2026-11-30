@@ -14,6 +14,7 @@ from pathlib import Path
 import sqlite3
 from statistics import median
 import sys
+from time import perf_counter
 
 import httpx
 from mcp import ClientSession
@@ -22,11 +23,12 @@ from mcp.client.streamable_http import streamable_http_client
 from aiops_common.envelope import IdGen, now_utc, to_iso
 
 from .aggregation import _percentile, aggregate_edges
-from .baseline import BaselineSettings, load_baseline_settings
+from .baseline import BaselineSettings
 from .detector import LatencyTracker
 from .evidence import TraceCardBuilder
 from .live_query import LiveQueryService
 from .live_state import LiveStore
+from .live_config import BaselineGroup, load_groups, save_groups, service_windows
 from .metric import MetricContextClient
 from .reporter import RcaMcpTransport, RcaReporter
 from .server import build_server
@@ -118,47 +120,73 @@ class LoggedRcaTransport:
 
 class LiveAnalyzer:
     def __init__(self, client, store, settings, ids, emit, *, services=SERVICES,
-                 limit=100, metric=None):
+                 limit=100, metric=None, fetch_concurrency=4):
         self.client, self.store, self.emit = client, store, emit
         self.services, self.limit, self.metric = services, limit, metric
         self.query = service_query(services)
+        self.fetch_concurrency = fetch_concurrency
         self.tracker = LatencyTracker(settings)
         self.builder = TraceCardBuilder(ids)
         self.ids = ids
         self.pending = None
 
+    def _stage(self, snapshot, start, end):
+        """CPU work runs off the MCP loop; no IDs, DB or committed state change."""
+        # Collector/storage only read these records. Public load_spans() still
+        # provides isolated copies to callers that need to mutate them.
+        spans = list(snapshot._spans)
+        topology = snapshot.topology or build_topology(spans)
+        stats = aggregate_edges((e for e in topology.edge_observations if e.callee in self.services), start, end)
+        staged = self.tracker.fork()
+        detections = [staged.update(row) for row in stats]
+        return spans, topology, detections, staged
+
+    def _persist(self, start, end, spans, cards):
+        if spans:
+            self.store.save_spans(spans)
+        for card in cards:
+            if self.store.save_card(card):
+                window = card["evidence"][0]["data"]["window"]
+                self.emit("card_created", msg_id=card["msg_id"], service=card["service"],
+                          evidence_ids=[e["id"] for e in card["evidence"]],
+                          window_from=window["from"], window_to=window["to"])
+        self.store.finish_window(start, end, "processed" if spans else "no_data")
+
+    async def skip(self, start, end):
+        if self.pending is not None:
+            raise RuntimeError("저장에 실패한 구간을 먼저 재처리해야 합니다")
+        await asyncio.to_thread(self.store.finish_window, start, end, "unavailable", "realtime_catchup")
+
     async def process(self, start, end):
-        if self.pending is None and self.store.window_done(start, end):
+        began = perf_counter()
+        if self.pending is None and await asyncio.to_thread(self.store.window_done, start, end):
             self.emit("window_already_processed", window_from=to_iso(start), window_to=to_iso(end))
             return
         if self.pending is None:
             snapshot = await fetch_tempo_window(
-                self.client, start, end, query=self.query, limit=self.limit, concurrency=2,
+                self.client, start, end, query=self.query, limit=self.limit,
+                concurrency=self.fetch_concurrency,
             )
-            spans = snapshot.load_spans()
+            fetched = perf_counter()
             self.emit("tempo_received", window_from=to_iso(start), window_to=to_iso(end),
-                      trace_count=len(snapshot.trace_ids), span_count=len(spans))
-            if not spans:
-                self.store.finish_window(start, end, "no_data")
-                return
-            topology = build_topology(spans)
-            observations = topology.edge_observations
+                      trace_count=len(snapshot.trace_ids), span_count=len(snapshot._spans),
+                      services=list(self.services))
+            spans, topology, detections, staged = await asyncio.to_thread(
+                self._stage, snapshot, start, end)
+            analyzed = perf_counter()
             self.emit("topology_assessed", window_from=to_iso(start), window_to=to_iso(end),
                       path_count=len(topology.paths),
                       missing_parent_count=len({p.missing_parent_span_id for p in topology.paths if p.missing_parent_span_id}))
-            stats = aggregate_edges((e for e in observations if e.callee in self.services), start, end)
-            staged = self.tracker.fork()
-            detections = [staged.update(row) for row in stats]
             targets = sorted({d.assessment.stats.callee for d in detections if d.event == "latency_started"})
 
-            async def context(service):
+            async def context(service, left, right):
                 if self.metric is None:
                     return None
                 try:
                     async with asyncio.timeout(10):
-                        result = await self.metric.get_context(service, start, end)
+                        result = await self.metric.get_context(service, left, right)
                     if result is not None and (result.get("service") != service or result.get("window") != {
-                        "from": to_iso(start), "to": to_iso(end),
+                        "from": to_iso(left), "to": to_iso(right),
                     }):
                         raise ValueError("Metric Context 서비스/구간 불일치")
                     return result
@@ -166,12 +194,16 @@ class LiveAnalyzer:
                     self.emit("metric_context_unavailable", service=service, error=type(exc).__name__)
                     return None
 
-            contexts = dict(zip(targets, await asyncio.gather(*(context(s) for s in targets))))
+            bounds = {d.assessment.stats.callee: (d.assessment.stats.from_ts, d.assessment.stats.to_ts)
+                      for d in detections if d.event == "latency_started"}
+            context_start = perf_counter()
+            contexts = dict(zip(targets, await asyncio.gather(*(context(s, *bounds[s]) for s in targets))))
+            context_ms = (perf_counter() - context_start) * 1000
             cards = []
             for detection in detections:
                 row = detection.assessment.stats
                 self.emit("edge_assessed", service=row.callee, caller=row.caller,
-                          window_from=to_iso(start), window_to=to_iso(end),
+                          window_from=to_iso(row.from_ts), window_to=to_iso(row.to_ts),
                           p95_ms=row.p95_ms, sample_count=row.sample_count,
                           status=detection.assessment.status, transition=detection.event)
                 card = self.builder.build_detection(detection, metric_context=contexts.get(row.callee))
@@ -184,26 +216,45 @@ class LiveAnalyzer:
                                         "metric_context_status": "available" if contexts.get(row.callee) else "unavailable"})
                 cards.append(card)
             self.pending = (start, end, spans, cards, staged)
+            self.emit("window_staged", window_from=to_iso(start), window_to=to_iso(end),
+                      collection_ms=round((fetched - began) * 1000, 3),
+                      analysis_ms=round((analyzed - fetched) * 1000, 3),
+                      metric_context_ms=round(context_ms, 3))
         left, right, spans, cards, staged = self.pending
         if (left, right) != (start, end):
             raise RuntimeError("저장에 실패한 구간을 먼저 재처리해야 합니다")
-        self.store.save_spans(spans)
-        for card in cards:
-            if self.store.save_card(card):
-                self.emit("card_created", msg_id=card["msg_id"], service=card["service"],
-                          evidence_ids=[e["id"] for e in card["evidence"]],
-                          window_from=to_iso(start), window_to=to_iso(end))
-        self.store.finish_window(start, end, "processed")
+        storage_start = perf_counter()
+        write = asyncio.create_task(asyncio.to_thread(self._persist, start, end, spans, cards))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # A thread cannot be interrupted safely. Finish this transaction
+            # before reporting live_stopped or permitting another process.
+            await write
+            raise
         self.tracker = staged
         self.pending = None
+        self.emit("window_processed", window_from=to_iso(start), window_to=to_iso(end),
+                  processing_ms=round((perf_counter() - began) * 1000, 3),
+                  storage_ms=round((perf_counter() - storage_start) * 1000, 3),
+                  lag_s=round(max(0, (now_utc() - end).total_seconds()), 3), services=list(self.services))
 
 
-async def collect_loop(analyzer, *, window_s, settle_s, poll_s):
+async def collect_loop(analyzer, *, window_s, settle_s, poll_s, max_lag_s=60):
     # 오래된 캠페인 대신 현재의 가장 최근 종료 구간부터 시작한다.
     cursor = floor_window(now_utc() - timedelta(seconds=settle_s), window_s) - timedelta(seconds=window_s)
     failures = 0
     while True:
+        latest_end = floor_window(now_utc() - timedelta(seconds=settle_s), window_s)
         end = cursor + timedelta(seconds=window_s)
+        backlog = (latest_end - end).total_seconds()
+        if backlog > max_lag_s:
+            latest_start = latest_end - timedelta(seconds=window_s)
+            await analyzer.skip(cursor, latest_start)
+            analyzer.emit("windows_skipped", window_from=to_iso(cursor), window_to=to_iso(latest_start),
+                          skipped_windows=int((latest_start - cursor).total_seconds() // window_s),
+                          backlog_s=backlog, reason="realtime_catchup", services=list(analyzer.services))
+            cursor, end, failures = latest_start, latest_end, 0
         if now_utc() < end + timedelta(seconds=settle_s):
             await asyncio.sleep(poll_s)
             continue
@@ -212,21 +263,29 @@ async def collect_loop(analyzer, *, window_s, settle_s, poll_s):
         except TempoQueryError as exc:
             failures += 1
             analyzer.emit("window_unavailable", window_from=to_iso(cursor), window_to=to_iso(end),
-                          error=str(exc), attempt=failures)
+                          error=str(exc), attempt=failures, services=list(analyzer.services))
             if failures < 3:
                 await asyncio.sleep(poll_s)
                 continue
-            analyzer.store.finish_window(cursor, end, "unavailable", type(exc).__name__)
+            await asyncio.to_thread(analyzer.store.finish_window, cursor, end, "unavailable", type(exc).__name__)
         # DB 오류는 조용히 건너뛰지 않고 전체 실행에 전달한다.
         cursor, failures = end, 0
-        analyzer.store.prune(now_utc() - timedelta(hours=24))
+
+
+async def maintenance_loop(store, emit):
+    # Retention no longer scans the entire growing DB on every analysis window.
+    while True:
+        await asyncio.sleep(60)
+        started = perf_counter()
+        await asyncio.to_thread(store.prune, now_utc() - timedelta(hours=24))
+        emit("retention_pruned", duration_ms=round((perf_counter() - started) * 1000, 3))
 
 
 async def report_loop(reporter, store, emit, *, poll_s):
     while True:
-        for msg_id in store.pending_reports(reporter.url, now_utc()):
+        for msg_id in await asyncio.to_thread(store.pending_reports, reporter.url, now_utc()):
             result = await reporter.report(msg_id)
-            store.delivery_result(msg_id, result["status"], now_utc())
+            await asyncio.to_thread(store.delivery_result, msg_id, result["status"], now_utc())
             response = result.get("response") or {}
             emit("rca_report_result", msg_id=msg_id, status=result["status"],
                  attempts=result["attempts"], cached=result["cached"],
@@ -235,62 +294,83 @@ async def report_loop(reporter, store, emit, *, poll_s):
 
 
 async def calibrate(args, emit):
-    client = TempoQueryClient(args.tempo_url)
-    end = floor_window(_time(args.end) if args.end else now_utc() - timedelta(seconds=args.settle_s), args.window_s)
+    windows = service_windows(args.services, args.window_s, getattr(args, "service_window", ()))
+    step = min(windows.values())
+    end = floor_window(_time(args.end) if args.end else now_utc() - timedelta(seconds=args.settle_s), step)
     start = end - timedelta(minutes=args.minutes)
     observations, traces = [], set()
-    cursor = start
-    while cursor < end:
-        right = min(cursor + timedelta(seconds=args.window_s), end)
-        snapshot = await fetch_tempo_window(client, cursor, right, query=service_query(args.services),
-                                            limit=args.limit, concurrency=2)
-        points = snapshot.load_spans()
-        traces.update(snapshot.trace_ids)
-        if len(traces) > 500:
-            raise ValueError("기준선 조회 상한 500 Trace 초과: minutes를 줄이세요")
-        observations.extend(e for e in build_topology(points).edge_observations if cursor <= e.start_ts < right)
-        emit("calibration_window", window_from=to_iso(cursor), window_to=to_iso(right), span_count=len(points))
-        cursor = right
-        await asyncio.sleep(0.2)
-    settings = calibrated_settings(observations, args.services, window_s=args.window_s)
-    args.baseline.parent.mkdir(parents=True, exist_ok=True)
-    temporary = args.baseline.with_suffix(".tmp")
-    temporary.write_text(settings.model_dump_json(indent=2), encoding="utf-8")
-    temporary.replace(args.baseline)
+    ceiling = getattr(args, "calibration_max_traces", 5000)
+    async with TempoQueryClient(args.tempo_url) as client:
+        cursor = start
+        while cursor < end:
+            right = min(cursor + timedelta(seconds=step), end)
+            snapshot = await fetch_tempo_window(client, cursor, right, query=service_query(args.services),
+                                                limit=args.limit,
+                                                concurrency=getattr(args, "fetch_concurrency", 4))
+            traces.update(snapshot.trace_ids)
+            if len(traces) > ceiling:
+                raise ValueError(f"기준선 조회 상한 {ceiling} Trace 초과: minutes를 줄이거나 calibration-max-traces를 조정하세요")
+            topology = snapshot.topology
+            observations.extend(e for e in topology.edge_observations if cursor <= e.start_ts < right)
+            emit("calibration_window", window_from=to_iso(cursor), window_to=to_iso(right),
+                 span_count=len(snapshot._spans))
+            cursor = right
+            await asyncio.sleep(0.2)
+    groups = []
+    for width in sorted(set(windows.values())):
+        services = tuple(s for s, value in windows.items() if value == width)
+        settings = await asyncio.to_thread(calibrated_settings, observations, services, window_s=width)
+        groups.append(BaselineGroup(width, services, settings))
+    # A failure in any service group leaves the old baseline intact.
+    await asyncio.to_thread(save_groups, args.baseline, groups)
     emit("baseline_saved", path=str(args.baseline), window_from=to_iso(start), window_to=to_iso(end),
-         edge_count=len(settings.baselines), trace_count=len(traces), version=settings.version)
+         edge_count=sum(len(g.settings.baselines) for g in groups), trace_count=len(traces),
+         version=groups[0].settings.version, service_windows=windows,
+         baseline_versions={str(g.window_s): g.settings.version for g in groups})
 
 
 async def run_service(args, emit):
-    settings = load_baseline_settings(args.baseline)
-    if settings.version.startswith("tempo-normal-") and not settings.version.endswith(f"-w{args.window_s}"):
-        raise ValueError("기준선 작성 때와 분석 window-s가 다릅니다")
-    missing = set(args.services) - {b.callee for b in settings.baselines if b.baseline_ready}
-    if missing:
-        raise ValueError("사용 가능한 기준선이 없는 서비스: " + ", ".join(sorted(missing)))
+    windows = service_windows(args.services, args.window_s, getattr(args, "service_window", ()))
+    groups = await asyncio.to_thread(load_groups, args.baseline, windows)
     database = args.data_dir / "trace.sqlite3"
-    store = LiveStore(database)
-    client = TempoQueryClient(args.tempo_url)
-    analyzer = LiveAnalyzer(client, store, settings, IdGen("trace", args.id_state), emit,
-                            services=args.services, limit=args.limit,
-                            metric=MetricContextClient(args.metric_url))
-    reporter = RcaReporter(store, database, url=args.rca_url, timeout_s=5,
-                           transport=LoggedRcaTransport(RcaMcpTransport(args.rca_url), emit))
-    mcp = build_server(LiveQueryService(store, client, emit), host="127.0.0.1", port=args.port)
-    emit("live_starting", mcp_url=f"http://127.0.0.1:{args.port}/mcp", tempo_url=args.tempo_url,
-         rca_url=args.rca_url, services=list(args.services), baseline_version=settings.version)
-    tasks = [asyncio.create_task(mcp.run_streamable_http_async()),
-             asyncio.create_task(collect_loop(analyzer, window_s=args.window_s, settle_s=args.settle_s, poll_s=args.poll_s)),
-             asyncio.create_task(report_loop(reporter, store, emit, poll_s=args.poll_s))]
-    try:
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            task.result()
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        emit("live_stopped")
+    emit("store_preparing", database=str(database))
+    store = await asyncio.to_thread(LiveStore, database)
+    # Queries own a separate pool so a slow collection cannot queue RCA behind
+    # a batch of Tempo requests. The collector's total connection cap is 8.
+    async with TempoQueryClient(args.tempo_url) as client, TempoQueryClient(args.tempo_url) as query_client:
+        analyzers = []
+        ids = IdGen("trace", args.id_state)
+        for group in groups:
+            scoped = await asyncio.to_thread(store.scoped, group.services)
+            analyzer = LiveAnalyzer(client, scoped, group.settings, ids, emit,
+                                    services=group.services, limit=args.limit,
+                                    fetch_concurrency=getattr(args, "fetch_concurrency", 4),
+                                    metric=MetricContextClient(args.metric_url))
+            analyzers.append((group, analyzer))
+        reporter = await asyncio.to_thread(
+            RcaReporter, store, database, url=args.rca_url, timeout_s=5,
+            transport=LoggedRcaTransport(RcaMcpTransport(args.rca_url), emit))
+        mcp = build_server(LiveQueryService(store, query_client, emit), host="127.0.0.1", port=args.port)
+        emit("live_starting", mcp_url=f"http://127.0.0.1:{args.port}/mcp", tempo_url=args.tempo_url,
+             rca_url=args.rca_url, services=list(args.services), baseline_version=groups[0].settings.version,
+             service_windows=windows, collection_window_s=min(windows.values()), limit=args.limit,
+             fetch_concurrency=getattr(args, "fetch_concurrency", 4),
+             max_lag_s=getattr(args, "max_lag_s", 60))
+        tasks = [asyncio.create_task(mcp.run_streamable_http_async()),
+                 asyncio.create_task(report_loop(reporter, store, emit, poll_s=args.poll_s)),
+                 asyncio.create_task(maintenance_loop(store, emit))]
+        tasks.extend(asyncio.create_task(collect_loop(
+            analyzer, window_s=group.window_s, settle_s=args.settle_s, poll_s=args.poll_s,
+            max_lag_s=getattr(args, "max_lag_s", 60))) for group, analyzer in analyzers)
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            emit("live_stopped")
 
 
 async def check_mcp(url):
@@ -353,6 +433,14 @@ def main(argv=None):
     parser.add_argument("--services", nargs="+", choices=SERVICES, default=list(SERVICES))
     parser.add_argument("--port", type=int, default=8103)
     parser.add_argument("--window-s", type=int, default=30)
+    parser.add_argument("--service-window", action="append", default=[], metavar="SERVICE=SECONDS",
+                        help="서비스별 분석 구간. 예: ts-auth-service=60")
+    parser.add_argument("--fetch-concurrency", type=int, default=4,
+                        help="동시 Trace 조회 수 (1~8)")
+    parser.add_argument("--max-lag-s", type=float, default=60,
+                        help="수집 대기를 제외한 밀림 상한. 초과 시 최신 구간으로 이동")
+    parser.add_argument("--calibration-max-traces", type=int, default=5000,
+                        help="기준선 작성의 고유 Trace 상한")
     parser.add_argument("--settle-s", type=int, default=15)
     parser.add_argument("--poll-s", type=float, default=5.0)
     parser.add_argument("--limit", type=int, default=100)
@@ -374,6 +462,16 @@ def main(argv=None):
         parser.error("settle-s는 0~300, poll-s는 (0, 60] 범위여야 합니다")
     if not 1 <= args.minutes <= 30 or not 2 <= args.limit <= 200:
         parser.error("minutes는 1~30, limit은 2~200 범위여야 합니다")
+    if not 1 <= args.fetch_concurrency <= 8:
+        parser.error("fetch-concurrency는 1~8이어야 합니다")
+    if not math.isfinite(args.max_lag_s) or not 0 <= args.max_lag_s <= 3600:
+        parser.error("max-lag-s는 0~3600이어야 합니다")
+    if not 1 <= args.calibration_max_traces <= 100000:
+        parser.error("calibration-max-traces는 1~100000이어야 합니다")
+    try:
+        service_windows(args.services, args.window_s, args.service_window)
+    except ValueError as exc:
+        parser.error(str(exc))
     args.data_dir.mkdir(parents=True, exist_ok=True)
     emit = configure_logging(args.data_dir)
     try:
