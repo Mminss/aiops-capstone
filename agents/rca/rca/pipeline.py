@@ -64,6 +64,17 @@ LLM 자리 (rca/llm.py, 11/24): 규칙이 결정하고 LLM 은 보조만. ① ca
            · pick_cause 는 후보(cause·confidence)와 증거(source·ev_code)가 직전에 물었을 때와 같으면 다시 부르지 않고 앞 답을 쓴다
              (incident.llm_pick_cache, 로그 "LLM 선택 재사용", incident.llm.reused true). 실패·타임아웃은 캐시하지 않는다 — 다음 재진단에서 다시 묻는다.
            RCA_LLM_PROVIDER 가 none(기본)이거나 키가 없으면 전부 호출 자체가 없다 — 지금 동작과 같다. 실패해도 규칙 결과 그대로.
+(11/30, #51 11/29 재테스트 후속)
+  · "실제 실행" 판정은 executed_ok(action) / action_executed(inc) 한 곳 — (actions[0].get("executed") or {}).get("ok") is True.
+    server 의 검증 처리·롤백·점수표·store_evaluation·run_scenario 가 전부 이것을 쓴다. 실제 실행이 아니면(dry-run 까지·가정값으로 안 돌림)
+    검증 카드가 와도 outcome 과 무관하게 escalated("dry-run 까지만 — …")로 닫고 점수표·Knowledge 저장(executed false)은 없다 (server.py 머리).
+  · escalated 닫기 전 확인(_escalated_close → still_abnormal): 타이머가 끝나면 바로 닫지 않고 evidence.recent_signals 로 최근
+    policy escalated_recheck_window_s 구간을 본다 — metric.get_burn_rate(현재값, 구간 인자 없음)의 단계(level.py 호출만, 새 LevelJudge) ≥ 1 이거나
+    trace.get_evidence([now−window, now)) 에 ev_code 증거가 있으면 "닫기 보류 — 아직 이상" 으로 닫지 않고 close_s 뒤 다시 (incident.close_held_at —
+    escalate() 의 타이머 기준에 마지막 카드와 함께 들어가 재진단마다 바로 확인을 돌지 않는다). 둘 다 확인 불가면 지금처럼 닫는다.
+    열린 뒤 policy escalated_max_open_s 를 넘으면 확인 없이 닫는다. window 가 null 이면 확인 자체가 없다 (11/29 동작).
+  · previous_incident_id 장애의 카드 증거 이어받기 기준이 "지금부터 evidence_reuse_s" 에서 "앞 장애의 마지막 카드부터 evidence_reuse_s" 로 (evidence.py).
+    이어받은 증거는 incident.inherited_evidence(get_incident)와 로그에. 원인 이름은 복사하지 않는다 — 판정은 규칙이.
 """
 import asyncio
 import os
@@ -75,6 +86,7 @@ from rca.cause import CauseResult
 from rca.evidence import EvidenceSet
 from rca.gate import GateDecision, State
 from rca.incidents import Incident, iso
+from rca.level import LevelJudge
 from rca.logline import say
 from rca.planner import ActionCandidate, load_policy
 
@@ -207,6 +219,18 @@ def execute_enabled() -> bool:
     return os.environ.get("RCA_EXECUTE") == "1"
 
 
+def executed_ok(action: dict | None) -> bool:
+    """조치가 실제로 적용됐는가 — 이 판정은 여기 한 곳에만 (server 의 검증 처리·롤백·점수표·store_evaluation, run_scenario 가 쓴다).
+    dry-run 까지만이면 actions[0].executed 가 None, 가정값 때문에 안 돌렸으면 {ok: None, reason}, 실패면 ok False — 전부 False.
+    (actions[0].get("executed") or {}).get("ok") is True 일 때만 True."""
+    return ((action or {}).get("executed") or {}).get("ok") is True
+
+
+def action_executed(inc: Incident) -> bool:
+    """incident 의 첫 조치(actions[0])가 실제로 적용됐는가 (executed_ok). 조치가 없으면 False."""
+    return executed_ok(inc.actions[0] if inc.actions else None)
+
+
 def assumed_values(state: State, target: dict) -> list[str]:
     """실행 전 확인: 가정값으로 채운 칸 이름 (state.assumed + target.assumed, 순서 유지·중복 제거). 비어 있어야 실제 실행."""
     out = []
@@ -318,7 +342,10 @@ def escalate(inc: Incident, note: str, pol: dict | None = None, now: datetime | 
     say(f"{inc.incident_id} escalated: {note}")
     close_s = (pol or load_policy()).get("escalated_close_s")
     if close_s is not None:
-        elapsed = ((now or datetime.now(timezone.utc)) - inc.last_card_at).total_seconds()
+        # 기준은 마지막 카드. 닫기 전 확인에서 "아직 이상" 으로 보류한 적이 있으면 그 시각도 기준에 넣는다 (11/30) —
+        # 원인 없는 escalated 는 rediagnose_s 마다 다시 escalate 되는데, 그때마다 바로 닫기 확인(도구 2개 호출)을 다시 돌지 않게
+        base = max(t for t in (inc.last_card_at, inc.close_held_at) if t is not None)
+        elapsed = ((now or datetime.now(timezone.utc)) - base).total_seconds()
         _start_escalate_timer(inc, float(close_s), float(close_s) - elapsed)
     return inc
 
@@ -347,14 +374,54 @@ async def _verification_timeout(inc: Incident, timeout_s: float):
 
 
 async def _escalated_close(inc: Incident, close_s: float, delay: float):
-    """escalated 인 채로 delay 뒤(= 마지막 카드 + close_s)에 closed_at 만 채운다 (note 그대로). 그 사이 상태가 바뀌었으면 아무것도 안 함."""
+    """escalated 인 채로 delay 뒤(= 마지막 카드 + close_s)에 closed_at 만 채운다 (note 그대로). 그 사이 상태가 바뀌었으면 아무것도 안 함.
+    (11/30) 닫기 전에 still_abnormal 로 최근 구간을 한 번 본다 — 아직 이상이면 닫지 않고 close_s 뒤 다시 (close_held_at).
+    열린 뒤 policy escalated_max_open_s 를 넘었으면 확인 없이 닫는다 (끝없이 열려 있지 않게)."""
     await asyncio.sleep(max(0.0, delay))
     inc.escalate_timer = None
-    if inc.status == "escalated" and inc.is_open:
-        inc.close("escalated", inc.note)
-        say(f"{inc.incident_id} escalated 닫음 (마지막 카드 뒤 {close_s:g}초 경과): {inc.note}")
-        if inc.cause is not None:        # 사람에게 넘긴 장애(원인 있음)만 보고서 — 원인 없는 escalated 는 쓸 내용이 없다
-            await write_report(inc)
+    if not (inc.status == "escalated" and inc.is_open):
+        return
+    now = datetime.now(timezone.utc)
+    pol = load_policy()
+    max_open = pol.get("escalated_max_open_s")
+    open_s = (now - inc.opened_at).total_seconds()
+    if max_open is not None and open_s >= float(max_open):
+        extra = f" · 열린 뒤 {open_s:.0f}초 ≥ 최대 {float(max_open):g}초, 확인 없이 닫음"
+    else:
+        abnormal = await still_abnormal(inc, pol, now)
+        if abnormal:
+            inc.close_held_at = now
+            say(f"{inc.incident_id} 닫기 보류 — 아직 이상: {abnormal} ({close_s:g}초 뒤 다시 확인)")
+            _start_escalate_timer(inc, close_s, close_s)
+            return
+        extra = f" · 최근 {pol.get('escalated_recheck_window_s'):g}초 정상" if abnormal is not None else ""
+    inc.close("escalated", inc.note)
+    say(f"{inc.incident_id} escalated 닫음 (마지막 카드 뒤 {close_s:g}초 경과{extra}): {inc.note}")
+    if inc.cause is not None:        # 사람에게 넘긴 장애(원인 있음)만 보고서 — 원인 없는 escalated 는 쓸 내용이 없다
+        await write_report(inc)
+
+
+async def still_abnormal(inc: Incident, pol: dict, now: datetime) -> str | None:
+    """escalated 닫기 직전 확인 (11/30, #51 2번 — route 지연이 이어지는 동안 카드가 안 와 INC-007 이 닫히고 008·009 가 원인 불명으로 열리던 문제).
+    최근 policy escalated_recheck_window_s 구간을 metric.get_burn_rate 와 trace.get_evidence 로 본다 (evidence.recent_signals —
+    get_burn_rate 는 구간 인자가 없어 현재값, trace.get_evidence 는 [now−window, now)).
+    돌려주는 값: 이상이면 그 이유 문자열 · 정상이면 "" · 둘 다 확인 불가(None)거나 window 가 null 이면 None (→ 지금처럼 닫는다).
+    단계는 level.py 를 호출만 — 새 LevelJudge 로 burn rate 만 넣어 1 이상이면 이상 (히스테리시스 없음)."""
+    window_s = pol.get("escalated_recheck_window_s")
+    if window_s is None:
+        return None
+    sig = await evidence.recent_signals(inc, float(window_s), now)
+    if sig["burn_rate"] is None and sig["trace_codes"] is None:
+        say(f"{inc.incident_id} 닫기 전 확인 불가 (metric·trace 모두 응답 없음) — 지금처럼 닫는다")
+        return None
+    reasons = []
+    if sig["burn_rate"] is not None:
+        level = LevelJudge().judge(current={"burn_rate": sig["burn_rate"], "no_response": False}, forecasts=[]).level
+        if level >= 1:
+            reasons.append(f"burn rate 단계 {level} ({sig['burn_rate']})")
+    if sig["trace_codes"]:
+        reasons.append(f"trace 최근 {window_s:g}초 증거 {', '.join(sig['trace_codes'])}")
+    return "; ".join(reasons)
 
 
 def _start_timer(inc: Incident, timeout_s: float):

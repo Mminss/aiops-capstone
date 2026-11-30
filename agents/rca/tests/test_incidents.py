@@ -59,6 +59,45 @@ def test_previous_incident_id_links_incident_closed_within_relink_s():
     assert s.last_closed_for("ts-order-service") is third and s.last_closed_for("ts-payment-service") is None
 
 
+# ---- (11/30, #51) INC 번호는 data/incident_seq.json 에 남겨 재시작 뒤 이어 간다 — 테스트는 tmp_path 만 (conftest 가 incidents.DATA_DIR 을 바꿈) ----
+def test_incident_seq_continues_across_restart(tmp_path, capsys):
+    import json
+    from rca import incidents
+    path = incidents.DATA_DIR / incidents.SEQ_FILE
+    assert str(path).startswith(str(tmp_path))                                          # data/ 가 아니라 tmp_path
+    first = IncidentStore()
+    assert [first.new_id(NOW), first.new_id(NOW)] == ["INC-20261109-001", "INC-20261109-002"]
+    assert json.loads(path.read_text(encoding="utf-8")) == {"day": "20261109", "seq": 2}
+    restarted = IncidentStore()                                                         # 서버 재시작 = 새 store
+    assert restarted.new_id(NOW + timedelta(minutes=5)) == "INC-20261109-003"
+    assert "INC 번호 이어 감: incident_seq.json 마지막 INC-20261109-002" in capsys.readouterr().out
+    assert restarted.new_id(NOW + timedelta(days=1)) == "INC-20261110-001"               # 날짜가 바뀌면 001 부터
+    assert json.loads(path.read_text(encoding="utf-8")) == {"day": "20261110", "seq": 1}
+    assert IncidentStore().new_id(NOW + timedelta(days=1)) == "INC-20261110-002"
+
+
+def test_incident_seq_missing_or_broken_file_starts_from_one(tmp_path, capsys):
+    import json
+    assert IncidentStore(seq_path=tmp_path / "none" / "seq.json").new_id(NOW) == "INC-20261109-001"   # 없음 → 001, 폴더도 만든다
+    assert json.loads((tmp_path / "none" / "seq.json").read_text(encoding="utf-8")) == {"day": "20261109", "seq": 1}
+    for n, bad in enumerate(("not json", '{"day": "20261109"}', '{"day": "2026-11-09", "seq": 3}', '{"day": "20261109", "seq": "3"}',
+                             '{"day": "20261109", "seq": -1}', '[1, 2]')):
+        p = tmp_path / f"bad{n}.json"
+        p.write_text(bad, encoding="utf-8")
+        assert IncidentStore(seq_path=p).new_id(NOW) == "INC-20261109-001", bad
+        assert json.loads(p.read_text(encoding="utf-8")) == {"day": "20261109", "seq": 1}            # 깨진 파일은 새 값으로 덮인다
+    out = capsys.readouterr().out
+    assert out.count("읽기 실패") == 6 and "INC 번호는 001 부터" in out
+
+
+def test_incident_seq_write_failure_does_not_break_ids(tmp_path, capsys):
+    p = tmp_path / "dir_as_file"
+    p.mkdir()                                                                           # 파일 자리에 폴더 → write_text 가 OSError
+    s = IncidentStore(seq_path=p)
+    assert [s.new_id(NOW), s.new_id(NOW)] == ["INC-20261109-001", "INC-20261109-002"]
+    assert "쓰기 실패" in capsys.readouterr().out
+
+
 def test_card_received_times_and_previous_reference():
     """(11/29) 카드마다 받은 시각(card_received[msg_id]) — 보관됐던 Level 0 카드는 보관 시각. 직전 장애는 previous 로 객체 참조도 건다."""
     s = IncidentStore()

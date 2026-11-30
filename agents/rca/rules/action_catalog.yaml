@@ -9,6 +9,7 @@
 # - rollback_cmd: 검증 outcome −1 때 RCA가 돌리는 롤백 명령 (선택). 실행 때의 target(<current>=실행 전 replicas,
 #   <current_memory>=실행 전 메모리 한도)으로 채운다. 없으면 자동 롤백 없음 → escalated "수동 롤백 필요". rollback 은 사람용 설명.
 # - 모든 kubectl 명령에는 코드가 `-n <RCA_NAMESPACE>` 를 붙인다 (템플릿에 쓰지 않는다).
+# - impact_check: 게이트 2(영향 검토 대체 규칙)가 보는 값 목록 [replicas, cpu_ratio] 중에서 (선택). 없으면 둘 다 본다. 안 보는 값은 없어도(None) 보류하지 않는다.
 # - cost(0~1)·disruption(0~1): 보상 공식의 C_res·I_dis (SPEC 9절, rca/reward.py). 조치 고유 속성이라 여기 둔다.
 #   disruption 에는 검증 카드 side_effect 목록 길이 × policy.yaml reward.side_effect_penalty 를 더한다 (최대 1).
 catalog_version: "2026-10-04"
@@ -39,6 +40,8 @@ actions:
     execute: "kubectl set resources deployment/<name> --limits=memory=<value>"
     parameters: {memory: "<value>"}
     rollback_cmd: "kubectl set resources deployment/<name> --limits=memory=<current_memory>"
+    impact_check: [replicas]   # (11/30) 게이트 2 영향 검토에서 보는 값. 기본(키 없음)은 [replicas, cpu_ratio]. 메모리 한도 상향은 남은 파드가
+                               #   부하를 떠안는 조치가 아니라 cpu_ratio 를 안 본다 — 11/29 INC-004 에서 OOM 뒤 JVM 재시작으로 CPU 0.99 라 보류됐던 것
     effect_sec: [30, 300]      # 롤링 교체 시간
     side_effects: ["누수라면 시간만 벌어줌"]
     rollback: "이전 limit으로 재설정"

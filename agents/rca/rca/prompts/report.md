@@ -36,6 +36,10 @@ outcome(+1 성공 · 0 효과 없음 · −1 악화), status, actions[].reward, 
   block = 이 조치는 막힘(단계 불일치·dry-run 실패) · hold = 보류(영향 검토 자료 부족·기준 미달). checks[].result 의 pass 는 그 게이트 통과.
   reason 의 "(가정값)" 은 실제 값(replicas·cpu_limit·memory_limit)을 못 읽어 policy 가정값을 쓴 것.
 - status: verifying = 조치 뒤 검증 대기 · resolved = 검증 +1 로 해결 · escalated = 사람에게 넘김 · rolled_back = 악화(−1)로 롤백 · expired = 예측 뒤 증거 없이 만료.
+- status 가 escalated 이고 note 가 "dry-run 까지만 — …" 이면: 조치가 실제 적용되지 않은 채 검증 카드가 온 것. outcome(+1 포함)은 **참고값**이라
+  '결과' 절에 "해결됐다·효과가 있었다" 라고 쓰지 않는다 — "dry-run 까지라 검증 결과는 참고, 사람이 조치 확인 필요" 로 쓴다. 이때 actions[].reward 는 null(점수표 갱신 없음),
+  evaluation.stored 가 false 면 Knowledge 에 저장되지 않은 것 — '결과' 절에 그대로 쓴다.
+- inherited_evidence: 직전 장애(previous_incident_id)의 카드에서 이어받은 증거 목록. 비어 있지 않으면 '원인과 증거' 절에 "앞 장애 증거를 이어받음" 을 쓴다.
 
 $glossary
 

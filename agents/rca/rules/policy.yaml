@@ -11,7 +11,11 @@ verification_timeout_s: 180   # metric.start_verification 뒤 검증 카드를 �
 escalated_close_s: 600        # 파이프라인 escalated(원인 불명 L2+·auto 후보 없음·실행 실패 등) 뒤 "마지막 카드"에서 이만큼 조용하면 closed_at 을 채운다 (note 유지)
                               # 카드가 붙을 때마다 타이머를 다시 건다 (11/26 — 고정 600초라 장애가 쪼개지던 문제). → 그 뒤 같은 서비스 카드는 새 INC.
                               # L1 원인 불명 diagnosing 대기에는 적용 안 함(diagnosing_close_s). null 이면 안 닫음
-rediagnose_s: 120             # 원인이 없는 채 열려 있는 장애(diagnosing, 또는 escalated 인데 cause null)는 이만큼 뒤 pipeline.run 을 다시 돌린다 (반복).
+escalated_recheck_window_s: 300   # (11/30, #51) escalated 닫기 타이머가 끝나면 바로 닫지 않고 최근 이 구간을 본다 — metric.get_burn_rate(현재값, 구간 인자 없음) 와
+                              # trace.get_evidence([now−이 값, now)). 아직 이상(ev_code 증거 있음 · burn rate 단계 ≥ 1)이면 닫지 않고 escalated_close_s 뒤 다시.
+                              # 둘 다 확인 불가면 지금처럼 닫는다. null 이면 확인 없이 닫음 (11/29 동작)
+escalated_max_open_s: 3600    # (11/30) escalated 가 열린 뒤(opened_at) 이만큼 지나면 "아직 이상" 이어도 닫는다 — 끝없이 열려 있지 않게. null 이면 상한 없음
+rediagnose_s: 120            # 원인이 없는 채 열려 있는 장애(diagnosing, 또는 escalated 인데 cause null)는 이만큼 뒤 pipeline.run 을 다시 돌린다 (반복).
                               # Metric 예측 카드가 10분에 한 장이라 카드만 기다리면 Log·Trace 가 뒤에 내놓은 증거(타임아웃 로그 등)를 못 본다. null 이면 안 함
 diagnosing_close_s: 1800      # diagnosing 으로 열린 뒤 이 동안 조치 단계로 못 가면 status expired, note "예측 뒤 추가 증거 없음 (N초)" 로 닫는다. null 이면 안 닫음
 relink_s: 600                 # 새 장애가 열릴 때 같은 서비스의 직전 장애가 이 안에 닫혔으면 previous_incident_id 에 기록 (get_incident 에 보임)

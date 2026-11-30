@@ -11,9 +11,13 @@ trace.get_evidence → metric.get_series → knowledge.search_cases. 실패(None
 (11/29) 재진단마다 도구를 전부 새로 부르는데, 이번 호출이 실패하면 직전에 받은 증거(EV-12 등)까지 사라졌다. 그래서
   · 도구별 마지막 성공 응답을 incident.evidence_cache[(agent, tool)] = {at, response} 에 두고, 이번 호출이 None 이면
     policy evidence_reuse_s(600) 안의 캐시를 대신 쓴다 (로그 "확인 불가 — 직전 응답(N초 전) 사용"). 이때 그 에이전트는 silent 로 안 센다.
-  · incident.previous(직전 장애, relink_s 안에 닫힘)가 있으면 그 카드 중 받은 시각이 지금부터 evidence_reuse_s 안인 것의 증거도 넣는다.
+  · incident.previous(직전 장애, relink_s 안에 닫힘)가 있으면 그 카드 중 받은 시각이 **앞 장애의 마지막 카드**(previous.last_card_at)부터
+    evidence_reuse_s 안인 것의 증거도 넣는다 (11/30 — 전에는 "지금부터" 라 escalated_close_s 뒤 닫힌 앞 장애의 카드가 전부 범위 밖이었다).
+    실제로 들어간 것은 incident.inherited_evidence [{source, evidence_id, ev_code, msg_id, from_incident}] 에 (get_incident 에 보임).
   · Trace 는 EV-13(장애 전파 경로)을 보내지 않으므로 수집이 끝난 뒤 EV-12 들의 data.caller/callee 를 보고, 같은 callee 로 향하는
     서로 다른 caller 가 2개 이상이면 RCA 가 EV-13 하나를 만든다 (source "rca", id rca-ev13-<callee>). caller/callee 없는 EV-12 는 세지 않는다.
+(11/30) recent_signals(incident, window_s, now): escalated 닫기 직전 확인 재료 — metric.get_burn_rate(구간 인자 없음, 현재값)의 창별 큰 쪽과
+    trace.get_evidence([now−window_s, now)) 의 ev_code 들. 캐시 없이 지금 값만. 판단은 pipeline.still_abnormal.
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -118,16 +122,32 @@ def _add_cards(es: EvidenceSet, cards) -> None:
             es.add(card.source, ev.id, ev.ev_code, ev.detail, ev.data)
 
 
-def _previous_cards(incident: Incident, now: datetime, reuse_s: float | None) -> list:
-    """직전 장애(incident.previous)의 카드 중 받은 시각이 now 에서 reuse_s 안인 것. 받은 시각을 모르는 카드는 넣지 않는다."""
+def _previous_cards(incident: Incident, reuse_s: float | None) -> list:
+    """직전 장애(incident.previous)의 카드 중 받은 시각이 **앞 장애의 마지막 카드**(prev.last_card_at)에서 reuse_s 안인 것.
+    (11/30) 전에는 "지금부터 reuse_s 안" 이었는데 escalated_close_s 도 600 이라 앞 장애가 닫힌 시점엔 카드가 전부 범위 밖이었다.
+    받은 시각을 모르는 카드는 넣지 않는다."""
     prev = incident.previous
-    if prev is None or reuse_s is None:
+    if prev is None or reuse_s is None or prev.last_card_at is None:
         return []
     out = []
     for card in list(prev.cards):
         at = prev.card_received.get(card.msg_id)
-        if at is not None and 0 <= (now - at).total_seconds() <= reuse_s:
+        if at is not None and 0 <= (prev.last_card_at - at).total_seconds() <= reuse_s:
             out.append(card)
+    return out
+
+
+def _inherit(es: EvidenceSet, incident: Incident, cards: list) -> list[dict]:
+    """앞 장애 카드의 증거를 es 에 넣고(같은 id 는 한 번만) 실제로 들어간 것만 [{source, evidence_id, ev_code, msg_id, from_incident}] 로.
+    incident.inherited_evidence 에 남아 get_incident 에 보인다. 원인 이름은 복사하지 않는다 — 증거만 이어받고 판정은 규칙이."""
+    out = []
+    for card in cards:
+        for ev in card.evidence:
+            before = len(es.items) + len(es.uncoded)
+            es.add(card.source, ev.id, ev.ev_code, ev.detail, ev.data)
+            if len(es.items) + len(es.uncoded) > before:
+                out.append({"source": card.source, "evidence_id": ev.id, "ev_code": ev.ev_code, "msg_id": card.msg_id,
+                            "from_incident": incident.previous_incident_id})
     return out
 
 
@@ -162,10 +182,12 @@ async def collect(incident: Incident, now=None, reuse_s: float | None = None) ->
         reuse_s = load_policy().get("evidence_reuse_s")
     es = EvidenceSet()
     _add_cards(es, list(incident.cards))
-    prev_cards = _previous_cards(incident, now, reuse_s)
+    prev_cards = _previous_cards(incident, reuse_s)
+    incident.inherited_evidence = _inherit(es, incident, prev_cards) if prev_cards else []
     if prev_cards:
-        say(f"{incident.incident_id} 직전 장애 {incident.previous_incident_id} 카드 {len(prev_cards)}장의 증거를 함께 본다 ({reuse_s:g}초 안)")
-        _add_cards(es, prev_cards)
+        codes = sorted({e["ev_code"] for e in incident.inherited_evidence if e["ev_code"]})
+        say(f"{incident.incident_id} 직전 장애 {incident.previous_incident_id} 카드 {len(prev_cards)}장의 증거를 이어받는다 "
+            f"(앞 장애 마지막 카드 기준 {reuse_s:g}초 안): {len(incident.inherited_evidence)}개 {', '.join(codes)}")
 
     svc, inc_id = incident.service, incident.incident_id
     window = {"from": iso(incident.opened_at - WINDOW_BEFORE), "to": iso(now)}
@@ -192,4 +214,36 @@ async def collect(incident: Incident, now=None, reuse_s: float | None = None) ->
     for item in derive_ev13(es):              # 수집이 끝난 뒤 — 카드·Trace 응답의 EV-12 를 모두 본 다음
         say(f"{incident.incident_id} EV-13 생성: {item.detail}")
     return es
+
+
+BURN_WINDOWS = ("1h", "6h", "3d")
+
+
+def worst_burn_rate(raw: dict) -> dict | None:
+    """metric.get_burn_rate 응답(최상위 availability·latency, mock 모양)에서 창마다 큰 쪽 — common.envelope.BurnRate.worst 와 같은 기준.
+    두 묶음 다 없거나 dict 가 아니면 None."""
+    out: dict = {}
+    for name in ("availability", "latency"):
+        block = raw.get(name)
+        if not isinstance(block, dict):
+            continue
+        for w in BURN_WINDOWS:
+            v = block.get(w)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[w] = max(out.get(w, v), float(v))
+    return out or None
+
+
+async def recent_signals(incident: Incident, window_s: float, now: datetime | None = None) -> dict:
+    """(11/30) escalated 닫기 직전 확인 재료 — 캐시 없이 지금 값만. {burn_rate: {1h, 6h, 3d} | None, trace_codes: [ev_code…] | None}.
+    metric.get_burn_rate 는 구간 인자가 없다(서비스 하나, 현재값) → 그대로 부른다. trace.get_evidence 는 [now−window_s, now) 로 좁힌다.
+    None 은 확인 불가 (호출 실패·형식 이상). 판단(단계·이상 여부)은 pipeline.still_abnormal 이 한다."""
+    now = now or datetime.now(timezone.utc)
+    svc = incident.service
+    raw = await clients.acall("metric", "get_burn_rate", service=svc)
+    burn = worst_burn_rate(raw) if isinstance(raw, dict) else None
+    res = parse_response(await clients.acall("trace", "get_evidence", service=svc, incident_id=incident.incident_id,
+                                             **{"from": iso(now - timedelta(seconds=window_s)), "to": iso(now)}))
+    codes = [ev.ev_code for ev in res.evidence if ev.ev_code] if res is not None else None
+    return {"burn_rate": burn, "trace_codes": codes}
 

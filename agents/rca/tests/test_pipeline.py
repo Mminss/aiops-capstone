@@ -72,7 +72,8 @@ def test_state_from_series_and_policy(monkeypatch, capsys):
     # get_series mock: cpu_cores [0.61, 0.63, null, 0.70] → 0.70 / (replicas × cpu_limit_cores), kubectl 없음 → 둘 다 가정값
     assert f"cpu_cores 0.7 / (replicas {ic['assume_replicas']} × limit {ic['cpu_limit_cores']} (가정))" in inc.actions[0]["state"]
     assert f"replicas 가정 {ic['assume_replicas']}" in inc.actions[0]["state"]
-    assert all(d["checks"][1]["reason"].endswith("(가정값)") for d in inc.gate_decisions)
+    assert all("(가정값)" in d["checks"][1]["reason"] for d in inc.gate_decisions)
+    assert "cpu_ratio 조건 제외" in next(d for d in inc.gate_decisions if d["action_id"] == "A3")["checks"][1]["reason"]
 
 
 def test_cpu_ratio_divides_by_replicas_times_limit():
@@ -410,8 +411,9 @@ def test_replicas_and_cpu_limit_from_deployment_without_assumption(monkeypatch, 
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert a["state"] == "replicas 2 (deployment), cpu_cores 0.7 / (replicas 2 × limit 2.0 (deployment))"
-    for d in inc.gate_decisions:
-        assert d["checks"][1]["reason"] == "대체 규칙 만족: replicas 2 ≥ 1, cpu_ratio 0.17 < 0.6"     # (가정값) 없음. min_replicas 1 (policy.yaml)
+    reasons = {d["action_id"]: d["checks"][1]["reason"] for d in inc.gate_decisions}       # (가정값) 없음. min_replicas 1 (policy.yaml)
+    assert reasons == {"A11": "대체 규칙 만족: replicas 2 ≥ 1, cpu_ratio 0.17 < 0.6",
+                       "A3": "대체 규칙 만족: replicas 2 ≥ 1, cpu_ratio 조건 제외 (A3 impact_check)"}   # (11/30) A3 는 replicas 만
     assert a["target"]["current"] == 2 and a["target"]["current_memory"] == "2Gi" and a["target"]["value"] == "3072Mi"
     gets = [x for x in ran if x[1] == "get"]
     assert len(gets) == 1 and gets[0][:5] == ["kubectl", "get", "deployment/ts-order-service", "-o", "json"]   # 바퀴당 한 번
@@ -444,7 +446,7 @@ def test_no_cluster_falls_back_to_assumed_values(monkeypatch, capsys):
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert a["state"] == "replicas 가정 2, cpu_cores 0.7 / (replicas 2 × limit 2.0 (가정))"
-    assert all(d["checks"][1]["reason"].endswith("(가정값)") for d in inc.gate_decisions)
+    assert all("(가정값)" in d["checks"][1]["reason"] for d in inc.gate_decisions)
     assert a["target"]["current"] == 2 and a["target"]["assumed"] == ["memory_limit"]
 
 
@@ -455,7 +457,8 @@ def test_snapshot_partial_values_fall_back_per_field(monkeypatch, capsys):
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert a["state"] == "replicas 3 (deployment), cpu_cores 0.7 / (replicas 3 × limit 2.0 (가정))"
-    assert all(d["checks"][1]["reason"].endswith("(가정값)") for d in inc.gate_decisions)
+    assert "(가정값)" in next(d for d in inc.gate_decisions if d["action_id"] == "A11")["checks"][1]["reason"]
+    assert "(가정값)" not in next(d for d in inc.gate_decisions if d["action_id"] == "A3")["checks"][1]["reason"]   # A3 는 cpu limit 가정값을 안 쓴다
     assert a["target"]["current"] == 3 and a["target"]["current_memory"] is None and a["target"]["assumed"] == ["memory_limit"]
 
 
@@ -805,7 +808,7 @@ def test_escalate_close_deadline_counts_from_last_card(monkeypatch, capsys):
 
     inc = asyncio.run(main())
     assert inc.status == "escalated" and inc.closed_at is not None
-    assert "escalated 닫음 (마지막 카드 뒤 0.5초 경과)" in capsys.readouterr().out
+    assert "escalated 닫음 (마지막 카드 뒤 0.5초 경과" in capsys.readouterr().out
 
 
 def test_touch_escalated_rearms_close_timer(monkeypatch, capsys):
@@ -978,6 +981,208 @@ def test_level_excluded_candidate_keeps_waiting_at_level_1(monkeypatch, capsys):
     assert inc.status == "diagnosing" and inc.cause == "memory_leak" and inc.note.startswith("조치 가능 단계 대기")
     inc2 = run(incident(log_prediction(), metric_prediction()))
     assert inc2.status == "escalated" and inc2.note == "단계 2에서 낼 수 있는 조치 후보 없음"
+
+
+# ---- (11/30, #51 2번) escalated 닫기 전 확인: 최근 구간이 아직 이상이면 닫지 않는다 · 정상·확인 불가·최대 시간 초과면 닫는다 ----
+def recheck_agents(monkeypatch, burn=None, trace=(), down=()):
+    """metric.get_burn_rate → burn(최상위 availability, None 이면 mock 값 1.4/0.6/0.3 = 단계 0) · trace.get_evidence → trace 코드들. down 은 None."""
+    calls = []
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        calls.append((agent, tool, args))
+        if agent in down:
+            return None
+        if (agent, tool) == ("metric", "get_burn_rate"):
+            return {"type": "none", "source": "metric", "availability": burn or {"1h": 1.4, "6h": 0.6, "3d": 0.3}}
+        if (agent, tool) == ("trace", "get_evidence"):
+            return {"type": "none", "source": "trace", "evidence": [
+                {"id": f"tr-ev-{n}", "ev_code": code, "detail": code, "data": {"caller": "ts-gateway-service", "callee": "ts-order-service"}}
+                for n, code in enumerate(trace)]}
+        if (agent, tool) == ("metric", "start_verification"):
+            return {"accepted": True, "max_wait_s": 120}
+        return {"type": "none", "source": agent, "evidence": [], "context": {}}
+
+    monkeypatch.setattr(clients, "acall", acall)
+    return calls
+
+
+def escalated_now(monkeypatch, close_s=0.1, **pol):
+    """L2 원인 없음 escalated 를 '지금' 연 것처럼 (opened_at·last_card_at = 지금 — 최대 시간 상한에 안 걸리게). 타이머는 close_s."""
+    from datetime import datetime, timezone
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": close_s, "escalated_recheck_window_s": 300, **pol})
+    ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
+    inc = incident(metric_prediction(evidence=ev17_only))
+    now = datetime.now(timezone.utc)
+    inc.opened_at = inc.last_card_at = now
+    return inc, now
+
+
+def test_escalated_close_is_held_while_trace_still_shows_delay(monkeypatch, capsys):
+    """route 지연이 이어지는 동안(카드는 안 옴) 닫기 타이머가 끝나도 trace 에 최근 EV-12 가 있으면 닫지 않고 타이머를 다시 건다."""
+    from datetime import datetime, timezone
+    calls = recheck_agents(monkeypatch, trace=("EV-12",))
+    inc, now = escalated_now(monkeypatch)
+
+    async def main():
+        await pipeline.run(inc, now=now)
+        assert inc.status == "escalated" and inc.is_open and inc.escalate_timer is not None
+        await asyncio.sleep(0.25)                                       # 0.1 · 0.2 두 번 확인 → 둘 다 보류
+        held_at, timer = inc.close_held_at, inc.escalate_timer
+        assert inc.is_open and held_at is not None and timer is not None and not timer.done()
+        # 재진단으로 다시 escalate 돼도 보류 시각이 기준에 들어가 바로 닫기 확인을 돌지 않는다 (close_s 뒤)
+        n = len(calls)
+        pipeline.escalate(inc, "원인 없음 (원인 불명)", pipeline.load_policy(), datetime.now(timezone.utc))
+        await asyncio.sleep(0.01)                                       # 보류 시각 기준이 아니면(마지막 카드 기준) 기한이 지나 바로 확인을 돌았을 것
+        assert len(calls) == n and inc.is_open
+        return held_at
+
+    held_at = asyncio.run(main())
+    assert inc.status == "escalated" and inc.closed_at is None
+    rechecks = [(ag, t, a) for ag, t, a in calls if t in ("get_burn_rate", "get_evidence") and ag in ("metric", "trace")]
+    assert [(ag, t) for ag, t, _ in rechecks][-2:] == [("metric", "get_burn_rate"), ("trace", "get_evidence")]
+    tr = rechecks[-1][2]
+    assert set(tr) == {"service", "incident_id", "from", "to"} and tr["service"] == "ts-order-service"
+    f, t = (datetime.fromisoformat(tr[k].replace("Z", "+00:00")) for k in ("from", "to"))
+    assert abs((t - f).total_seconds() - 300) < 1                       # [now−window, now)
+    out = capsys.readouterr().out
+    assert f"{inc.incident_id} 닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12 (0.1초 뒤 다시 확인)" in out
+    assert "escalated 닫음" not in out
+
+
+def test_escalated_close_is_held_on_burn_rate_level_alone(monkeypatch, capsys):
+    """trace 는 정상인데 burn rate 가 단계 1 이상(3d ≥ 1.0) → 보류. level.py 를 호출만 (새 LevelJudge)."""
+    recheck_agents(monkeypatch, burn={"1h": 2.0, "6h": 1.5, "3d": 1.2})
+    inc, now = escalated_now(monkeypatch)
+
+    async def main():
+        await pipeline.run(inc, now=now)
+        await asyncio.sleep(0.15)
+        return inc.is_open
+
+    assert asyncio.run(main()) is True
+    assert "닫기 보류 — 아직 이상: burn rate 단계 1 ({'1h': 2.0, '6h': 1.5, '3d': 1.2})" in capsys.readouterr().out
+
+
+def test_escalated_closes_when_recent_window_is_normal(monkeypatch, capsys):
+    recheck_agents(monkeypatch)                                           # trace 증거 없음 · burn rate 단계 0
+    inc, now = escalated_now(monkeypatch)
+
+    async def main():
+        await pipeline.run(inc, now=now)
+        await asyncio.sleep(0.2)
+
+    asyncio.run(main())
+    assert inc.status == "escalated" and inc.closed_at is not None and inc.close_held_at is None
+    out = capsys.readouterr().out
+    assert "닫기 보류" not in out and f"{inc.incident_id} escalated 닫음 (마지막 카드 뒤 0.1초 경과 · 최근 300초 정상)" in out
+
+
+def test_escalated_closes_when_both_rechecks_fail(monkeypatch, capsys):
+    recheck_agents(monkeypatch, trace=("EV-12",), down=("metric", "trace"))
+    inc, now = escalated_now(monkeypatch)
+
+    async def main():
+        await pipeline.run(inc, now=now)
+        await asyncio.sleep(0.2)
+
+    asyncio.run(main())
+    assert inc.closed_at is not None
+    out = capsys.readouterr().out
+    assert "닫기 전 확인 불가 (metric·trace 모두 응답 없음) — 지금처럼 닫는다" in out and "escalated 닫음 (마지막 카드 뒤 0.1초 경과)" in out
+
+
+def test_escalated_one_recheck_failing_uses_the_other(monkeypatch, capsys):
+    """metric 만 실패하고 trace 가 EV-12 를 주면 보류, trace 만 실패하고 burn rate 가 정상이면 닫는다."""
+    recheck_agents(monkeypatch, trace=("EV-12",), down=("metric",))
+    inc, now = escalated_now(monkeypatch)
+
+    async def main():
+        await pipeline.run(inc, now=now)
+        await asyncio.sleep(0.15)
+        return inc.is_open
+
+    assert asyncio.run(main()) is True
+    recheck_agents(monkeypatch, down=("trace",))
+    inc2, now2 = escalated_now(monkeypatch)
+
+    async def main2():
+        await pipeline.run(inc2, now=now2)
+        await asyncio.sleep(0.2)
+
+    asyncio.run(main2())
+    assert inc2.closed_at is not None
+
+
+def test_escalated_closes_after_max_open_even_if_still_abnormal(monkeypatch, capsys):
+    """끝없이 열려 있지 않게 — 열린 뒤 escalated_max_open_s 를 넘으면 아직 이상이어도 (확인 없이) 닫는다."""
+    calls = recheck_agents(monkeypatch, trace=("EV-12",))
+    inc, now = escalated_now(monkeypatch, escalated_max_open_s=0.45)
+
+    async def main():
+        await pipeline.run(inc, now=now)
+        await asyncio.sleep(0.7)
+
+    asyncio.run(main())
+    assert inc.status == "escalated" and inc.closed_at is not None
+    out = capsys.readouterr().out
+    assert out.count("닫기 보류") >= 2
+    assert "초 ≥ 최대 0.45초, 확인 없이 닫음)" in out and "escalated 닫음 (마지막 카드 뒤 0.1초 경과 · 열린 뒤" in out
+
+
+def test_recheck_off_when_window_is_null(monkeypatch, capsys):
+    """policy escalated_recheck_window_s: null 이면 11/29 처럼 확인 없이 닫는다 (도구 호출 없음)."""
+    calls = recheck_agents(monkeypatch, trace=("EV-12",))
+    inc, now = escalated_now(monkeypatch, escalated_recheck_window_s=None)
+
+    async def main():
+        await pipeline.run(inc, now=now)
+        n = len(calls)
+        await asyncio.sleep(0.2)
+        return n
+
+    n = asyncio.run(main())
+    assert inc.closed_at is not None and len(calls) == n
+    assert "escalated 닫음 (마지막 카드 뒤 0.1초 경과)" in capsys.readouterr().out
+
+
+def test_worst_burn_rate_and_recent_signals_shapes(monkeypatch):
+    from rca import evidence
+    assert evidence.worst_burn_rate({"availability": {"1h": 1.4, "6h": 0.6}, "latency": {"1h": 2.1, "3d": 0.4}}) == {"1h": 2.1, "6h": 0.6, "3d": 0.4}
+    assert evidence.worst_burn_rate({"context": {}}) is None and evidence.worst_burn_rate({"availability": "x"}) is None
+    recheck_agents(monkeypatch, trace=("EV-12", "EV-01"), down=("metric",))
+    sig = asyncio.run(evidence.recent_signals(incident(metric_prediction()), 300, NOW))
+    assert sig == {"burn_rate": None, "trace_codes": ["EV-12", "EV-01"]}
+
+
+# ---- (11/30, #51 2번 b) 이어서 열린 장애가 앞 장애의 증거를 실제로 이어받는다 — 앞 장애 마지막 카드 기준 evidence_reuse_s ----
+def test_relinked_incident_rederives_network_delay_from_previous_cards(monkeypatch, capsys):
+    """route 지연: 앞 장애(network_delay 0.8)가 마지막 카드 뒤 600초에 닫히고 바로 새 장애가 열리면 앞 카드(EV-12 두 장 + EV-01)를 이어받아
+    규칙이 network_delay 를 다시 낸다 — 원인 이름을 복사하는 게 아니라 증거를 이어받고 판정은 규칙이. 11/29 는 "지금부터 600초" 라 전부 범위 밖이었다."""
+    from datetime import timedelta
+    from rca.incidents import IncidentStore
+    quiet_agents(monkeypatch)
+    store = IncidentStore()
+    template = route_incident(2)                                     # 카드 모양만 빌린다
+    first = None
+    for card in template.cards:
+        first, _ = store.attach_or_open(card, 2, NOW)
+    run(first)
+    assert first.cause == "network_delay" and first.status == "escalated" and first.inherited_evidence == []
+    first.close("escalated", first.note, NOW + timedelta(seconds=600))                  # 마지막 카드 뒤 escalated_close_s
+    ev01 = [{"id": "met-ev-r2", "ev_code": "EV-01", "detail": "p99 1.8s (평소 0.3s)", "data": {"metric": "p99_ms", "value": 1800, "baseline": 300}}]
+    env = parse_card(metric_prediction(msg_id="met-r2", service="ts-route-service", evidence=ev01))[0]
+    second, attached = store.attach_or_open(env, 2, NOW + timedelta(seconds=610), relink_s=600)
+    assert attached is False and second.previous_incident_id == first.incident_id
+    asyncio.run(pipeline.run(second, now=NOW + timedelta(seconds=610)))
+    assert second.cause == "network_delay" and second.confidence == 0.8 and second.status == "escalated"
+    assert [(e["source"], e["evidence_id"], e["ev_code"], e["from_incident"]) for e in second.inherited_evidence] == [
+        ("metric", "met-ev-r1", "EV-01", first.incident_id), ("trace", "tr-ev-r1", "EV-12", first.incident_id),
+        ("trace", "tr-ev-r2", "EV-12", first.incident_id)]
+    assert second.view()["inherited_evidence"] == second.inherited_evidence
+    assert {r["evidence_id"] for r in second.evidence_refs} >= {"met-ev-r2", "tr-ev-r1", "tr-ev-r2", "rca-ev13-ts-route-service"}
+    out = capsys.readouterr().out
+    assert f"{second.incident_id} 직전 장애 {first.incident_id} 카드 3장의 증거를 이어받는다 (앞 장애 마지막 카드 기준 600초 안): 3개 EV-01, EV-12" in out
 
 
 def test_cached_tool_response_keeps_cause_across_reruns(monkeypatch, capsys):

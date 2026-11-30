@@ -3,6 +3,11 @@
 approve_action(incident_id, action_id, decision, approver, note) — awaiting_approval 장애의 승인(approve)·거절(reject). 인자만, 봉투 아님.
 승인 모드는 policy.yaml approval.mode (환경변수 RCA_APPROVAL_MODE 우선): recommend(기본) 는 require_approval 후보를 추천(pending_approval
 kind "recommendation")으로만 남기고 auto 후보를 바로 실행 — 그 상태의 approve_action 은 거절. wait 는 첫 require_approval 에서 승인 대기.
+검증 카드(report_verification, 11/30 #51): 조치가 실제로 적용됐을 때(pipeline.action_executed — executed.ok True)만 outcome 으로 닫는다
+(+1 resolved · 0 escalated · −1 롤백/escalated, 보상·점수표·store_evaluation executed true). dry-run 까지만이면 outcome 과 무관하게
+escalated "dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 조치 A3 확인 필요" — 점수표 갱신 없음(reward None),
+store_evaluation 은 executed false (Knowledge #56 이 저장하지 않는다). 정정(revised) 카드도 같은 규칙.
+INC 번호는 data/incident_seq.json 에 남겨 재시작 뒤 이어 간다 (incidents.IncidentStore).
 
 실행: python -m rca.server
 바인드 주소: 환경변수 RCA_HOST(기본 127.0.0.1 — 공용 서버는 연구실 규칙대로 로컬만, 외부는 SSH 터널) · RCA_PORT(기본 8105).
@@ -32,14 +37,19 @@ NO_RERUN = {"awaiting_approval", "executing", "verifying"}   # 승인 대기·�
 REDIAGNOSE_STATUSES = {"diagnosing", "escalated"}
 CARD_REDIAGNOSE_GAP_S = 60
 APPROVAL_DECISIONS = {"approve": "executing", "reject": "planned"}   # approve_action decision → 응답에 돌려주는 바로 다음 status
-# 검증 카드 context.outcome → (상태, note). 세 경우 모두 closed_at 을 채운다 (SPEC 2절)
+# 검증 카드 context.outcome → (상태, note). 세 경우 모두 closed_at 을 채운다 (SPEC 2절) — 조치가 실제로 적용됐을 때(pipeline.action_executed)만.
 # −1 은 RCA_EXECUTE=1 이고 조치가 실제로 적용됐고 rollback_command 가 있으면 롤백을 돌린 뒤 rolled_back(실패하면 escalated "롤백 실패")
 OUTCOMES = {1: ("resolved", None),
             0: ("escalated", "조치 효과 없음 — 사람 확인"),
             -1: ("escalated", "악화 — 수동 롤백 필요")}
 ROLLING_BACK_NOTE = "악화 — 롤백 실행 중"
+# (11/30, #51) 실제 실행이 아닌 장애(dry-run 까지 · 가정값으로 안 돌림 — executed.ok 가 True 가 아님)에 검증 카드가 오면 outcome 과 무관하게
+# escalated 로 닫는다 — 실제로 바뀐 것이 없으니 +1 이어도 resolved 가 아니다. outcome 은 참고로만(incident.outcome), 점수표 갱신 없음(reward None),
+# store_evaluation 은 executed false 로 보낸다 (Knowledge #56: 저장 안 하고 {accepted, stored: false, reason: action_not_executed}).
+NOT_EXECUTED_NOTE = "dry-run 까지만 — 실제 적용 안 됨{why}. 검증 결과({outcome:+d})는 참고. 조치 {action_id} 확인 필요"
 # 닫힌 장애에 context.revised: true 검증 카드(Metric 의 정정)가 오면: −1 은 실행됐으면 롤백 → rolled_back, 0 은 escalated 로 다시 닫고
-# store_evaluation 을 같은 incident_id 로 다시 보내 정정(Knowledge 가 upsert) + 점수표도 정정 reward 로 갱신. +1 은 기록만
+# store_evaluation 을 같은 incident_id 로 다시 보내 정정(Knowledge 가 upsert) + 점수표도 정정 reward 로 갱신. +1 은 기록만.
+# 실제 실행이 아닌 장애의 정정 카드는 outcome 과 무관하게 위 규칙 그대로(escalated, 점수표 없음, executed false 재전송) — note 앞에 "정정 — "
 REVISED = {0: ("escalated", "정정 — 조치 효과 없음"),
            -1: ("escalated", "정정 — 악화, 수동 롤백 필요")}
 
@@ -268,11 +278,17 @@ def _report_verification(card: dict) -> dict:
     inc.verifications.append(env)
     res = {"accepted": True, "msg_id": new_res_id(now), "reply_to": env.msg_id}
     say(f"{inc.incident_id} 검증 카드 수신 outcome={outcome:+d} revised={env.context.get('revised')} msg_id={env.msg_id}")
+    executed = pipeline.action_executed(inc)
     if not inc.is_open:
-        if env.context.get("revised") is True and outcome in REVISED:
-            res["note"] = _revise(inc, env, outcome, now)
+        if env.context.get("revised") is True and (not executed or outcome in REVISED):
+            res["note"] = _revise(inc, env, outcome, now, executed)
         else:                           # 타임아웃 등으로 이미 닫힌 뒤 늦게 온 카드, revised +1 — 기록만
             res["note"] = f"already_closed ({inc.status})"
+    elif not executed:                  # dry-run 까지만 — 실제로 바뀐 것이 없으니 outcome 과 무관하게 escalated (점수표·Knowledge 저장 없음)
+        inc.outcome = outcome
+        inc.close("escalated", _not_executed_note(inc, outcome), now)
+        say(f"{inc.incident_id} escalated (outcome {outcome:+d} 는 참고): {inc.note}")
+        _after_close(inc, env)
     elif outcome == -1 and _rollback_possible(inc):
         _start_rollback(inc, env, outcome)
     else:
@@ -285,11 +301,26 @@ def _report_verification(card: dict) -> dict:
     return res
 
 
-def _revise(inc: Incident, env: Envelope, outcome: int, now: datetime) -> str:
-    """닫힌 장애의 정정(revised: true, outcome −1·0). −1 이고 실행됐고 아직 안 되돌렸으면 롤백(→ rolled_back), 아니면 REVISED 표대로
-    escalated 로 다시 닫는다. 둘 다 뒤에서 점수표 정정 + store_evaluation 재전송(같은 incident_id). 응답 note 를 돌려준다."""
+def _not_executed_note(inc: Incident, outcome: int, revised: bool = False) -> str:
+    """실제 실행이 아닌 장애를 검증 카드로 닫을 때의 note — 조치 이름과 검증 값이 보이게. executed 에 reason 이 있으면(가정값) 같이."""
+    a = inc.actions[0] if inc.actions else {}
+    reason = (a.get("executed") or {}).get("reason")
+    note = NOT_EXECUTED_NOTE.format(why=f"({reason})" if reason else "", outcome=outcome, action_id=a.get("action_id") or "없음")
+    return f"정정 — {note}" if revised else note
+
+
+def _revise(inc: Incident, env: Envelope, outcome: int, now: datetime, executed: bool) -> str:
+    """닫힌 장애의 정정(revised: true). 실제 실행된 장애(outcome −1·0): −1 이고 아직 안 되돌렸으면 롤백(→ rolled_back), 아니면 REVISED 표대로
+    escalated 로 다시 닫는다. 실제 실행이 아닌 장애: outcome 과 무관하게 escalated(note "정정 — dry-run 까지만 …"), 점수표 없음.
+    둘 다 뒤에서 store_evaluation 재전송(같은 incident_id — 실행된 장애는 점수표 정정도). 응답 note 를 돌려준다."""
     before = inc.status
     say(f"{inc.incident_id} 정정 카드 (revised, outcome {inc.outcome} → {outcome:+d}, 상태 {before})")
+    if not executed:
+        inc.outcome = outcome
+        inc.close("escalated", _not_executed_note(inc, outcome, revised=True), now)
+        say(f"{inc.incident_id} escalated (정정 outcome {outcome:+d} 는 참고): {inc.note}")
+        _after_close(inc, env)
+        return f"revised ({before} → escalated)"
     if outcome == -1 and _rollback_possible(inc):
         _start_rollback(inc, env, outcome)
         return f"revised ({before} → rolling back)"
@@ -302,11 +333,11 @@ def _revise(inc: Incident, env: Envelope, outcome: int, now: datetime) -> str:
 
 
 def _rollback_possible(inc: Incident) -> bool:
-    """RCA_EXECUTE=1 + 조치가 실제로 적용됨(executed.ok True) + rollback_command 있음 + 아직 안 되돌림 + 이벤트 루프 안."""
+    """RCA_EXECUTE=1 + 조치가 실제로 적용됨(pipeline.action_executed) + rollback_command 있음 + 아직 안 되돌림 + 이벤트 루프 안."""
     if not pipeline.execute_enabled() or not inc.actions:
         return False
     a = inc.actions[0]
-    if not ((a.get("executed") or {}).get("ok") is True and a.get("rollback_command")) or a.get("rolled_back") is not None:
+    if not (pipeline.action_executed(inc) and a.get("rollback_command")) or a.get("rolled_back") is not None:
         return False
     try:
         asyncio.get_running_loop()
@@ -382,9 +413,9 @@ def _learn(inc: Incident, action_id: str | None, r: dict):
         say(f"{inc.incident_id} 점수표 갱신 실패 ({type(e).__name__}: {e})")
 
 
-def evaluation_payload(inc: Incident, ver: Envelope, reward_value: float | None = None) -> dict:
-    """knowledge.store_evaluation 인자 (SPEC 3절: Knowledge 필수 7 + RCA 추가 + symptom).
-    reward_value = 보상 공식 값(actions[].reward). None 이면 outcome 그대로."""
+def evaluation_payload(inc: Incident, ver: Envelope, reward_value: float | None, executed: bool) -> dict:
+    """knowledge.store_evaluation 인자 (SPEC 3절: Knowledge 필수 7 + RCA 추가 + symptom + executed).
+    reward_value = 보상 공식 값(actions[].reward) — 실제 실행이 아니면 None 그대로 (점수표에 안 들어간 값). executed = pipeline.action_executed."""
     ctx = ver.context
     action = inc.actions[0] if inc.actions else {}
     action_id = ctx.get("action_id") or action.get("action_id")
@@ -396,10 +427,11 @@ def evaluation_payload(inc: Incident, ver: Envelope, reward_value: float | None 
         "incident_id": inc.incident_id, "service": inc.service, "status": inc.status,
         "opened_at": iso(inc.opened_at), "resolved_at": iso(inc.closed_at) if inc.closed_at else None,
         "cause": inc.cause, "action_id": action_id, "outcome": inc.outcome,
+        "executed": executed,                                          # (11/30) Knowledge #56: true 일 때만 validated 사례로 저장
         "confidence": inc.confidence, "recovery_s": recovery_s,
         "refuted_causes": [r.get("cause") for r in inc.refuted_causes if isinstance(r, dict)],
         "actions": [{"action_id": action_id, "t0": t0, "outcome": inc.outcome,
-                     "reward": inc.outcome if reward_value is None else reward_value,      # 보상 공식 값 (SPEC 9절)
+                     "reward": reward_value,                           # 보상 공식 값 (SPEC 9절). 실제 실행이 아니면 null
                      "side_effect": ctx.get("side_effect")}],           # side_effect 는 검증 카드 값 그대로 (목록이든 null 이든)
         "evidence_refs": inc.evidence_refs,
         "version": None, "ground_truth_cause": None,                   # 둘 다 1차엔 모름 (사람 라벨은 이후)
@@ -408,16 +440,25 @@ def evaluation_payload(inc: Incident, ver: Envelope, reward_value: float | None 
 
 
 async def _finish(inc: Incident, ver: Envelope):
-    r = _reward(inc, ver)
-    payload = evaluation_payload(inc, ver, r["reward"])
-    _learn(inc, payload["action_id"], r)
-    say(f"{inc.incident_id} store_evaluation 보냄 status={inc.status} reward={r['reward']}")
+    executed = pipeline.action_executed(inc)
+    if executed:
+        r = _reward(inc, ver)
+        payload = evaluation_payload(inc, ver, r["reward"], True)
+        _learn(inc, payload["action_id"], r)
+    else:                               # 실제로 바뀐 것이 없다 — 보상·점수표 없음 (score_history 에도 안 씀), reward None
+        if inc.actions:
+            inc.actions[0]["reward"] = None
+        payload = evaluation_payload(inc, ver, None, False)
+        say(f"{inc.incident_id} 점수표 갱신 안 함 — 실제 실행 아님 (outcome {inc.outcome:+d} 는 참고)")
+    say(f"{inc.incident_id} store_evaluation 보냄 status={inc.status} executed={str(executed).lower()} reward={payload['actions'][0]['reward']}")
     res = await clients.acall("knowledge", "store_evaluation", **payload)
     inc.evaluation = res if isinstance(res, dict) else None
     if inc.evaluation is None:
         say(f"{inc.incident_id} knowledge.store_evaluation 확인 불가 — 장애는 {inc.status} 로 닫힌 채로")
     else:
-        say(f"{inc.incident_id} store_evaluation → {res}")
+        stored = res.get("stored", res.get("knowledge_id") is not None)     # #56 전 Knowledge(mock)는 stored 칸이 없다 — knowledge_id 로
+        why = f" ({res.get('reason')})" if not stored and res.get("reason") else ""
+        say(f"{inc.incident_id} store_evaluation → {res} · Knowledge 저장 {'됨' if stored else '안 됨'}{why}")
     await pipeline.write_report(inc)    # LLM 보고서 (키 있을 때만, explain 을 기다린 뒤). get_incident 의 report 로만 — payload 엔 안 넣는다
 
 

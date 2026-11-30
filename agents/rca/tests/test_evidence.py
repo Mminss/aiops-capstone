@@ -259,23 +259,32 @@ def test_collect_reads_reuse_s_from_policy_by_default(monkeypatch, capsys):
     assert "EV-12" in again.codes() and "trace" not in again.silent_agents
 
 
-# ---- (11/29) 직전 장애(previous_incident_id)의 카드 증거를 이어받는다 — 받은 시각이 evidence_reuse_s 안인 것만 ----
-def test_previous_incident_cards_within_reuse_s_are_included(monkeypatch, capsys):
+# ---- (11/29 → 11/30) 직전 장애(previous_incident_id)의 카드 증거를 이어받는다 — 앞 장애의 "마지막 카드" 에서 evidence_reuse_s 안에 받은 것 ----
+def test_previous_incident_cards_within_reuse_s_of_its_last_card_are_included(monkeypatch, capsys):
+    """(11/30, #51) 기준이 "지금부터 600초" 였을 때는 escalated_close_s(600) 뒤에 닫힌 앞 장애의 카드가 전부 범위 밖이었다.
+    이제 앞 장애의 마지막 카드(last_card_at) 기준이라 닫힌 뒤 relink_s 안에 열린 새 장애가 그 카드를 이어받는다. 더 오래된 카드는 그대로 안 본다."""
     fake_agents(monkeypatch, down=("metric", "log", "trace", "knowledge"))
     store = IncidentStore()
     first, _ = store.attach_or_open(parse_card(route_trace("tr-1", ("tr-ev-a", "ts-gateway-service", "ts-route-service")))[0], 2, NOW)
     store.attach_or_open(parse_card(route_trace("tr-2", ("tr-ev-b", "ts-basic-service", "ts-route-service")))[0], 2,
-                         NOW + timedelta(seconds=300))
-    first.close("escalated", "원인 없음 (신뢰도 부족)", NOW + timedelta(seconds=650))
+                         NOW + timedelta(seconds=700))                                       # 마지막 카드 = NOW+700
+    first.close("escalated", "원인 없음 (신뢰도 부족)", NOW + timedelta(seconds=1300))     # 마지막 카드 뒤 600초에 닫힘
     second, attached = store.attach_or_open(parse_card(log_detection(msg_id="log-2", service="ts-route-service"))[0], 2,
-                                            NOW + timedelta(seconds=700), relink_s=600)
+                                            NOW + timedelta(seconds=1310), relink_s=600)
     assert attached is False and second.previous_incident_id == first.incident_id and second.previous is first
-    es = asyncio.run(evidence.collect(second, now=NOW + timedelta(seconds=700), reuse_s=600))
-    assert [i.id for i in es.by_code("EV-12")] == ["tr-ev-b"]            # tr-1 은 700초 전(> 600) 이라 안 들어온다
+    es = asyncio.run(evidence.collect(second, now=NOW + timedelta(seconds=1310), reuse_s=600))
+    assert [i.id for i in es.by_code("EV-12")] == ["tr-ev-b"]            # tr-1 은 앞 장애 마지막 카드보다 700초 전(> 600) 이라 안 들어온다
     assert "EV-10" in es.codes() and es.by_code("EV-13") == []
-    assert f"직전 장애 {first.incident_id} 카드 1장의 증거를 함께 본다" in capsys.readouterr().out
-    later = asyncio.run(evidence.collect(second, now=NOW + timedelta(seconds=950), reuse_s=600))     # tr-2 도 650초 전 → 없음
-    assert later.by_code("EV-12") == []
+    assert second.inherited_evidence == [{"source": "trace", "evidence_id": "tr-ev-b", "ev_code": "EV-12", "msg_id": "tr-2",
+                                          "from_incident": first.incident_id}]
+    assert second.view()["inherited_evidence"] == second.inherited_evidence
+    out = capsys.readouterr().out
+    assert f"직전 장애 {first.incident_id} 카드 1장의 증거를 이어받는다 (앞 장애 마지막 카드 기준 600초 안): 1개 EV-12" in out
+    later = asyncio.run(evidence.collect(second, now=NOW + timedelta(seconds=1900), reuse_s=600))    # 지금 시각과 무관 — 재진단에서도 유지
+    assert [i.id for i in later.by_code("EV-12")] == ["tr-ev-b"]
+    second.cards.append(parse_card(route_trace("tr-3", ("tr-ev-b", "ts-basic-service", "ts-route-service")))[0])   # 같은 증거 id 가 새 카드에도
+    again = asyncio.run(evidence.collect(second, now=NOW + timedelta(seconds=1900), reuse_s=600))
+    assert len(again.by_code("EV-12")) == 1 and second.inherited_evidence == []                     # 한 번만 세고, 이어받은 것으로 안 센다
 
 
 def test_no_previous_incident_or_reuse_off_adds_nothing(monkeypatch, capsys):

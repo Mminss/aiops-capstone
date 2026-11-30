@@ -414,14 +414,15 @@ def test_report_after_close_goes_to_get_incident_only(monkeypatch, capsys):
 
     res, ver_res, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
-    assert ver_res["accepted"] is True and inc["status"] == "resolved"
+    # (11/30) kubectl 없음 → dry-run 까지 → 검증 +1 이어도 resolved 가 아니라 escalated(참고) — 보고서는 그래도 닫힌 뒤 쓴다
+    assert ver_res["accepted"] is True and inc["status"] == "escalated" and inc["note"].startswith("dry-run 까지만")
     assert inc["report"] == REPORT and inc["llm"]["cause_reason"] == EXPLAIN["cause_reason"]
     assert inc["evaluation"] == {"accepted": True, "knowledge_id": "KN-0032"}
     se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
-    assert len(se) == 1 and "report" not in se[0] and "llm" not in se[0]
+    assert len(se) == 1 and "report" not in se[0] and "llm" not in se[0] and se[0]["executed"] is False
     assert fake.features().count("report") == 1
     _, body = fake.requests[-1]
-    assert '"status": "resolved"' in body["messages"][0]["content"]      # 닫힌 뒤의 incident_view
+    assert '"status": "escalated"' in body["messages"][0]["content"]      # 닫힌 뒤의 incident_view
     assert "LLM 보고서 붙임" in capsys.readouterr().out
 
 
@@ -433,7 +434,7 @@ def test_provider_none_never_calls_transport(monkeypatch, capsys):
 
     res, ver_res, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
-    assert inc["status"] == "resolved" and inc["llm"] is None and inc["report"] is None
+    assert inc["status"] == "escalated" and inc["closed_at"] and inc["llm"] is None and inc["report"] is None   # dry-run → escalated(참고)
     assert hits == [] and pipeline._bg == set()
     assert "llm" not in capsys.readouterr().out.lower()
 
@@ -477,6 +478,9 @@ def test_prompts_explain_how_to_read_fields():
         assert "dry_run.ok" in t and "gate_decisions[].result" in t and "(가정값)" in t, name
         for status in ("verifying", "resolved", "escalated", "rolled_back", "expired"):
             assert status in t, (name, status)
+        # (11/30) dry-run 까지만인 장애의 검증 결과는 참고값 — "해결됐다" 금지 · reward null · evaluation.stored false · 이어받은 증거
+        assert '"dry-run 까지만 — …"' in t and "참고값" in t and "actions[].reward 는 null" in t and "evaluation.stored" in t, name
+        assert "inherited_evidence" in t, name
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openai"])
@@ -513,7 +517,7 @@ def test_report_waits_for_slow_explain(monkeypatch, capsys):
 
     res, ver_res, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
-    assert ver_res["accepted"] is True and inc["status"] == "resolved"
+    assert ver_res["accepted"] is True and inc["status"] == "escalated" and inc["closed_at"]     # dry-run → escalated(참고)
     assert fake.features() == ["explain", "report"]
     assert fake.at[1] - fake.at[0] >= 2.9                                  # report 요청은 explain 응답(3초) 뒤
     _, report_body = fake.requests[1]

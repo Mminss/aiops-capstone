@@ -17,7 +17,10 @@
       대본은 pending_approval 을 찍고 approve_action 을 부른다 — --approve 면 approve(A11 실행 경로), 아니면 reject(다음 후보 A3 auto).
       (사람이 직접 답하려면 python tests/approve.py INC-… A11 approve|reject)
 끝에 cause == memory_leak, actions[0] ∈ {A3, A11}, status 가 기대값, store_evaluation 응답(evaluation) 있음이면 종료 코드 0.
-기대 status: outcome +1 → resolved · 0 → escalated · −1 → RCA_EXECUTE=1 이고 실제 적용됐으면 rolled_back, 아니면 escalated.
+기대 status (11/30, #51): 조치가 **실제로 적용됐을 때**(actions[0].executed.ok true — pipeline.executed_ok) outcome +1 → resolved · 0 → escalated ·
+      −1 → rollback_command 있으면 rolled_back, 아니면 escalated. 실제 적용이 아니면(kubectl 없음 → dry-run 까지, CI scenario job 이 이 경우)
+      outcome 과 무관하게 escalated(note "dry-run 까지만 — … 검증 결과(+1)는 참고") — 점수표 갱신 없음, store_evaluation 은 executed false
+      (Knowledge #56 은 저장 안 하고 {accepted: true, stored: false, reason: action_not_executed}, mock 은 그대로 {accepted, knowledge_id}).
 RCA_EXECUTE=1 이면 (kind 등 진짜 클러스터에서) 조치가 실제로 적용된다 — actions[0].executed 가 찍힌다.
 """
 import asyncio
@@ -36,11 +39,13 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")     # Windows 콘솔(
 from mcp import ClientSession                                   # noqa: E402
 from mcp.client.streamable_http import streamablehttp_client    # noqa: E402
 
+from rca.pipeline import executed_ok                           # noqa: E402  "실제 실행" 판정은 서버와 같은 함수
 from tests.cards import log_prediction, metric_prediction      # noqa: E402
 
 FINAL = {"verifying", "escalated", "resolved", "rolled_back"}
 SETTLED = FINAL | {"awaiting_approval"}                                  # 파이프라인이 멈추는 자리 (승인 대기 포함)
-EXPECTED_STATUS = {1: "resolved", 0: "escalated", -1: "escalated"}      # −1 은 실제 적용됐으면 rolled_back (main 에서 바꿈)
+EXPECTED_STATUS = {1: "resolved", 0: "escalated", -1: "escalated"}      # 실제 적용됐을 때. −1 은 rollback_command 있으면 rolled_back (main 에서 바꿈)
+NOT_EXECUTED_STATUS = "escalated"                                       # dry-run 까지면 outcome 과 무관 (11/30)
 WAIT_S = 60
 CLOSE_WAIT_S = 15       # 검증 카드 뒤 store_evaluation 까지 (5초 타임아웃 × 재시도 1회 + 여유)
 
@@ -144,7 +149,9 @@ async def main(rca, outcome=1, approve=False):
     expected = EXPECTED_STATUS[outcome]
     if inc["actions"]:
         a = inc["actions"][0]
-        if outcome == -1 and (a.get("executed") or {}).get("ok") is True and a.get("rollback_command"):
+        if not executed_ok(a):                                   # dry-run 까지 → 검증 결과는 참고, escalated
+            expected = NOT_EXECUTED_STATUS
+        elif outcome == -1 and a.get("rollback_command"):
             expected = "rolled_back"
         ver = metric_prediction(msg_id=f"met-ver-{tag}", type="verification", incident_id=inc_id,
                                 probability=None, horizon_min=None, burn_rate=None, evidence=[],
@@ -177,6 +184,8 @@ async def main(rca, outcome=1, approve=False):
             how = f"RCA_EXECUTE=1 — 적용 안 됨({ex.get('reason') or ex.get('output')})"      # 가정값 있음 등
         else:
             how = f"RCA_EXECUTE=1 — 적용됨 ok={ex['ok']}"
+        if not executed_ok(inc["actions"][0]):
+            how += " → 검증 결과는 참고만, 점수표 갱신 없음, Knowledge 저장 없음(executed false)"
         print(f"   execute = {how}")
     print(f"   gate    = " + ", ".join(f"{d['action_id']}→{d['result']}" for d in inc["gate_decisions"]))
     p = inc.get("pending_approval") or {}
