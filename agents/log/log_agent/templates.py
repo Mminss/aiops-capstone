@@ -37,14 +37,14 @@ _EXC_TAIL = re.compile(r"^\s*(?:Caused by:|Suppressed:)|^\s*[\w$]+(?:\.[\w$]+)+(
 
 
 def drop_noise(lines: list) -> list:
-    """(시각, 줄) 목록에서 OTel 에이전트 줄 · 그 뒤에 이어진 예외 줄 · 스택 프레임을 뺀다.
+    """(시각, 줄) 목록에서 빈 줄 · OTel 에이전트 줄 · 그 뒤에 이어진 예외 줄 · 스택 프레임을 뺀다.
     예외 이어지는 줄(예외 이름 · Caused by)은 예외를 가질 수 있는 마지막 머리 줄(OTel 줄 또는 WARN 이상 줄)이 OTel 일 때만 뺀다
     — 앱 예외의 원인 줄은 남긴다. 사이에 끼는 INFO·DEBUG 줄(다른 스레드)은 상태를 바꾸지 않는다.
     ponytail: 예외 주인을 마지막 WARN 이상 머리 줄로 짐작. 파드 여러 개의 예외가 같은 순간에 섞이면 몇 줄 틀릴 수 있음."""
     out, in_otel = [], False
     for item in lines:
         line = item[1]
-        if _FRAME.match(line):
+        if not line.strip() or _FRAME.match(line):   # 빈 줄: 11/29 INC-004 증거에 T0021 "" 4회로 들어감 (#54)
             continue
         if _EXC_TAIL.match(line):
             if not in_otel:

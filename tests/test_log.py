@@ -327,6 +327,12 @@ def test_drop_noise_removes_otel_block_and_stack_frames_but_keeps_app_exception(
     assert kept == [APP_ERR[0], APP_ERR[1], APP_ERR[3]]     # OTel 5줄 · 앱 스택 프레임 1줄 빠짐, 앱 예외 원인 줄은 남음
 
 
+def test_drop_noise_removes_blank_lines():
+    """11/29 INC-004: OOM 재시작 뒤 빈 줄이 템플릿 "" 으로 세져 증거에 들어감 (#54)."""
+    lines = [(T0, ""), (T0, "   "), (T0, "\t"), (T0, APP_ERR[0])]
+    assert [line for _, line in drop_noise(lines)] == [APP_ERR[0]]
+
+
 async def test_otel_timeout_is_not_evidence(source, rca, clock):
     for m in range(10):
         for i, line in enumerate(OTEL_BLOCK):

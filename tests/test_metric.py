@@ -6,7 +6,7 @@ import pytest
 
 from aiops_common.envelope import IdGen, to_iso
 from aiops_common.policy import Policy
-from metric_agent.agent import FixedPredictor, MetricAgent
+from metric_agent.agent import FixedPredictor, MetricAgent, Prediction, recovering
 from metric_agent.server import build_server
 from metric_agent.source import FakeMetricSource
 from mcp.shared.memory import create_connected_server_and_client_session as Client
@@ -153,6 +153,33 @@ async def test_verification_revised_when_relapse(agent, source):
     source.inject(SVC, "latency_spike", T0 + timedelta(seconds=100))  # 60초엔 성공, 120초에 다시 나빠짐
     cards = await agent.verify("INC-20261109-001", SVC, "A7", "deployment/x", {}, to_iso(T0), [SVC, "ts-order-mysql"], 2)
     assert [(c["context"]["outcome"], c["context"]["revised"]) for c in cards] == [(1, False), (-1, True)]
+
+
+class MemRisk:
+    """mem_mib 예측 확률을 시각에 따라 돌려주는 가짜 모델."""
+    def __init__(self, prob_at):
+        self.prob_at = prob_at
+
+    async def predict(self, service, at):
+        return [Prediction(15, self.prob_at(at), "test", "mem_mib")]
+
+
+@pytest.mark.parametrize("prob_after, outcome, decided_at", [(1.0, 0, 120), (0.1, 1, 60)])
+async def test_verification_after_prediction_uses_forecast_not_slo(agent, prob_after, outcome, decided_at):
+    """11/29 INC-001: 예측으로 연 장애는 조치 전에도 에러율·p99 정상 → dry-run 인데 10초 만에 +1.
+    예측 카드를 보낸 지표의 확률이 하한 아래로 내려가야 +1, 그대로면 120초에 0 (조치 효과 없음)."""
+    agent.predictor = MemRisk(lambda at: 1.0 if at < T0 else prob_after)
+    agent._last_pred[(SVC, "mem_mib")] = (T0 - timedelta(minutes=1), 1.0)
+    cards = await agent.verify("INC-20261129-001", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 1)
+    ctx = cards[-1]["context"]
+    assert (ctx["outcome"], ctx["decided_at_s"], ctx["method"]) == (outcome, decided_at, "forecast")
+
+
+def test_recovering_ignores_small_wobble_far_below_threshold():
+    """11/29 route: 장애(p99 900ms) 뒤 평소값 45→55ms 흔들림(10% 넘음)에 회복 판정이 꺼져 INC-009 가 열림."""
+    after_fault = [900.0] * 5 + [45.0] * 15 + [55.0] * 10
+    assert recovering(after_fault, 500)
+    assert not recovering([900.0] * 5 + [45.0] * 15 + [300.0] * 10, 500)   # 기준 절반 넘게 다시 오르면 회복 아님
 
 
 async def test_policy_reload(tmp_path, source, rca):
