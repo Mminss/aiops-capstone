@@ -50,6 +50,7 @@ def test_store_evaluation_inserts_then_updates_same_incident(agent, store):
         "incident_id": "INC-20261113-001", "service": "ts-order-service",
         "opened_at": "2026-11-13T01:00:00.000Z", "resolved_at": "2026-11-13T01:02:00.000Z",
         "cause": "memory_leak", "action_id": "A3", "outcome": 1, "confidence": 0.9,
+        "executed": True,
         "recovery_s": 120, "evidence_refs": [
             {"source": "log", "evidence_id": "log-ev-7", "usage": "selected", "template_id": "T0311"}
         ],
@@ -66,13 +67,14 @@ def test_store_evaluation_inserts_then_updates_same_incident(agent, store):
 
 
 @pytest.mark.parametrize("change", [
-    {"incident_id": "INC-1"}, {"cause": "unknown"}, {"outcome": 2},
+    {"incident_id": "INC-1"}, {"cause": "unknown"}, {"outcome": 2}, {"executed": "yes"},
 ])
 def test_store_evaluation_rejects_invalid_values(agent, change):
     payload = {
         "incident_id": "INC-20261113-001", "service": "ts-order-service",
         "opened_at": "2026-11-13T01:00:00.000Z", "resolved_at": "2026-11-13T01:02:00.000Z",
         "cause": "memory_leak", "action_id": "A3", "outcome": 1,
+        "executed": True,
     }
     with pytest.raises(ValueError):
         agent.store_evaluation({**payload, **change})
@@ -130,6 +132,7 @@ async def test_mcp_contract(agent):
             "incident_id": "INC-20261113-001", "service": "ts-order-service",
             "opened_at": "2026-11-13T01:00:00.000Z", "resolved_at": "2026-11-13T01:02:00.000Z",
             "cause": "memory_leak", "action_id": "A3", "outcome": 1,
+            "executed": True,
         })
         assert not saved.isError and '"accepted":true' in saved.content[0].text.replace(" ", "")
 
@@ -147,11 +150,13 @@ async def test_each_request_logs_received_and_sent_times(agent, caplog):
             "incident_id": "INC-20261113-001", "service": "ts-order-service",
             "opened_at": "2026-11-13T01:00:00.000Z", "resolved_at": "2026-11-13T01:02:00.000Z",
             "cause": "memory_leak", "action_id": "A3", "outcome": 1, "msg_id": "rca-req-10",
+            "executed": True,
         })
         await client.call_tool("store_evaluation", {
             "incident_id": "INC-20261113-001", "service": "ts-order-service",
             "opened_at": "2026-11-13T01:00:00.000Z", "resolved_at": "2026-11-13T01:02:00.000Z",
             "cause": "oom", "action_id": "A3", "outcome": 1, "msg_id": "rca-req-11",
+            "executed": True,
         })
     search, store, rejected = [r for r in caplog.records if r.name == "knowledge.server"]
     text = search.getMessage()
@@ -165,6 +170,7 @@ BASE = {
     "incident_id": "INC-20261116-001", "service": "ts-order-service",
     "opened_at": "2026-11-16T01:00:00.000Z", "resolved_at": "2026-11-16T01:02:00.000Z",
     "cause": "connection_pool_exhaustion", "action_id": "A1", "outcome": 1, "confidence": 0.9,
+    "executed": True,
 }
 
 
@@ -273,6 +279,34 @@ async def test_store_evaluation_answers_first_then_collects_in_background(agent,
         assert not saved.isError and '"accepted":true' in saved.content[0].text.replace(" ", "")
         await collector.wait()
     assert len(store.observations(CLOSED["incident_id"])) == 4
+
+
+@pytest.mark.parametrize("executed", [False, None])
+async def test_unexecuted_action_is_not_stored_or_collected(agent, store, executed):
+    peers = FakePeers()
+    collector = Collector(store, peers)
+    request = {**CLOSED, "incident_id": "INC-20261117-002", "executed": executed}
+    async with Client(build_server(agent, collector)) as client:
+        response = await client.call_tool("store_evaluation", request)
+        await collector.wait()
+    body = json.loads(response.content[0].text)
+    assert body == {
+        "accepted": True, "stored": False, "reason": "action_not_executed",
+        "incident_id": request["incident_id"], "reply_to": None,
+    }
+    with store.sessions() as session:
+        assert session.get(Incident, request["incident_id"]) is None
+    assert peers.calls == []
+
+
+async def test_missing_executed_is_not_stored(agent, store):
+    request = {key: value for key, value in CLOSED.items() if key != "executed"}
+    async with Client(build_server(agent)) as client:
+        response = await client.call_tool("store_evaluation", request)
+    body = json.loads(response.content[0].text)
+    assert body["accepted"] is True and body["stored"] is False
+    with store.sessions() as session:
+        assert session.get(Incident, request["incident_id"]) is None
 
 
 async def test_mcp_peers_gives_none_when_agent_is_down():
