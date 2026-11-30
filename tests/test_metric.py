@@ -284,16 +284,16 @@ async def test_mem_prediction_carries_ev17_and_early_ev05(source, rca, clock):
     assert [e["ev_code"] for e in flat["evidence"]] == ["EV-17"]
 
 
-async def test_prediction_card_quiet_10_min_unless_prob_rises(source, rca, clock, rca_transport):
+async def test_prediction_card_quiet_5_min_unless_prob_rises(source, rca, clock, rca_transport):
     pred = MemPredictor(0.7)
     agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=pred)
     assert len(await agent.predict(SVC)) == 1
-    clock.now += timedelta(minutes=5)
-    assert await agent.predict(SVC) == []          # 10분 안, 같은 확률 → 안 보냄
+    clock.now += timedelta(minutes=4)
+    assert await agent.predict(SVC) == []          # 5분 안, 같은 확률 → 안 보냄
     pred.prob = 0.85
     assert len(await agent.predict(SVC)) == 1      # 0.1 넘게 오름 → 보냄
-    clock.now += timedelta(minutes=11)
-    assert len(await agent.predict(SVC)) == 1      # 10분 지나면 다시
+    clock.now += timedelta(minutes=6)
+    assert len(await agent.predict(SVC)) == 1      # 5분 지나면 다시 — RCA escalated_close_s(600초) 안에 다음 카드
     assert len(rca_transport.cards()) == 3
 
 

@@ -63,6 +63,19 @@ async def test_detection_on_3x_spike_sent_once(agent, source, clock, rca_transpo
     assert len(rca_transport.cards()) == 1
 
 
+async def test_detect_logs_its_decision_every_run(agent, source, clock, caplog):
+    """11/29: Log 카드가 0장이었는데 기준 미달인지 알 수 없었다 → 탐지마다 서비스별 한 줄 (카드를 안 보내도)."""
+    import logging
+    caplog.set_level(logging.INFO, logger="log_agent.agent")
+    fill(source, T0 - timedelta(minutes=10), 10, DB_ERR, 4)
+    await agent.detect(SVC)                                             # 3배 넘음 → 카드
+    clock.now += timedelta(minutes=1)
+    await agent.detect(SVC)                                             # 아직 높지만 이미 보냄 → 카드 없음, 줄은 남음
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"탐지 {SVC}")]
+    assert len(lines) == 2 and "새로 넘음 1" in lines[0] and "새로 넘음 0" in lines[1]
+    assert all("Failed to connect to db" in x for x in lines)
+
+
 async def test_new_fatal_template_triggers(agent, source):
     fill(source, T0 - timedelta(minutes=3), 3, OOM, 3)
     card = await agent.detect(SVC)
@@ -81,12 +94,12 @@ async def test_prediction_fixed_probability(agent, source, clock, rca_transport)
     card = await agent.predict(SVC)
     assert (card["horizon_min"], card["probability"]) == (15, 0.82)
     assert card["evidence"] and card["evidence"][0]["data"]["template_id"]
-    clock.now += timedelta(minutes=5)
-    assert await agent.predict(SVC) is None  # 10분 안 같은 확률이면 안 보냄
+    clock.now += timedelta(minutes=4)
+    assert await agent.predict(SVC) is None  # 5분 안 같은 확률이면 안 보냄
     agent.predictor.table[SVC] = (15, 0.95)
     assert (await agent.predict(SVC))["probability"] == 0.95  # 0.1 넘게 오르면 보냄
-    clock.now += timedelta(minutes=11)
-    assert await agent.predict(SVC)  # 10분 지나면 다시
+    clock.now += timedelta(minutes=6)
+    assert await agent.predict(SVC)  # 5분 지나면 다시
 
 
 async def test_get_evidence_and_templates(agent, source):
