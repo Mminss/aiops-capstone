@@ -25,9 +25,12 @@ p99_ms: >-
 
 cpu_cores: sum(rate(container_cpu_usage_seconds_total{namespace="train-ticket",pod=~"$service-.*",container!="",container!="POD"}[$window]))
 
-mem_mib: sum(container_memory_working_set_bytes{namespace="train-ticket",pod=~"$service-.*",container!="",container!="POD"}) / 1048576
+# 파드별로 더한 뒤 가장 큰 파드 값. OOM 은 파드(컨테이너)마다 나고, 서비스 전체를 더하면 롤아웃 중 옛·새 파드가 겹쳐 부풀려진다
+# (12/01 order: A3 롤아웃 중 파드 3개 합 2189MiB 인데 그때 파드 하나는 800MiB 아래 → INC-002·003).
+# ponytail: 겹치는 동안 사용량과 limit 이 서로 다른 파드 것일 수 있음(옛 파드 위험을 낮게 봄). 문제가 되면 파드별 사용률의 최댓값으로
+mem_mib: max(sum by (pod) (container_memory_working_set_bytes{namespace="train-ticket",pod=~"$service-.*",container!="",container!="POD"})) / 1048576
 
 restarts: sum(increase(kube_pod_container_status_restarts_total{namespace="train-ticket",pod=~"$service-.*"}[$window]))  # kube-state-metrics
 
-# 메모리 limit 합 (mem_mib 와 같은 범위로 합산). 예측 기준 = 0.9 × 이 값. A3 로 limit 을 올리면 기준도 따라 올라 검증이 맞게 나온다
-mem_limit_mib: sum(kube_pod_container_resource_limits{namespace="train-ticket",pod=~"$service-.*",resource="memory",container!=""}) / 1048576  # kube-state-metrics
+# 메모리 limit (mem_mib 와 같은 방식: 파드별 합의 최댓값). 예측 기준 = 0.9 × 이 값. A3 로 limit 을 올리면 기준도 따라 올라 검증이 맞게 나온다
+mem_limit_mib: max(sum by (pod) (kube_pod_container_resource_limits{namespace="train-ticket",pod=~"$service-.*",resource="memory",container!=""})) / 1048576  # kube-state-metrics
