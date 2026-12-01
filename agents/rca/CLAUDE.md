@@ -27,19 +27,23 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
   clients.py     다른 에이전트 도구를 부르는 쪽. 주소는 환경변수(METRIC_MCP_URL …, .env.example), 기본 localhost
   adapters.py    다른 에이전트 응답 읽기 (extra="ignore"). evidence_data()로 data/case/Log 최상위 키 통일
   evidence.py    증거 모으기: 카드 evidence + 도구 6개 (get_burn_rate → log.get_evidence → log.get_k8s_reasons → trace → get_series → search_cases)
-                 직전 장애 카드는 앞 장애 마지막 카드부터 evidence_reuse_s 안인 것을 이어받아 incident.inherited_evidence 에 · recent_signals(escalated 닫기 전 확인 재료)
+                 직전 장애 카드는 앞 장애 마지막 카드부터 evidence_reuse_s 안인 것을 이어받아 incident.inherited_evidence 에 · recent_signals(escalated 닫기 전 확인 재료 — get_series 중앙값·점 수, get_baseline p50, trace 코드)
   cause.py       원인 규칙 필터 — rules/cause_rules.yaml 만 읽는다
   planner.py     조치 후보 순서 — 점수표(원인 9 × 단계 5) data/scoreboard.json, 카탈로그 levels·implemented_first 로 제외
   gate.py        안전 게이트 5단계 (단계 → 영향 대체 규칙 → dry-run → 반복 제한 → 정책). data/gate_decisions.jsonl
                  게이트 2 가 보는 값은 조치별 카탈로그 impact_check (기본 replicas·cpu_ratio, A3 는 [replicas] — reason "cpu_ratio 조건 제외", 안 보는 값은 None 이어도 보류 안 함)
   actuator.py    deployment_snapshot (kubectl get -o json 한 번 → replicas·cpu_limit_cores·memory_limit, 못 읽으면 None → 가정값)
                  dry_run (카탈로그 dry_run 템플릿 또는 execute + --dry-run=server, 없으면 ok None) · execute · rollback (RCA_EXECUTE=1 아니면 거부)
-                 모든 kubectl 명령에 -n $RCA_NAMESPACE(기본 default). 명령은 shlex 로 쪼개 리스트로 subprocess 에
-  pipeline.py    collect → infer → plan → gate → dry-run → (RCA_EXECUTE=1 + dry-run ok True 면 execute) → metric.start_verification, incident 에 기록
+                 모든 kubectl 명령에 -n $RCA_NAMESPACE(기본 default) + RCA_KUBE_CONTEXT 가 있으면 --context (12/01 #59). RCA_EXECUTE=1 인데 컨텍스트 없으면 execute·rollback 거부({ok None, reason})
+                 rollout_status(name, timeout_s) = kubectl rollout status --timeout (#62) · settings_line() = 서버 시작 로그 한 줄. 명령은 shlex 로 쪼개 리스트로 subprocess 에
+  pipeline.py    collect → infer → plan → gate → dry-run → (RCA_EXECUTE=1 + RCA_KUBE_CONTEXT + dry-run ok True 면 execute) → (카탈로그 rollout_wait 면 rollout status 완료 대기,
+                 policy rollout_timeout_s — t0 = 완료 시각, action_started_at = 실행 직전, 못 끝나면 escalated "롤아웃 미완료" 검증 안 함) → metric.start_verification(t0, action_started_at), incident 에 기록
                  검증 outcome −1 이면 server 가 actions[0].rollback_command 를 돌려 rolled_back (SPEC 8절)
                  타이머: escalated 닫기(마지막 카드 + escalated_close_s) · L1 diagnosing 만료(opened_at + diagnosing_close_s → expired) · 검증 대기 · 승인 대기
-                 escalated 닫기 전 still_abnormal: 최근 escalated_recheck_window_s 를 metric.get_burn_rate(1h·6h 만 — 3d 제외, RECHECK_BURN_WINDOWS)·trace.get_evidence 로 보고 아직 이상이면 "닫기 보류" + close_s 뒤 다시,
-                 둘 다 확인 불가면 닫음, 열린 뒤 escalated_max_open_s 넘으면 확인 없이 닫음. executed_ok/action_executed = "실제 실행" 판정 한 곳
+                 escalated 닫기 전 still_abnormal: 최근 escalated_recheck_window_s 를 trace.get_evidence 와 metric.get_series(p99_ms·error_rate 의 null 아닌 점 중앙값, 점 min_points 이상) vs
+                 metric.get_baseline(at=opened_at) p50 (policy escalated_recheck ratio·min_abs·min_points — burn rate 는 누적이라 안 쓰고 마지막 한 점·p95 는 흔들려 중앙값끼리, 12/01 #61·#62 리뷰)
+                 로 보고 아직 이상이면 "닫기 보류" + close_s 뒤 다시, 둘 다 확인 불가면 닫음(baseline 없음·점 부족 → 그 지표 확인 불가), 열린 뒤 escalated_max_open_s 넘으면 확인 없이 닫음.
+                 executed_ok/action_executed = "실제 실행" 판정 한 곳
   llm.py         LLM 자리 (httpx 직접 호출, 새 라이브러리 없음). 환경변수 RCA_LLM_PROVIDER anthropic|openai|none(기본) · RCA_LLM_API_KEY · RCA_LLM_MODEL · RCA_LLM_TIMEOUT_S(30)
                  ask() 위에 pick_cause(규칙 동점 후보 안에서만, 밖이면 None) · explain(원인·조치 설명, pipeline._explain_later 가 create_task 로 뒤에서, task 는 incident.llm_task — 게이트 뒤와 원인 있는 escalated(_escalate_to_human)) · report(닫힌 뒤 markdown, get_incident.report 만)
                  report 는 pipeline.write_report 가 쓴다 — explain 을 최대 REPORT_WAIT_EXPLAIN_S=20초 기다린 뒤. server._finish(검증 카드)와 _escalated_close(cause 있을 때)가 부른다. cause None escalated·expired 는 LLM 호출 없음
@@ -48,8 +52,8 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
   prompts/       pick_cause.md explain.md report.md — `## system` · `## user` 절, string.Template ($glossary = cause_rules.yaml ev_codes·causes 한글 설명)
 rules/
   cause_rules.yaml  원인 9종 required/supporting/refuting(+ ev12_segment: EV-12 를 자기 구간/하위 구간으로 — network_delay·downstream_dependency) + confidence(strong_prediction: EV-17 확률 ≥ 0.7 이면 0.2)   action_catalog.yaml  조치 속성   action_policy.yaml  자동/승인
-  policy.yaml       α·cooldown·approval(mode·wait_s), 타이머(verification_timeout_s·escalated_close_s·escalated_recheck_window_s·escalated_max_open_s·rediagnose_s·diagnosing_close_s·relink_s·evidence_reuse_s),
-                    점수표 초기값, 게이트 2 대체 규칙 값(impact_check), dry-run <value>(action_params)
+  policy.yaml       α·cooldown·approval(mode·wait_s), 타이머(verification_timeout_s·escalated_close_s·escalated_recheck_window_s·escalated_max_open_s·rediagnose_s·diagnosing_close_s·relink_s·evidence_reuse_s·rollout_timeout_s),
+                    닫기 전 확인 기준(escalated_recheck: metrics·ratio·min_abs), 점수표 초기값, 게이트 2 대체 규칙 값(impact_check), dry-run <value>(action_params)
 data/            (gitignore) scoreboard.json, score_history.jsonl, gate_decisions.jsonl, approvals.jsonl, incident_seq.json(마지막 INC 번호), rca.log — 테스트는 tmp_path 만 쓴다
 ../../common/mocks/
   mock_server.py 공통 mock 서버. 레포 루트에서 `python common/mocks/mock_server.py metric 8101` 처럼 실행

@@ -16,8 +16,13 @@ trace.get_evidence → metric.get_series → knowledge.search_cases. 실패(None
     실제로 들어간 것은 incident.inherited_evidence [{source, evidence_id, ev_code, msg_id, from_incident}] 에 (get_incident 에 보임).
   · Trace 는 EV-13(장애 전파 경로)을 보내지 않으므로 수집이 끝난 뒤 EV-12 들의 data.caller/callee 를 보고, 같은 callee 로 향하는
     서로 다른 caller 가 2개 이상이면 RCA 가 EV-13 하나를 만든다 (source "rca", id rca-ev13-<callee>). caller/callee 없는 EV-12 는 세지 않는다.
-(11/30) recent_signals(incident, window_s, now): escalated 닫기 직전 확인 재료 — metric.get_burn_rate(구간 인자 없음, 현재값)의 창별 큰 쪽과
-    trace.get_evidence([now−window_s, now)) 의 ev_code 들. 캐시 없이 지금 값만. 판단은 pipeline.still_abnormal.
+(11/30 · 12/01 #61) recent_signals(incident, window_s, now, metrics): escalated 닫기 직전 확인 재료 — 캐시 없이 지금 값만. 판단은 pipeline.still_abnormal.
+    · metric.get_series(service, metrics, [now−window_s, now)) 의 지표별 null 아닌 점들의 **중앙값**과 점 개수 → recent {metric: {median, n}}
+    · metric.get_baseline(service, at=장애 opened_at) 의 지표별 평소 **p50** → baseline {metric: p50 | None}
+      (#62 리뷰 — 마지막 한 점·p95 는 흔들리고 앞 장애가 섞인 baseline 의 p95 는 올라가 있어 중앙값끼리 비교한다)
+    · trace.get_evidence([now−window_s, now)) 의 ev_code 들 → trace_codes
+    burn rate 는 쓰지 않는다 — 1h 소진율은 지난 1시간 누적이라 회복 뒤에도 최대 1시간 높게 남아 12/01 auth·route 가 최대 시간까지 "닫기 보류" 였다.
+    호출 실패·형식 이상은 그 칸이 None (확인 불가).
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -216,34 +221,61 @@ async def collect(incident: Incident, now=None, reuse_s: float | None = None) ->
     return es
 
 
-BURN_WINDOWS = ("1h", "6h", "3d")
+RECHECK_METRICS = ("p99_ms", "error_rate")     # 닫기 전 확인 기본 지표 (policy escalated_recheck.metrics 가 우선)
 
 
-def worst_burn_rate(raw: dict) -> dict | None:
-    """metric.get_burn_rate 응답(최상위 availability·latency, mock 모양)에서 창마다 큰 쪽 — common.envelope.BurnRate.worst 와 같은 기준.
-    두 묶음 다 없거나 dict 가 아니면 None."""
-    out: dict = {}
-    for name in ("availability", "latency"):
-        block = raw.get(name)
-        if not isinstance(block, dict):
-            continue
-        for w in BURN_WINDOWS:
-            v = block.get(w)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                out[w] = max(out.get(w, v), float(v))
-    return out or None
+def _number(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
-async def recent_signals(incident: Incident, window_s: float, now: datetime | None = None) -> dict:
-    """(11/30) escalated 닫기 직전 확인 재료 — 캐시 없이 지금 값만. {burn_rate: {1h, 6h, 3d} | None, trace_codes: [ev_code…] | None}.
-    metric.get_burn_rate 는 구간 인자가 없다(서비스 하나, 현재값) → 그대로 부른다. trace.get_evidence 는 [now−window_s, now) 로 좁힌다.
-    None 은 확인 불가 (호출 실패·형식 이상). 판단(단계·이상 여부)은 pipeline.still_abnormal 이 한다."""
+def median(values: list[float]) -> float | None:
+    """중앙값 (짝수 개면 가운데 둘의 평균). 비어 있으면 None."""
+    if not values:
+        return None
+    s = sorted(values)
+    n = len(s)
+    return float(s[n // 2]) if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+
+
+def recent_medians(raw, metrics) -> dict | None:
+    """metric.get_series 응답(context.<metric> = [값…], 빈 칸 null)에서 지표별 {median: null 아닌 점들의 중앙값 | None, n: 점 개수}.
+    (#62 리뷰) 마지막 한 점은 흔들려서 — 정상인데 한 점이 튀어 보류되거나, 장애 중 한 점만 잠깐 정상이면 닫혔다. 점이 적으면(n) 판단은 pipeline 이 보류.
+    응답이 dict 가 아니거나 context 가 없으면 None (확인 불가)."""
+    ctx = raw.get("context") if isinstance(raw, dict) else None
+    if not isinstance(ctx, dict):
+        return None
+    out = {}
+    for m in metrics:
+        values = ctx.get(m) if isinstance(ctx.get(m), list) else []
+        nums = [x for x in (_number(v) for v in values) if x is not None]
+        out[m] = {"median": median(nums), "n": len(nums)}
+    return out
+
+
+def baseline_p50(raw, metrics) -> dict | None:
+    """metric.get_baseline 응답(context.metrics = [{metric, p50, p95}…])에서 지표별 **p50**. 없거나 null 이면 그 칸 None.
+    (#62 리뷰) p95 는 평소에도 5% 는 넘는 값이고, 기준 기간(at 30분 전부터 앞 6시간, common/policy.yaml baseline)에 같은 서비스의 앞 장애가 섞이면
+    p95 가 같이 올라 아직 이상한데 정상으로 봤다 — 중앙값끼리 비교하면 앞 장애가 기준 기간의 절반을 넘지 않는 한 p50 은 그대로다.
+    응답이 dict 가 아니거나 context.metrics 가 목록이 아니면 None (확인 불가)."""
+    ctx = raw.get("context") if isinstance(raw, dict) else None
+    rows = ctx.get("metrics") if isinstance(ctx, dict) else None
+    if not isinstance(rows, list):
+        return None
+    found = {r.get("metric"): _number(r.get("p50")) for r in rows if isinstance(r, dict)}
+    return {m: found.get(m) for m in metrics}
+
+
+async def recent_signals(incident: Incident, window_s: float, now: datetime | None = None, metrics=RECHECK_METRICS) -> dict:
+    """(11/30 · 12/01 #61 · #62 리뷰) escalated 닫기 직전 확인 재료 — 캐시 없이 지금 값만.
+    {recent: {metric: {median, n}} | None, baseline: {metric: 평소 p50 | None} | None, trace_codes: [ev_code…] | None}.
+    recent 는 metric.get_series([now−window_s, now)) 의 지표별 null 아닌 점들의 중앙값과 개수, baseline 은 metric.get_baseline(at=장애 opened_at) 의 p50,
+    trace_codes 는 trace.get_evidence([now−window_s, now)). None 은 확인 불가 (호출 실패·형식 이상). 판단은 pipeline.still_abnormal."""
     now = now or datetime.now(timezone.utc)
-    svc = incident.service
-    raw = await clients.acall("metric", "get_burn_rate", service=svc)
-    burn = worst_burn_rate(raw) if isinstance(raw, dict) else None
-    res = parse_response(await clients.acall("trace", "get_evidence", service=svc, incident_id=incident.incident_id,
-                                             **{"from": iso(now - timedelta(seconds=window_s)), "to": iso(now)}))
+    svc, metrics = incident.service, list(metrics)
+    window = {"from": iso(now - timedelta(seconds=window_s)), "to": iso(now)}
+    series = await clients.acall("metric", "get_series", service=svc, metrics=metrics, step_s=SERIES_STEP_S, **window)
+    base = await clients.acall("metric", "get_baseline", service=svc, at=iso(incident.opened_at), incident_id=incident.incident_id)
+    res = parse_response(await clients.acall("trace", "get_evidence", service=svc, incident_id=incident.incident_id, **window))
     codes = [ev.ev_code for ev in res.evidence if ev.ev_code] if res is not None else None
-    return {"burn_rate": burn, "trace_codes": codes}
+    return {"recent": recent_medians(series, metrics), "baseline": baseline_p50(base, metrics), "trace_codes": codes}
 

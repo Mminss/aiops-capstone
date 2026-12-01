@@ -77,16 +77,79 @@ def test_dry_run_with_kubectl_ok(monkeypatch):
     assert r["ok"] is True and "--dry-run=server" in ran[0]
 
 
-# ---- 네임스페이스: 모든 kubectl 명령 끝에 -n <RCA_NAMESPACE> ----
+# ---- 네임스페이스: 모든 kubectl 명령 끝에 -n <RCA_NAMESPACE> (+ RCA_KUBE_CONTEXT 가 있으면 --context, #59) ----
 def test_every_kubectl_call_gets_namespace_flag(monkeypatch):
     ran = fake_kubectl(monkeypatch, 0, stdout=deployment_json())
     actuator.deployment_snapshot("ts-order-service")
     r = actuator.dry_run(cand("A11"), {"name": "ts-order-service"})
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     actuator.execute(cand("A11"), {"name": "ts-order-service"})
     actuator.rollback("kubectl scale deployment/ts-order-service --replicas=2")
-    assert len(ran) == 4 and all(a[-2:] == ["-n", "default"] for a in ran)          # 기본 default
+    actuator.rollout_status("ts-order-service", 5)
+    assert len(ran) == 5 and all(a[-2:] == ["-n", "default"] for a in ran[:2])      # 컨텍스트 전: -n default 만
+    assert all(a[-4:] == ["-n", "default", "--context", "kind-aiops"] for a in ran[2:])   # 컨텍스트 뒤: 실행·롤백·rollout status 전부
     assert r["command"] == "kubectl rollout undo deployment/ts-order-service --dry-run=server -n default"
+
+
+# ---- (12/01, #59) 클러스터 고정: RCA_KUBE_CONTEXT 가 있으면 모든 명령에 --context, 없으면 RCA_EXECUTE=1 이어도 실제 적용·롤백 거부 ----
+def test_kube_context_goes_on_every_command_including_snapshot_and_dry_run(monkeypatch):
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops-mins")
+    monkeypatch.setenv("RCA_NAMESPACE", "train-ticket")
+    ran = fake_kubectl(monkeypatch, 0, stdout=deployment_json())
+    actuator.deployment_snapshot("ts-order-service")
+    r = actuator.dry_run(cand("A3"), {"name": "ts-order-service", "value": "3072Mi", "current_memory": "2Gi"})
+    assert all(a[-4:] == ["-n", "train-ticket", "--context", "kind-aiops-mins"] for a in ran) and len(ran) == 2
+    assert r["command"].endswith("--dry-run=server -n train-ticket --context kind-aiops-mins")
+    assert actuator.argv("kubectl get pods")[-4:] == ["-n", "train-ticket", "--context", "kind-aiops-mins"]
+    assert actuator.kube_context() == "kind-aiops-mins"
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "")                                        # 비어 있으면 없는 것
+    assert actuator.kube_context() is None and actuator.argv("kubectl get pods")[-2:] == ["-n", "train-ticket"]
+
+
+def test_execute_and_rollback_refused_without_kube_context(monkeypatch, capsys):
+    """RCA_EXECUTE=1 인데 RCA_KUBE_CONTEXT 가 없으면 실제 적용·롤백은 {ok: None, reason} 로 거부 (kubectl 호출 없음). dry-run 은 그대로 돈다."""
+    ran = fake_kubectl(monkeypatch, 0, stdout="deployment.apps/ts-order-service rolled back")
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    r = actuator.execute(cand("A11"), {"name": "ts-order-service"})
+    assert r["ok"] is None and r["executed"] is False and r["reason"] == "RCA_KUBE_CONTEXT 없음 — 실제 실행 거부"
+    rb = actuator.rollback("kubectl scale deployment/ts-order-service --replicas=2")
+    assert rb["ok"] is None and rb["executed"] is False and rb["reason"] == actuator.NO_CONTEXT_REASON
+    assert ran == []                                                                   # 실제 명령은 하나도 안 나감
+    d = actuator.dry_run(cand("A11"), {"name": "ts-order-service"})
+    assert d["ok"] is True and ran[0][-2:] == ["-n", "default"]                         # dry-run 은 지금처럼 (컨텍스트 없이)
+    out = capsys.readouterr().out
+    assert "execute 거부 (RCA_KUBE_CONTEXT 없음 — 실제 실행 거부): kubectl rollout undo deployment/ts-order-service" in out
+    assert "rollback 거부 (RCA_KUBE_CONTEXT 없음 — 실제 실행 거부): kubectl scale" in out
+
+
+def test_settings_line_for_server_start_log(monkeypatch):
+    assert actuator.settings_line() == "kubectl: namespace=default context=없음 RCA_EXECUTE=없음"
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    assert actuator.settings_line() == ("kubectl: namespace=default context=없음 RCA_EXECUTE=1 — 실제 적용·롤백은 거부됨 "
+                                        "(RCA_KUBE_CONTEXT 없음 — 실제 실행 거부), dry-run 까지만")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
+    monkeypatch.setenv("RCA_NAMESPACE", "train-ticket")
+    assert actuator.settings_line() == "kubectl: namespace=train-ticket context=kind-aiops RCA_EXECUTE=1"
+
+
+# ---- (12/01, #62) rollout status: 롤아웃 완료 대기 ----
+def test_rollout_status_runs_with_timeout_and_reports_waited(monkeypatch):
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
+    ran = fake_kubectl(monkeypatch, 0, stdout='deployment "ts-order-service" successfully rolled out')
+    r = actuator.rollout_status("ts-order-service", 600)
+    assert r["ok"] is True and r["waited_s"] >= 0 and r["reason"] == 'deployment "ts-order-service" successfully rolled out'
+    assert ran[0] == ["kubectl", "rollout", "status", "deployment/ts-order-service", "--timeout=600s", "-n", "default", "--context", "kind-aiops"]
+    assert r["command"] == "kubectl rollout status deployment/ts-order-service --timeout=600s -n default --context kind-aiops"
+
+
+def test_rollout_status_timeout_is_false_and_no_kubectl_is_none(monkeypatch):
+    fake_kubectl(monkeypatch, 1, stderr="error: timed out waiting for the condition")
+    r = actuator.rollout_status("ts-order-service", 1)
+    assert r["ok"] is False and actuator.ROLLOUT_TIMEOUT_HINT in r["output"] and r["reason"] == "error: timed out waiting for the condition"
+    monkeypatch.setattr(actuator.shutil, "which", lambda name: None)
+    r = actuator.rollout_status("ts-order-service", 1)
+    assert r["ok"] is None and r["output"] == "kubectl 없음" and "waited_s" in r
 
 
 def test_namespace_from_env(monkeypatch):
@@ -123,8 +186,9 @@ def test_execute_ignores_dry_run_template(monkeypatch):
     """실제 실행은 execute 템플릿(rollout restart) 그대로 — dry_run 템플릿은 게이트 3 전용."""
     ran = fake_kubectl(monkeypatch, 0)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     r = actuator.execute(cand("A7"), {"name": "ts-order-service"})
-    assert r["ok"] is True and ran[0] == ["kubectl", "rollout", "restart", "deployment/ts-order-service", "-n", "default"]
+    assert r["ok"] is True and ran[0] == ["kubectl", "rollout", "restart", "deployment/ts-order-service", "-n", "default", "--context", "kind-aiops"]
 
 
 def test_actions_without_dry_run_template_append_flag_to_execute():
@@ -154,9 +218,10 @@ def test_rollback_refused_without_env_and_runs_with_env(monkeypatch):
     r = actuator.rollback("kubectl set resources deployment/svc --limits=memory=2Gi")
     assert r["ok"] is False and r["executed"] is False and ran == []
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     r = actuator.rollback("kubectl set resources deployment/svc --limits=memory=2Gi")
     assert r["ok"] is True and r["executed"] is True
-    assert ran[0] == ["kubectl", "set", "resources", "deployment/svc", "--limits=memory=2Gi", "-n", "default"]
+    assert ran[0] == ["kubectl", "set", "resources", "deployment/svc", "--limits=memory=2Gi", "-n", "default", "--context", "kind-aiops"]
 
 
 def test_dry_run_with_kubectl_but_no_cluster(monkeypatch):
@@ -211,9 +276,10 @@ def test_execute_refused_without_env(monkeypatch):
 def test_execute_runs_only_with_env(monkeypatch):
     ran = fake_kubectl(monkeypatch, 0, stdout="deployment.apps/ts-order-service rolled back")
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     r = actuator.execute(cand("A11"), {"name": "ts-order-service"})
     assert r["ok"] is True and r["executed"] is True
-    assert ran[0] == ["kubectl", "rollout", "undo", "deployment/ts-order-service", "-n", "default"]     # --dry-run 없이
+    assert ran[0] == ["kubectl", "rollout", "undo", "deployment/ts-order-service", "-n", "default", "--context", "kind-aiops"]     # --dry-run 없이
 
 
 # ---- 메모리 한도 (A3) ----

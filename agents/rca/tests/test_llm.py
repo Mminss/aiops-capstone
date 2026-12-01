@@ -10,7 +10,7 @@ import pytest
 
 from rca import clients, llm, pipeline, server
 from tests.cards import log_prediction, metric_prediction
-from tests.test_evidence import NOW, fake_agents, incident
+from tests.test_evidence import NOW, fake_agents, incident, mock_tool
 from tests.test_pipeline import downstream_incident, route_incident
 from tests.test_server import _flow, verification_card
 
@@ -103,7 +103,7 @@ def quiet_agents(monkeypatch, down=()):
         if agent in down:
             return None
         if tool in ("start_verification", "store_evaluation", "get_series"):
-            res = await MockServer(agent, 0).call_tool(tool, args)
+            res = await mock_tool(agent, tool, args)
             return {**res, "evidence": []} if tool == "get_series" else res
         return {"type": "none", "source": agent, "context": {}, "evidence": []}
     monkeypatch.setattr(clients, "acall", acall)
@@ -408,6 +408,7 @@ def executed_a3(monkeypatch):
     from tests.test_actuator import fake_deployment
     fake_deployment(monkeypatch)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
 
 def test_report_after_close_goes_to_get_incident_only(monkeypatch, capsys):

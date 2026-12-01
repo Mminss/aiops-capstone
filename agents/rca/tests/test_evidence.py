@@ -6,6 +6,7 @@ import pytest
 
 from common.envelope import parse_card
 from common.mocks.mock_server import MockServer
+from mcp.server.fastmcp.exceptions import ToolError
 from rca import clients, evidence
 from rca.incidents import IncidentStore
 
@@ -24,6 +25,14 @@ def incident(*cards):
     return inc
 
 
+async def mock_tool(agent, tool, args):
+    """common/mocks fixture 를 그대로. fixture 가 없는 도구(metric.get_baseline 등)는 실제 clients.acall 처럼 None ("확인 불가") — 예외를 밖으로 내지 않는다."""
+    try:
+        return await MockServer(agent, 0).call_tool(tool, args)
+    except ToolError:
+        return None
+
+
 def fake_agents(monkeypatch, down=()):
     """down에 든 에이전트는 None ("확인 불가"), 나머지는 common/mocks fixture를 돌려준다."""
     calls = []
@@ -32,7 +41,7 @@ def fake_agents(monkeypatch, down=()):
         calls.append((agent, tool, args))
         if agent in down:
             return None
-        return await MockServer(agent, 0).call_tool(tool, args)
+        return await mock_tool(agent, tool, args)
 
     monkeypatch.setattr(clients, "acall", acall)
     return calls

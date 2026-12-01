@@ -6,6 +6,7 @@ import pytest
 from rca import server
 
 from tests.cards import log_detection, log_prediction, metric_prediction, trace_detection
+from tests.test_evidence import mock_tool
 
 
 @pytest.fixture(autouse=True)
@@ -186,7 +187,7 @@ def _run_cards(monkeypatch, *cards, decision="reject"):
     async def acall(agent, tool, timeout_s=5, **args):
         calls.append((agent, tool))
         await asyncio.sleep(0)
-        return await MockServer(agent, 0).call_tool(tool, args)
+        return await mock_tool(agent, tool, args)
 
     monkeypatch.setattr(clients, "acall", acall)
 
@@ -232,7 +233,7 @@ def test_l1_no_candidate_waits_then_l2_card_reruns_to_verifying(monkeypatch, cap
     async def acall(agent, tool, timeout_s=5, **args):
         calls.append((agent, tool))
         await asyncio.sleep(0)
-        return await MockServer(agent, 0).call_tool(tool, args)
+        return await mock_tool(agent, tool, args)
 
     monkeypatch.setattr(clients, "acall", acall)
     from tests.test_pipeline import no_level_1_actions
@@ -299,7 +300,7 @@ def _flow(monkeypatch, cards, then, decision="reject"):
     async def acall(agent, tool, timeout_s=5, **args):
         calls.append((agent, tool, args))
         await asyncio.sleep(0)
-        return await MockServer(agent, 0).call_tool(tool, args)
+        return await mock_tool(agent, tool, args)
 
     monkeypatch.setattr(clients, "acall", acall)
 
@@ -321,6 +322,7 @@ def test_outcome_plus_one_resolves_and_stores_evaluation(monkeypatch, capsys):
     from tests.test_actuator import fake_deployment
     fake_deployment(monkeypatch)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         before = planner.default().cell("memory_leak", 2)["A3"]
@@ -373,6 +375,7 @@ def test_next_card_after_close_opens_new_incident(monkeypatch, capsys):
     from tests.test_actuator import fake_deployment
     fake_deployment(monkeypatch)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         server.report_verification(verification_card(inc_id, 1))
@@ -424,7 +427,7 @@ def _mock_agents(monkeypatch):
     async def acall(agent, tool, timeout_s=5, **args):
         calls.append((agent, tool, args))
         await asyncio.sleep(0)
-        return await MockServer(agent, 0).call_tool(tool, args)
+        return await mock_tool(agent, tool, args)
 
     monkeypatch.setattr(clients, "acall", acall)
     return calls
@@ -492,6 +495,7 @@ def test_dry_run_escalated_goes_through_close_recheck(monkeypatch, capsys):
 def test_dry_run_with_assumed_values_note_shows_reason(monkeypatch, capsys):
     """RCA_EXECUTE=1 인데 가정값 때문에 안 돌린 경우(executed {ok: null, reason}) 도 실제 실행이 아니다 — note 에 그 이유, 열린 채."""
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         return server.report_verification(verification_card(inc_id, 1))
@@ -553,6 +557,7 @@ def test_store_evaluation_failure_keeps_incident_closed(monkeypatch, capsys):
     from tests.test_actuator import fake_deployment
     fake_deployment(monkeypatch)                                                   # 실제 실행 경로 — dry-run 은 store_evaluation 자체를 안 보낸다
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         real = clients.acall
@@ -609,8 +614,9 @@ def test_verification_card_cancels_timeout(monkeypatch, capsys):
 
 
 # ---- outcome −1 + RCA_EXECUTE=1: 롤백 실행 → rolled_back ----
-def _executed_flow(monkeypatch, outcome, rollback_rc=0, env="1"):
-    """실제 적용된 조치(가짜 kubectl, RCA_EXECUTE=1)에 검증 카드를 보낸다. rollback_rc 는 롤백 명령의 반환코드."""
+def _executed_flow(monkeypatch, outcome, rollback_rc=0, env="1", drop_context=False):
+    """실제 적용된 조치(가짜 kubectl, RCA_EXECUTE=1 + RCA_KUBE_CONTEXT)에 검증 카드를 보낸다. rollback_rc 는 롤백 명령의 반환코드.
+    env != "1" 이면 검증 전에 RCA_EXECUTE 를, drop_context 면 RCA_KUBE_CONTEXT 를 지운다 (#59 — 롤백도 거부)."""
     from tests.test_actuator import fake_deployment
     ran = fake_deployment(monkeypatch)                                             # get -o json → 2Gi, 나머지 returncode 0
     real_run = server.actuator.subprocess.run
@@ -623,12 +629,15 @@ def _executed_flow(monkeypatch, outcome, rollback_rc=0, env="1"):
 
     monkeypatch.setattr(server.actuator.subprocess, "run", run_)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         inc = server.store.incidents[inc_id]
         assert inc.actions[0]["executed"]["ok"] is True                           # 실제 적용됨
         if env != "1":
             monkeypatch.delenv("RCA_EXECUTE")
+        if drop_context:
+            monkeypatch.delenv("RCA_KUBE_CONTEXT")
         return server.report_verification(verification_card(inc_id, outcome))
 
     res, ver_res, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
@@ -642,7 +651,7 @@ def test_outcome_minus_one_rolls_back_and_closes_rolled_back(monkeypatch, capsys
     assert inc["status"] == "rolled_back" and inc["note"] is None and inc["closed_at"] is not None and inc["outcome"] == -1
     a = inc["actions"][0]
     assert a["rolled_back"]["ok"] is True and a["rolled_back"]["at"]
-    assert a["rolled_back"]["command"] == "kubectl set resources deployment/ts-order-service --limits=memory=2Gi -n default"
+    assert a["rolled_back"]["command"] == "kubectl set resources deployment/ts-order-service --limits=memory=2Gi -n default --context kind-aiops"
     assert " ".join(ran[-1]) == a["rolled_back"]["command"]                       # 롤백이 마지막 kubectl
     se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
     assert len(se) == 1 and se[0]["outcome"] == -1 and se[0]["resolved_at"] == inc["closed_at"]
@@ -666,6 +675,66 @@ def test_outcome_minus_one_without_execute_env_is_manual_rollback(monkeypatch, c
     assert not any("--limits=memory=2Gi" in a for a in ran)
 
 
+def test_outcome_minus_one_without_kube_context_is_manual_rollback(monkeypatch, capsys):
+    """(#59) 조치는 적용됐지만 검증 시점에 RCA_KUBE_CONTEXT 가 없으면(어느 클러스터인지 못 박지 못함) 롤백을 돌리지 않는다 — 수동 롤백 escalated + 로그."""
+    inc_id, _, calls, ran = _executed_flow(monkeypatch, -1, drop_context=True)
+    inc = server.get_incident(incident_id=inc_id)
+    assert inc["status"] == "escalated" and inc["note"] == "악화 — 수동 롤백 필요" and inc["actions"][0]["rolled_back"] is None
+    assert inc["closed_at"] is not None and not any("--limits=memory=2Gi" in a for a in ran)
+    assert any((ag, t) == ("knowledge", "store_evaluation") for ag, t, _ in calls)                # 실제 실행된 장애라 평가는 보낸다
+    assert f"{inc_id} 롤백 거부 (RCA_KUBE_CONTEXT 없음 — 실제 실행 거부) — 수동 롤백 필요: kubectl set resources" in capsys.readouterr().out
+
+
+# ---- (12/01, #62) 롤아웃 대기 중: status executing, 같은 서비스 카드는 붙기만, 다른 장애는 막히지 않는다 ----
+def test_rollout_wait_keeps_executing_and_does_not_block_other_incidents(monkeypatch, capsys):
+    from tests.test_pipeline import fake_rollout
+    ran, done_at = fake_rollout(monkeypatch, delay=0.6)                                          # order 의 rollout status 만 0.6초 걸린다
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
+    auth = dict(service="ts-auth-service")
+    auth_cards = [log_prediction(msg_id="log-auth", **auth), metric_prediction(msg_id="met-auth", **auth)]
+
+    calls = _mock_agents(monkeypatch)
+
+    async def wait_until(pred, n=200):
+        for _ in range(n):
+            if pred():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async def main():
+        res = [server.report_evidence(c) for c in (log_prediction(), metric_prediction())]
+        order_id = res[0]["incident_id"]
+        order = server.store.incidents[order_id]
+        # recommend 모드: A11 은 추천만, A3(auto) 가 바로 실행 → order 가 rollout 대기(executing, executed 찍힘)에 들어갈 때까지
+        assert await wait_until(lambda: order.status == "executing" and order.actions and order.actions[0]["executed"])
+        assert order.actions[0]["executed"]["ok"] is True and order.actions[0]["rollout"] is None
+        attached = server.report_evidence(trace_detection(msg_id="tr-during-rollout"))              # 같은 서비스 카드 → 붙기만
+        assert attached["attached"] is True and attached["incident_id"] == order_id and order.status == "executing"
+        for c in auth_cards:                                                                      # 다른 서비스 장애는 그동안 진행한다
+            server.report_evidence(c)
+            await asyncio.sleep(0)
+        auth_id = server.store.open_for("ts-auth-service").incident_id
+        assert await wait_until(lambda: server.store.incidents[auth_id].status == "verifying")       # auth 의 rollout status 는 바로 끝난다
+        auth_status, order_status = server.store.incidents[auth_id].status, order.status
+        await drain()                                                                             # order 의 rollout 끝
+        return res, attached, auth_id, auth_status, order_status
+
+    res, attached, auth_id, auth_status, order_status = asyncio.run(main())
+    order_id = res[0]["incident_id"]
+    order, auth = server.get_incident(incident_id=order_id), server.get_incident(incident_id=auth_id)
+    assert order_status == "executing" and auth_status == "verifying"                            # order 가 기다리는 동안 auth 는 끝까지 갔다
+    assert order["status"] == "verifying" and order["actions"][0]["rollout"]["ok"] is True and order["actions"][0]["rollout"]["waited_s"] >= 0.6
+    assert auth["status"] == "verifying" and auth["actions"][0]["action_id"] == "A3"
+    assert len(order["actions"]) == 1 and [c.msg_id for c in server.store.incidents[order_id].cards][-1] == "tr-during-rollout"
+    sv = [a for ag, t, a in calls if (ag, t) == ("metric", "start_verification")]
+    assert {a["service"] for a in sv} == {"ts-order-service", "ts-auth-service"} and len(sv) == 2
+    out = capsys.readouterr().out
+    assert f"{order_id} 카드 수신 trace detection ts-order-service msg_id=tr-during-rollout level=2 status=executing attached" in out
+    assert f"{order_id} rollout status 대기 A3 deployment/ts-order-service (최대 600초)" in out and f"{order_id} rollout 완료 A3" in out
+
+
 def test_outcome_plus_one_after_execute_resolves_without_rollback(monkeypatch, capsys):
     inc_id, _, _, ran = _executed_flow(monkeypatch, 1)
     inc = server.get_incident(incident_id=inc_id)
@@ -679,6 +748,7 @@ def _revised_flow(monkeypatch, first, revised, env="1"):
     from tests.test_actuator import fake_deployment
     ran = fake_deployment(monkeypatch)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         inc = server.store.incidents[inc_id]
@@ -821,6 +891,7 @@ def test_level_1_unknown_cause_does_not_close_after_timeout(monkeypatch, capsys)
 def test_outcome_minus_one_dry_run_only_is_manual_rollback(monkeypatch, capsys):
     """kubectl 없음(전부 가정값 → dry-run 까지) 이면 RCA_EXECUTE=1 이어도 적용된 게 없으니 롤백 없이 escalated."""
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         a = server.store.incidents[inc_id].actions[0]
@@ -1097,7 +1168,7 @@ def _quiet_agents(monkeypatch, log_evidence=None):
         calls.append((agent, tool, args))
         await asyncio.sleep(0)
         if agent == "metric":
-            return await MockServer(agent, 0).call_tool(tool, args)
+            return await mock_tool(agent, tool, args)
         evidence = []
         if (agent, tool) == ("log", "get_evidence") and log_evidence is not None:
             evidence = log_evidence(sum(1 for a, t, _ in calls if (a, t) == ("log", "get_evidence")))

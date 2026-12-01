@@ -8,6 +8,8 @@ kind "recommendation")으로만 남기고 auto 후보를 바로 실행 — 그 �
 **열린** escalated "dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 조치 A3 확인 필요" (pipeline.escalate → escalated_close_s 타이머 +
 닫기 전 확인을 그대로 탄다) — 점수표 갱신 없음, store_evaluation 안 보냄. 정정(revised) 카드는 outcome·note 만 고친다 (닫지 않는다).
 INC 번호는 data/incident_seq.json 에 남겨 재시작 뒤 이어 간다 (incidents.IncidentStore).
+(12/01, #59) 시작 로그에 kubectl namespace · context(RCA_KUBE_CONTEXT) · RCA_EXECUTE 를 한 줄로 (actuator.settings_line). RCA_EXECUTE=1 인데 컨텍스트가 없으면
+실제 적용(pipeline)·롤백(_rollback_possible)을 거부한다 — 롤백은 "악화 — 수동 롤백 필요" 로.
 
 실행: python -m rca.server
 바인드 주소: 환경변수 RCA_HOST(기본 127.0.0.1 — 공용 서버는 연구실 규칙대로 로컬만, 외부는 SSH 터널) · RCA_PORT(기본 8105).
@@ -347,11 +349,14 @@ def _revise(inc: Incident, env: Envelope, outcome: int, now: datetime) -> str:
 
 
 def _rollback_possible(inc: Incident) -> bool:
-    """RCA_EXECUTE=1 + 조치가 실제로 적용됨(pipeline.action_executed) + rollback_command 있음 + 아직 안 되돌림 + 이벤트 루프 안."""
+    """RCA_EXECUTE=1 + RCA_KUBE_CONTEXT(#59) + 조치가 실제로 적용됨(pipeline.action_executed) + rollback_command 있음 + 아직 안 되돌림 + 이벤트 루프 안."""
     if not pipeline.execute_enabled() or not inc.actions:
         return False
     a = inc.actions[0]
     if not (pipeline.action_executed(inc) and a.get("rollback_command")) or a.get("rolled_back") is not None:
+        return False
+    if actuator.kube_context() is None:
+        say(f"{inc.incident_id} 롤백 거부 ({actuator.NO_CONTEXT_REASON}) — 수동 롤백 필요: {a['rollback_command']}")
         return False
     try:
         asyncio.get_running_loop()
@@ -550,6 +555,7 @@ if __name__ == "__main__":
     # Windows 콘솔(cp949)에서 로그의 '—' 같은 글자가 UnicodeEncodeError 로 파이프라인을 죽이지 않게
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     say(f"MCP 서버 http://{HOST}:{PORT}/mcp (RCA_HOST·RCA_PORT 로 바꿈)")
+    say(actuator.settings_line())        # (12/01, #59) 어느 클러스터(namespace·context)로 kubectl 이 나가고 실제 적용이 켜졌는지 한 줄
     _s = llm.settings()
     say(f"LLM: {_s.provider} {_s.model} (후보 안 선택·설명·보고서, 실패 시 규칙만)" if _s.enabled
         else "LLM: 없음 (RCA_LLM_PROVIDER none 또는 RCA_LLM_API_KEY 없음 — 규칙만)")

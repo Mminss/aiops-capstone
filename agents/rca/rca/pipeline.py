@@ -70,13 +70,27 @@ LLM 자리 (rca/llm.py, 11/24): 규칙이 결정하고 LLM 은 보조만. ① ca
     검증 카드가 와도 닫지 않고 outcome 과 무관하게 **열린** escalated("dry-run 까지만 — …", escalate() 경유라 아래 닫기 타이머·닫기 전 확인을 탄다)로 두며
     점수표·store_evaluation 은 없다 (server.py 머리, PR #58 리뷰).
   · escalated 닫기 전 확인(_escalated_close → still_abnormal): 타이머가 끝나면 바로 닫지 않고 evidence.recent_signals 로 최근
-    policy escalated_recheck_window_s 구간을 본다 — metric.get_burn_rate(현재값, 구간 인자 없음)의 1h·6h 만(RECHECK_BURN_WINDOWS — 3d 는 3일 누적이라
-    회복 뒤에도 오래 1 을 넘는다, PR #58 리뷰) 새 LevelJudge 에 넣은 단계(level.py 호출만) ≥ 1 이거나
-    trace.get_evidence([now−window, now)) 에 ev_code 증거가 있으면 "닫기 보류 — 아직 이상" 으로 닫지 않고 close_s 뒤 다시 (incident.close_held_at —
-    escalate() 의 타이머 기준에 마지막 카드와 함께 들어가 재진단마다 바로 확인을 돌지 않는다). 둘 다 확인 불가면 지금처럼 닫는다.
-    열린 뒤 policy escalated_max_open_s 를 넘으면 확인 없이 닫는다. window 가 null 이면 확인 자체가 없다 (11/29 동작).
+    policy escalated_recheck_window_s 구간을 본다 — trace.get_evidence([now−window, now)) 에 ev_code 증거가 있거나 아래 Metric 쪽이 이상이면
+    "닫기 보류 — 아직 이상" 으로 닫지 않고 close_s 뒤 다시 (incident.close_held_at — escalate() 의 타이머 기준에 마지막 카드와 함께 들어가
+    재진단마다 바로 확인을 돌지 않는다). 둘 다 확인 불가면 지금처럼 닫는다. 열린 뒤 policy escalated_max_open_s 를 넘으면 확인 없이 닫는다.
+    window 가 null 이면 확인 자체가 없다 (11/29 동작).
+    (12/01, #61) Metric 쪽은 burn rate 가 아니라 **최근 값**: 1h 소진율은 지난 1시간 누적이라 회복 뒤에도 최대 1시간 높게 남아 12/01 auth·route 가
+    최대 시간(3600초)까지 보류됐다. 이제 metric.get_series(policy escalated_recheck.metrics = p99_ms·error_rate, [now−window, now)) 의 지표별
+    null 아닌 점들의 **중앙값**(점이 min_points 보다 적으면 그 지표는 확인 불가)을 metric.get_baseline(at=장애 opened_at) 의 평소 **p50** 과 비교 —
+    중앙값 ≥ p50 × ratio 이고 차이 ≥ min_abs[지표] (둘 다, policy escalated_recheck) 면 이상. (#62 리뷰 — 마지막 한 점은 흔들리고, p95 는 평소에도
+    5% 는 넘는 값이며 기준 기간 6시간에 앞 장애가 섞이면 p95 가 올라가 아직 이상한데 정상으로 봤다. 중앙값끼리면 앞 장애가 절반을 넘지 않는 한 p50 은 그대로.)
+    get_series·get_baseline 중 하나라도 확인 불가(None)거나 그 지표 p50 이 null 이면 그 지표는 확인 불가 — Metric 쪽 전체가 확인 불가면 trace 만으로.
+    로그 `닫기 전 확인 metric (…): p99_ms 최근 중앙값 90 (점 60개) / 평소 p50 80 (기준 ≥ 180) 정상 · error_rate …` 에 중앙값·점 개수·p50·기준이 보인다.
   · previous_incident_id 장애의 카드 증거 이어받기 기준이 "지금부터 evidence_reuse_s" 에서 "앞 장애의 마지막 카드부터 evidence_reuse_s" 로 (evidence.py).
     이어받은 증거는 incident.inherited_evidence(get_incident)와 로그에. 원인 이름은 복사하지 않는다 — 판정은 규칙이.
+(12/01, #59 · #62)
+  · 실제 적용은 환경변수 RCA_KUBE_CONTEXT 가 있어야 한다 (actuator 가 모든 kubectl 명령에 --context 를 붙인다). RCA_EXECUTE=1 인데 없으면 가정값처럼
+    실행하지 않고 executed = {ok: None, reason: "RCA_KUBE_CONTEXT 없음 — 실제 실행 거부"} (dry-run 까지, start_verification 은 보낸다). 롤백도 server 가 거부.
+  · 파드가 바뀌는 조치(카탈로그 rollout_wait: A1·A3·A6·A7·A11)는 execute 가 ok 면 actuator.rollout_status(policy rollout_timeout_s) 로 롤아웃 완료를
+    기다린 뒤 start_verification 을 보낸다 — t0 = 완료 시각, action_started_at = 실행 직전 시각 (12/01 A3 실행 직후 검증을 시작해 새 파드 Ready 전에 +1).
+    기다리지 않는 조치와 dry-run 은 t0 = action_started_at. actions[0] 에 started_at·rollout {ok, waited_s, output, command} (안 기다리면 rollout null).
+    시간 안에 안 끝나거나 실패하면 escalated "롤아웃 미완료 — …" (검증 안 보냄, 자동 롤백 없음). 기다리는 동안 status executing — 같은 서비스 카드는
+    붙기만 하고(server NO_RERUN), kubectl 은 to_thread 라 다른 장애 처리는 막히지 않는다.
 """
 import asyncio
 import os
@@ -88,7 +102,6 @@ from rca.cause import CauseResult
 from rca.evidence import EvidenceSet
 from rca.gate import GateDecision, State
 from rca.incidents import Incident, iso
-from rca.level import LevelJudge
 from rca.logline import say
 from rca.planner import ActionCandidate, load_policy
 
@@ -100,7 +113,7 @@ APPROVAL_MODES = ("recommend", "wait")
 APPROVAL_MODE_ENV = "RCA_APPROVAL_MODE"
 _bg: set[asyncio.Task] = set()      # 뒤에서 도는 llm.explain (GC 방지용 참조). 테스트는 gather(*pipeline._bg) 로 기다린다
 REPORT_WAIT_EXPLAIN_S = 20.0        # 보고서 전에 뒤에서 도는 explain 을 기다리는 최대 초 — 넘으면 설명 없이 보고서
-RECHECK_BURN_WINDOWS = ("1h", "6h")  # escalated 닫기 전 확인(still_abnormal)에서 보는 burn rate 창 — 3d(3일 누적)는 회복 뒤에도 오래 1 을 넘어 뺀다
+ROLLOUT_INCOMPLETE = "롤아웃 미완료"   # (12/01, #62) rollout status 가 시간 안에 안 끝나거나 실패했을 때 escalated note 머리
 
 
 def approval_settings(pol: dict) -> tuple[str, float]:
@@ -219,7 +232,7 @@ def execution_view(res: dict, now: datetime) -> dict:
 
 
 def execute_enabled() -> bool:
-    return os.environ.get("RCA_EXECUTE") == "1"
+    return actuator.execute_enabled()
 
 
 def executed_ok(action: dict | None) -> bool:
@@ -404,26 +417,66 @@ async def _escalated_close(inc: Incident, close_s: float, delay: float):
         await write_report(inc)
 
 
+def recheck_settings(pol: dict) -> tuple[list[str], float, dict, int]:
+    """policy escalated_recheck → (metrics, ratio, min_abs, min_points). 없는 키는 ValueError (추측하지 않는다)."""
+    rc = pol.get("escalated_recheck")
+    if not isinstance(rc, dict):
+        raise ValueError("policy.yaml escalated_recheck 가 없음 (metrics · ratio · min_abs · min_points)")
+    metrics = list(rc.get("metrics") or evidence.RECHECK_METRICS)
+    ratio, min_abs, min_points = rc.get("ratio"), rc.get("min_abs") or {}, rc.get("min_points")
+    missing = [m for m in metrics if m not in min_abs]
+    if ratio is None or missing or min_points is None:
+        raise ValueError(f"policy.yaml escalated_recheck: ratio {ratio!r}, min_points {min_points!r}, min_abs 없는 지표 {missing}")
+    return metrics, float(ratio), {m: float(min_abs[m]) for m in metrics}, int(min_points)
+
+
+def metric_abnormal(recent: dict, baseline: dict, metrics: list[str], ratio: float, min_abs: dict, min_points: int) -> tuple[list[str], list[str]]:
+    """(12/01, #61 · #62 리뷰) 지표마다 최근 구간 **중앙값**을 평소 **p50** 과 비교 — 이상 = 중앙값 ≥ p50 × ratio 이고 중앙값 − p50 ≥ min_abs
+    (둘 다 → 기준 = max(p50×ratio, p50+min_abs)). recent[m] = {median, n} (evidence.recent_medians), baseline[m] = p50.
+    → (이상인 지표의 이유 목록, 로그용 지표별 한 줄 목록). 점이 min_points 보다 적거나 p50 이 None 인 지표는 "확인 불가" 로 적고 이상으로 세지 않는다."""
+    reasons, lines = [], []
+    for m in metrics:
+        r = recent.get(m) or {}
+        v, n, base = r.get("median"), int(r.get("n") or 0), baseline.get(m)
+        if v is None or n < min_points:
+            lines.append(f"{m} 확인 불가 (최근 점 {n}개 < 최소 {min_points}개)")
+            continue
+        if base is None:
+            lines.append(f"{m} 확인 불가 (평소 p50 없음, 최근 중앙값 {v:g} 점 {n}개)")
+            continue
+        threshold = max(base * ratio, base + min_abs[m])
+        bad = v >= threshold
+        lines.append(f"{m} 최근 중앙값 {v:g} (점 {n}개) / 평소 p50 {base:g} (기준 ≥ {threshold:g}) {'이상' if bad else '정상'}")
+        if bad:
+            reasons.append(f"{m} 최근 중앙값 {v:g} (점 {n}개) ≥ 평소 p50 {base:g} × {ratio:g} (+{min_abs[m]:g} 이상)")
+    return reasons, lines
+
+
 async def still_abnormal(inc: Incident, pol: dict, now: datetime) -> str | None:
     """escalated 닫기 직전 확인 (11/30, #51 2번 — route 지연이 이어지는 동안 카드가 안 와 INC-007 이 닫히고 008·009 가 원인 불명으로 열리던 문제).
-    최근 policy escalated_recheck_window_s 구간을 metric.get_burn_rate 와 trace.get_evidence 로 본다 (evidence.recent_signals —
-    get_burn_rate 는 구간 인자가 없어 현재값, trace.get_evidence 는 [now−window, now)).
+    최근 policy escalated_recheck_window_s 구간을 본다 (evidence.recent_signals): trace.get_evidence([now−window, now)) 의 ev_code 증거와,
+    (12/01 #61 · #62 리뷰) metric.get_series 의 지표별 최근 구간 중앙값(점 min_points 이상) vs metric.get_baseline(at=opened_at) 의 평소 p50
+    (policy escalated_recheck — metric_abnormal). burn rate 는 안 본다 — 1h 는 누적이라 회복 뒤에도 최대 1시간 높게 남는다.
     돌려주는 값: 이상이면 그 이유 문자열 · 정상이면 "" · 둘 다 확인 불가(None)거나 window 가 null 이면 None (→ 지금처럼 닫는다).
-    단계는 level.py 를 호출만 — 새 LevelJudge 로 burn rate 만 넣어 1 이상이면 이상 (히스테리시스 없음)."""
+    Metric 쪽은 get_series·get_baseline 둘 다 와야 본다 (baseline 없음 → 그 신호는 확인 불가)."""
     window_s = pol.get("escalated_recheck_window_s")
     if window_s is None:
         return None
-    sig = await evidence.recent_signals(inc, float(window_s), now)
-    if sig["burn_rate"] is None and sig["trace_codes"] is None:
+    metrics, ratio, min_abs, min_points = recheck_settings(pol)
+    sig = await evidence.recent_signals(inc, float(window_s), now, metrics)
+    metric_known = sig["recent"] is not None and sig["baseline"] is not None
+    if not metric_known and sig["trace_codes"] is None:
         say(f"{inc.incident_id} 닫기 전 확인 불가 (metric·trace 모두 응답 없음) — 지금처럼 닫는다")
         return None
     reasons = []
-    if sig["burn_rate"] is not None:
-        # (PR #58 리뷰) 3d 는 3일 누적이라 장애가 한 번 나면 회복 뒤에도 며칠 동안 1 을 넘는다 — 이 확인은 1h·6h 만 (level.py 는 그대로, 넘기는 값만 뺀다)
-        recent = {w: v for w, v in sig["burn_rate"].items() if w in RECHECK_BURN_WINDOWS}
-        level = LevelJudge().judge(current={"burn_rate": recent, "no_response": False}, forecasts=[]).level
-        if level >= 1:
-            reasons.append(f"burn rate 단계 {level} ({recent})")
+    if metric_known:
+        bad, lines = metric_abnormal(sig["recent"], sig["baseline"], metrics, ratio, min_abs, min_points)
+        say(f"{inc.incident_id} 닫기 전 확인 metric (최근 {window_s:g}초 중앙값, 점 {min_points}개 이상, 평소 p50 ×{ratio:g} 이고 +min_abs 이상이면 이상): "
+            + " · ".join(lines))
+        reasons += bad
+    else:
+        which = "get_series" if sig["recent"] is None else "get_baseline"
+        say(f"{inc.incident_id} 닫기 전 확인 metric 확인 불가 (metric.{which} 응답 없음) — trace 만으로 판단")
     if sig["trace_codes"]:
         reasons.append(f"trace 최근 {window_s:g}초 증거 {', '.join(sig['trace_codes'])}")
     return "; ".join(reasons)
@@ -668,37 +721,48 @@ async def decide(inc: Incident, decision: str, approver: str | None = None, note
 
 
 async def _act(inc: Incident, ctx: _Ctx, cand: ActionCandidate, d: GateDecision, target: dict, now: datetime) -> Incident:
-    """고른 후보 하나의 실행 경로: executing → (RCA_EXECUTE=1 + 가정값 없음 + dry-run ok True 면 execute) → start_verification → verifying."""
+    """고른 후보 하나의 실행 경로: executing → (RCA_EXECUTE=1 + RCA_KUBE_CONTEXT + 가정값 없음 + dry-run ok True 면 execute)
+    → (카탈로그 rollout_wait 면 rollout status 로 롤아웃 완료 대기 — 끝난 시각이 t0) → start_verification(t0, action_started_at) → verifying."""
     es, state, pol = ctx.es, ctx.state, ctx.pol
     inc.status = "executing"
-    t0 = iso(now)
+    t0 = started_at = iso(now)           # 기다리지 않는 조치·dry-run 은 둘이 같다. 롤아웃을 기다리면 아래에서 둘 다 실제 시각으로 바뀐다
     gate.record_attempt(inc.service, cand.action_id, now)
     parameters = _parameters(cand, target)
-    action = {**cand.view(), "t0": t0, "gate": d.result, "dry_run": d.dry_run, "state": state.source,
-              "target": target, "parameters": parameters, "executed": None,
+    action = {**cand.view(), "t0": t0, "started_at": started_at, "gate": d.result, "dry_run": d.dry_run, "state": state.source,
+              "target": target, "parameters": parameters, "executed": None, "rollout": None,
               "rollback_command": actuator.rollback_command(cand, target), "rolled_back": None, "verification": None}
     inc.actions = [action]
     _explain_later(inc)                  # 게이트 뒤 — 설명은 뒤에서, 실행·검증은 기다리지 않는다
 
-    # 실제 적용 — RCA_EXECUTE=1 + 게이트 auto(또는 승인) + 가정값 없음 + dry-run 이 진짜로 통과(ok True)했을 때만
+    # 실제 적용 — RCA_EXECUTE=1 + RCA_KUBE_CONTEXT(클러스터 고정, #59) + 게이트 auto(또는 승인) + 가정값 없음 + dry-run 이 진짜로 통과(ok True)했을 때만
     if execute_enabled():
-        if assumed := assumed_values(state, target):
+        if actuator.kube_context() is None:
+            action["executed"] = {"ok": None, "reason": actuator.NO_CONTEXT_REASON}
+            say(f"{inc.incident_id} execute {cand.action_id} 건너뜀 — {actuator.NO_CONTEXT_REASON} (dry-run 까지)")
+        elif assumed := assumed_values(state, target):
             reason = f"가정값 있음 — 실행 안 함: {', '.join(assumed)}"
             action["executed"] = {"ok": None, "reason": reason}
             say(f"{inc.incident_id} execute {cand.action_id} 건너뜀 — {reason}")
         elif d.dry_run and d.dry_run.get("ok") is True:
+            before = datetime.now(timezone.utc)                                    # 실행 직전 — 롤아웃을 기다리는 조치의 action_started_at
             ex = await asyncio.to_thread(actuator.execute, cand, target)
             action["executed"] = execution_view(ex, datetime.now(timezone.utc))
             say(f"{inc.incident_id} execute {cand.action_id}: ok={ex['ok']} {ex['command']} → {action['executed']['output']}")
             if ex["ok"] is not True:
                 return escalate(inc, f"실행 실패: {ex.get('reason') or action['executed']['output']}", pol, now)
+            if cand.rollout_wait:                                                  # (12/01, #62) 파드가 바뀌는 조치 — 새 파드가 Ready 된 뒤 검증
+                ok = await _wait_rollout(inc, cand, action, pol)
+                if not ok:
+                    return escalate(inc, f"{ROLLOUT_INCOMPLETE} — {action['rollout']['reason']} (검증 안 함, 자동 롤백 없음, 사람 확인 필요)", pol, now)
+                t0, started_at = iso(datetime.now(timezone.utc)), iso(before)      # t0 = 완료 시각, action_started_at = 실행 직전
+                action["t0"], action["started_at"] = t0, started_at
         else:
             why = (d.dry_run or {}).get("reason", "dry-run 결과 없음")
             say(f"{inc.incident_id} execute {cand.action_id} 건너뜀 — dry-run 확인 못 함 ({why})")
-    say(f"{inc.incident_id} start_verification 보냄 action={cand.action_id} t0={t0}")
+    say(f"{inc.incident_id} start_verification 보냄 action={cand.action_id} t0={t0} action_started_at={started_at}")
     res = await clients.acall("metric", "start_verification", incident_id=inc.incident_id, service=inc.service,
                               action_id=cand.action_id, target=f"deployment/{inc.service}", parameters=parameters,
-                              t0=t0, affected_services=_affected_services(inc, es), level=inc.level)
+                              t0=t0, action_started_at=started_at, affected_services=_affected_services(inc, es), level=inc.level)
     action["verification"] = res
     if isinstance(res, dict) and res.get("accepted"):
         inc.status = "verifying"
@@ -709,3 +773,21 @@ async def _act(inc: Incident, ctx: _Ctx, cand: ActionCandidate, d: GateDecision,
     else:
         escalate(inc, f"metric.start_verification 확인 불가 ({cand.action_id} dry-run 뒤)", pol, now)
     return inc
+
+
+async def _wait_rollout(inc: Incident, cand: ActionCandidate, action: dict, pol: dict) -> bool:
+    """(12/01, #62) actuator.rollout_status 를 to_thread 로 (최대 policy rollout_timeout_s) — 그동안 status executing, 다른 장애는 돈다.
+    actions[0].rollout = {ok, waited_s, output(마지막 줄), command, reason}. ok True 면 True, 아니면(시간 초과·실패·확인 불가) False."""
+    timeout_s = float(pol["rollout_timeout_s"])
+    say(f"{inc.incident_id} rollout status 대기 {cand.action_id} deployment/{inc.service} (최대 {timeout_s:g}초) — 끝난 뒤 검증 시작")
+    ro = await asyncio.to_thread(actuator.rollout_status, inc.service, timeout_s)
+    reason = ro.get("reason") or actuator.short_reason(ro.get("output") or "") or "결과 없음"
+    action["rollout"] = {"ok": ro.get("ok"), "waited_s": ro.get("waited_s"), "output": actuator.short_reason(ro.get("output") or ""),
+                         "command": ro.get("command"), "reason": None if ro.get("ok") is True else reason}
+    if ro.get("ok") is True:
+        say(f"{inc.incident_id} rollout 완료 {cand.action_id} ({ro.get('waited_s')}초): {action['rollout']['output']}")
+        return True
+    how = "시간 초과" if actuator.ROLLOUT_TIMEOUT_HINT in (ro.get("output") or "") else ("확인 불가" if ro.get("ok") is None else "실패")
+    action["rollout"]["reason"] = f"{how} ({ro.get('waited_s')}초, 최대 {timeout_s:g}초): {reason}"
+    say(f"{inc.incident_id} rollout {how} {cand.action_id}: {action['rollout']['reason']}")
+    return False
