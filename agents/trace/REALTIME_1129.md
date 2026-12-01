@@ -11,7 +11,13 @@
   호출 관계는 한 번 계산해 재사용하며, MCP 조회는 별도 Tempo 풀을 사용한다.
 - SQLite를 WAL로 사용한다. 보관 정리는 매 구간 대신 60초마다 별도 작업에서 실행한다.
   만료 시각 인덱스로 후보를 찾고, 최근 자식 Span이 있는 Trace의 부모는 보존한다.
-  정리 한 번의 삭제 대상은 최대 2,000 Trace다. 카드와 RCA 수신 기록은 지우지 않는다.
+  정리는 테이블별 최대 500행씩 별도 커밋하고, 삭제 SQL은 0.25초의 실행 예산으로 중단할 수 있다.
+  전체가 만료된 Trace는 여러 묶음에 걸쳐 삭제할 수 있다. 카드와 RCA 수신 기록은 지우지 않는다.
+  만료된 처리 구간 기록을 먼저 정리하여 Span을 나눠 삭제하는 동안 완전 수집으로 표시하지 않는다.
+  남은 삭제 대상이 있으면 1초 쉬고 다음 묶음을 처리한다. 정리의 잠금 대기는 0.25초이며,
+  일반 저장·조회와 RCA 수신 기록의 SQLite 잠금 대기는 기본 30초다.
+  전송·정리 작업의 예외는 파일 로그에 남기고 다음 주기에 재시도한다. 수집 저장 중의 일시적
+  DB 잠금은 같은 구간·ID로 재시도한다. DB 손상·스키마 오류는 수집 실패로 명시한다.
 - 수집 대기를 제외한 backlog가 `--max-lag-s`(기본 60초)를 넘으면 가장 최근 종료 구간으로 이동한다.
   `windows_skipped`와 서비스별 확인 불가 구간을 남긴다. 건너뛴 구간은 정상·회복으로 판정하지 않는다.
 - 서비스마다 분석 구간과 기준선을 따로 사용한다. order·route 10초, auth 60초를 한 프로세스에서
@@ -26,7 +32,8 @@
 
 ## 데이터 경로와 디스크
 
-아래 예시는 기존 프로젝트 기본 경로의 옛 DB를 열지 않도록 데이터 경로를 명시한다.
+아래 예시는 테스트마다 새 폴더를 만들어 기존 프로젝트 기본 경로나 이전 테스트 DB를 열지 않는다.
+`trace-live-1129` 같은 이전 폴더를 재사용하지 않는다. 오래된 대용량 DB의 정리는 새 테스트와 분리한다.
 `--data-dir`은 DB·로그 경로이고 `--baseline`은 별도 옵션이다. 데이터 경로만 바꿔도 기준선 경로가
 자동으로 바뀌지는 않는다. 두 옵션을 함께 지정하고, 누적 ID 파일은 기존 경로를 유지한다.
 
@@ -38,14 +45,23 @@
 ## 정상 구간 기준선
 
 아래 명령은 PR이 서버에 반영된 뒤 실행한다. 최근 5분이 모든 대상 서비스의 정상 트래픽 구간인지
-먼저 확인한다. 기존 Trace를 기동한 담당자가 실행과 재시작을 맡는다.
+먼저 확인한다. 기존 Trace를 기동한 담당자가 실행과 재시작을 맡는다. 기준선 작성과 지속 실행은
+같은 tmux 터미널에서 순서대로 수행한다. 실행 중인 Trace를 중복 기동하지 않는다.
 
 ```bash
 source ~/mins/env.sh
 cd ~/mins/aiops-capstone
-TRACE_DATA_DIR="$HOME/mins/data/trace-live-1129"
+TRACE_RUN_ID=$(date +%Y%m%d-%H%M%S)
+TRACE_DATA_DIR="$HOME/mins/data/trace-live-test-$TRACE_RUN_ID"
 TRACE_BASELINE="$TRACE_DATA_DIR/baseline.json"
-.venv/bin/python -u -m trace_agent.live calibrate --data-dir "$TRACE_DATA_DIR" --baseline "$TRACE_BASELINE" --services ts-order-service ts-auth-service ts-route-service --window-s 10 --service-window ts-auth-service=60 --minutes 5 --limit 200 --fetch-concurrency 4 --calibration-max-traces 10000
+if [ -e "$TRACE_DATA_DIR" ]; then
+    echo "이미 있는 데이터 폴더입니다. 새 테스트 폴더를 지정하세요."
+    unset TRACE_DATA_DIR TRACE_BASELINE
+else
+    mkdir -p "$TRACE_DATA_DIR"
+    echo "이번 테스트 데이터 경로: $TRACE_DATA_DIR"
+    .venv/bin/python -u -m trace_agent.live calibrate --data-dir "$TRACE_DATA_DIR" --baseline "$TRACE_BASELINE" --services ts-order-service ts-auth-service ts-route-service --window-s 10 --service-window ts-auth-service=60 --minutes 5 --limit 200 --fetch-concurrency 4 --calibration-max-traces 10000
+fi
 ```
 
 `$TRACE_BASELINE`에 10초·60초 그룹별 기준선을 함께 저장한다. calibrate는 로그와 기준선을 기록하며
@@ -68,7 +84,7 @@ auth의 정상 표본이 부족하면 정상 수집 기간을 늘린다. 표본 
 ```bash
 source ~/mins/env.sh
 cd ~/mins/aiops-capstone
-TRACE_DATA_DIR="$HOME/mins/data/trace-live-1129"
+: "${TRACE_DATA_DIR:?앞의 calibrate에서 사용한 이번 테스트 경로를 먼저 설정하세요}"
 TRACE_BASELINE="$TRACE_DATA_DIR/baseline.json"
 .venv/bin/python -u -m trace_agent.live run --data-dir "$TRACE_DATA_DIR" --baseline "$TRACE_BASELINE" --id-state "$PWD/data/trace-demo/trace_ids.json" --span-retention-hours 3 --services ts-order-service ts-auth-service ts-route-service --window-s 10 --service-window ts-auth-service=60 --limit 200 --fetch-concurrency 4 --max-lag-s 60
 ```
@@ -79,6 +95,9 @@ ID 파일을 삭제하거나 초기화하지 않는다.
 서비스별 구간 기록 테이블이 기존 SQLite에 추가된다. 이전 카드·Span·수신 기록은 보존한다.
 서비스 표시가 없는 과거 처리 기록은 새 서비스의 완전 수집 기록으로 임의 해석하지 않는다.
 초기 실행 시 SQLite 인덱스를 추가하므로 DB 크기에 따라 준비 시간이 걸릴 수 있다.
+새 테스트 폴더에서는 정상 트래픽으로 calibrate부터 새로 실행한다. 기준선 작성 실패 시 run하지 않는다.
+터미널을 옮겼다면 앞에서 출력된 전체 경로를 `TRACE_DATA_DIR`에 다시 지정한다. run 직전에 새 시각으로
+경로를 다시 만들면 기준선이 없는 다른 폴더를 보게 되므로 경로 생성 명령을 반복하지 않는다.
 
 auth는 60초 구간 2개 연속 이상이 필요하므로 10초 서비스보다 확인 시간이 길다.
 수집 대기 15초와 처리 시간이 추가된다. 이 차이를 TTD 평가에 함께 기록한다.
@@ -88,16 +107,24 @@ order 메모리 누수도 실제 지연이 없으면 EV-12를 생성하지 않�
 ## 재기동 후 검증
 
 별도 SSH 터미널에서 읽기 검사한다.
+아래 `TRACE_DATA_DIR`에는 calibrate 때 출력한 이번 테스트의 전체 경로를 붙여 넣는다.
 
 ```bash
 source ~/mins/env.sh
 cd ~/mins/aiops-capstone
+TRACE_DATA_DIR="이번 테스트 데이터 폴더의 전체 경로"
 .venv/bin/python -B -m trace_agent.live check
-tail -n 30 -F "$HOME/mins/data/trace-live-1129/events.jsonl"
+tail -n 30 -F "$TRACE_DATA_DIR/events.jsonl"
 ```
 
 - `live_starting`: service_windows, limit, fetch_concurrency, max_lag_s 확인.
 - `live_starting`의 span_retention_hours와 `retention_pruned`의 before로 실제 보관 설정을 확인.
+- `retention_pruned`: deleted_rows, batch_size, more, budget_exhausted 확인. SQL 예산 초과 테이블은
+  해당 묶음이 롤백되며 다음 주기에 재시도한다. 파일 크기가 줄었다는 뜻은 아니다.
+- `retention_prune_failed` / `rca_report_failed`: error·traceback·retry_after_s 확인. 로그 뒤에
+  정리·전송이 다시 성공하고 window_processed와 MCP 응답도 계속 이어지는지 확인.
+- `window_storage_retry`: 같은 구간 저장의 잠금 재시도다. 잠금 해제 후 window_processed가
+  이어지는지 확인. 계속 반복되면 정상 운영으로 판단하지 않고 잠금·디스크 상태를 점검.
 - `window_staged`: collection_ms, analysis_ms, metric_context_ms로 지연 단계를 구분.
 - `window_processed`: processing_ms, storage_ms, lag_s 확인. lag_s는 구간 끝부터 처리 완료까지의
   전체 지연이며 15초 수집 대기와 구간 정렬 시간도 포함한다. backlog 상한과 동일한 수치는 아니다.
@@ -114,7 +141,7 @@ MCP check의 PASS는 등록 도구와 get_evidence 응답 봉투 검사다. 원�
 테스트 뒤 시간표는 다음처럼 내보낸다. 시각은 UTC 밀리초다.
 
 ```bash
-.venv/bin/python -B -m trace_agent.live timeline --data-dir "$HOME/mins/data/trace-live-1129" > "$HOME/mins/data/trace-live-1129/timeline.csv"
+.venv/bin/python -B -m trace_agent.live timeline --data-dir "$TRACE_DATA_DIR" > "$TRACE_DATA_DIR/timeline.csv"
 ```
 
 ## 검증 범위와 남은 제한
