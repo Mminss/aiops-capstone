@@ -88,11 +88,17 @@ note `dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 
 카드가 붙을 때마다 닫기 타이머를 다시 건다 (11/26 — 고정 600초라 카드가 계속 오는 장애가 auth 4건·route 5건으로 쪼개졌던 문제).
 그 안에 카드가 와서 파이프라인이 다시 돌면 타이머는 취소하고, 다시 `escalated`가 되면 같은 기준(마지막 카드)으로 다시 건다 — 아래 재진단이 닫힘을 미루지 않는다.
 
-**닫기 전 확인 (11/30, #51 2번)**: 장애가 이어지는 동안에는 카드가 잘 오지 않는다 (Metric은 같은 예측을 10분 안에 다시 안 보내고 Trace는 지연 시작 때만 카드를 만든다) — 11/29 route 지연 중 INC-007(network_delay 0.8)이
-"마지막 카드 뒤 600초"로 닫히고 이어 열린 INC-008·009는 원인 불명이었다. 이제 닫기 타이머가 끝나면 바로 닫지 않고 **최근 구간**을 본다: `metric.get_burn_rate`(서비스 하나, **구간 인자가 없어** 현재값)와
-`trace.get_evidence`(`from`=now−`policy.yaml escalated_recheck_window_s`(300초), `to`=now). burn rate는 **1h·6h만** 본다(PR #58 리뷰 — 3d는 3일 누적이라 장애가 한 번 나면 회복 뒤에도 며칠 동안 1을 넘어 늘 보류가 된다. level.py는 그대로, 넘기는 값에서 3d를 뺀다 — `pipeline.RECHECK_BURN_WINDOWS`). 그 단계(level.py 호출만, 새 `LevelJudge` — 히스테리시스 없음)가 1 이상이거나 그 구간에 `ev_code` 증거가 있으면
-닫지 않고 `escalated_close_s` 뒤 다시 확인 — 로그 `닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12 (600초 뒤 다시 확인)` / `… burn rate 단계 2 ({'1h': 0.5, '6h': 6.5}) …`. 보류 시각은 닫기 타이머 기준에 마지막 카드와 함께 들어가(`close_held_at`) 재진단으로 다시 `escalated`가 돼도 바로 확인을 돌지 않는다.
-두 조회가 **모두** 실패(None)면 지금처럼 닫는다 (`닫기 전 확인 불가`). 열린 뒤(`opened_at`) `escalated_max_open_s`(3600초)를 넘으면 아직 이상이어도 확인 없이 닫는다 (끝없이 열려 있지 않게). `escalated_recheck_window_s: null`이면 확인 자체가 없다(11/29 동작).
+**닫기 전 확인 (11/30, #51 2번 · 12/01, #61)**: 장애가 이어지는 동안에는 카드가 잘 오지 않는다 (Metric은 같은 예측을 10분 안에 다시 안 보내고 Trace는 지연 시작 때만 카드를 만든다) — 11/29 route 지연 중 INC-007(network_delay 0.8)이
+"마지막 카드 뒤 600초"로 닫히고 이어 열린 INC-008·009는 원인 불명이었다. 이제 닫기 타이머가 끝나면 바로 닫지 않고 **최근 구간**(`policy.yaml escalated_recheck_window_s`, 300초)을 본다:
+- `trace.get_evidence`(`from`=now−300초, `to`=now)에 `ev_code` 증거가 있으면 이상.
+- Metric 쪽 (12/01, #61 — 전에는 `get_burn_rate`의 1h·6h 단계였는데 1h 소진율은 지난 1시간 **누적**이라 회복 뒤에도 최대 1시간 높게 남아 12/01 auth·route가 최대 시간 3600초까지 "닫기 보류"였다. burn rate는 이 확인에서 더는 쓰지 않는다):
+  `metric.get_series(service, [p99_ms, error_rate], from=now−300초, to=now, step_s=5)`의 지표별 **마지막 값**(null 제외 — Metric이 점 하나를 60초 창으로 계산하므로 "최근 1분")을
+  `metric.get_baseline(service, at=장애 opened_at, incident_id)`의 평소 **p95**와 비교한다. 이상 = 최근 값 ≥ p95 × `ratio`(1.5) **이고** 최근 값 − p95 ≥ `min_abs`(p99_ms 100ms · error_rate 0.01) — 지표·배수·최소 차이는 `policy.yaml escalated_recheck`(값을 고른 이유는 주석).
+  `get_series`·`get_baseline` 중 하나라도 실패(None)거나 그 지표의 값·p95가 null이면 그 지표는 **확인 불가**(이상으로 세지 않음) — Metric 쪽 전체가 확인 불가면 Trace만으로 판단(로그 `닫기 전 확인 metric 확인 불가 (metric.get_baseline 응답 없음) — trace 만으로 판단`).
+  로그에 본 값과 기준이 남는다: `닫기 전 확인 metric (최근 300초 마지막 값, ×1.5 이고 +min_abs 이상이면 이상): p99_ms 최근 420 / 평소 p95 80 (기준 ≥ 180) 이상 · error_rate 최근 0 / 평소 p95 0.001 (기준 ≥ 0.011) 정상`.
+
+이상이면 닫지 않고 `escalated_close_s` 뒤 다시 확인 — 로그 `닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12 (600초 뒤 다시 확인)` / `… p99_ms 최근 420 ≥ 평소 p95 80 × 1.5 (+100 이상) …`. 보류 시각은 닫기 타이머 기준에 마지막 카드와 함께 들어가(`close_held_at`) 재진단으로 다시 `escalated`가 돼도 바로 확인을 돌지 않는다.
+Metric·Trace가 **모두** 확인 불가면 지금처럼 닫는다 (`닫기 전 확인 불가`). 열린 뒤(`opened_at`) `escalated_max_open_s`(3600초)를 넘으면 아직 이상이어도 확인 없이 닫는다 (끝없이 열려 있지 않게). `escalated_recheck_window_s: null`이면 확인 자체가 없다(11/29 동작).
 닫힘 로그는 `escalated 닫음 (마지막 카드 뒤 600초 경과 · 최근 300초 정상)` / `(… · 열린 뒤 3601초 ≥ 최대 3600초, 확인 없이 닫음)`.
 
 **원인 불명 장애의 재진단 · 만료 (11/26)**: 원인이 없는 채 열려 있는 장애(`diagnosing`, 또는 `escalated`인데 `cause: null`)는 `policy.yaml rediagnose_s`(120초) 뒤
@@ -194,8 +200,9 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 | 에이전트 :포트 | 도구 | 입력(인자) | 응답 요점 | 상태 |
 |---|---|---|---|---|
 | metric :8101 | get_burn_rate | service | burn_rate | 확정 |
-| metric | get_series | service, metric, from, to | 시계열 | 확정 |
-| metric | start_verification | incident_id, service, action_id, target(`deployment/<service>`), parameters(A3 `{memory: "3072Mi"}` — dry-run에 쓴 값), t0, affected_services(`[service]` + Trace EV-12 `data.callee`, 중복 제거), level | `{accepted, max_wait_s: 120}` | 제안 |
+| metric | get_series | service, metrics, from, to, step_s | 시계열 (context.<metric> = [값…], 빈 칸 null). 진단(cpu_cores·mem_mib)과 닫기 전 확인(p99_ms·error_rate, 12/01) | 확정 |
+| metric | get_baseline | service, at(장애 opened_at), incident_id | context.metrics = [{metric, p50, p95}…] — 닫기 전 확인의 "평소" (12/01, #61). mock fixture 없음 → mock 통합에서는 확인 불가(Trace만으로) | 확정 (Metric 코드 기준) |
+| metric | start_verification | incident_id, service, action_id, target(`deployment/<service>`), parameters(A3 `{memory: "3072Mi"}` — dry-run에 쓴 값), t0, **action_started_at**(12/01 #62 — 실행 직전 시각. 롤아웃을 기다린 조치는 t0 = 롤아웃 완료 시각이라 둘이 다르고, 그 밖엔 같다. Metric은 아직 이 인자를 읽지 않는다 — FastMCP가 모르는 인자를 버린다, 제안), affected_services(`[service]` + Trace EV-12 `data.callee`, 중복 제거), level | `{accepted, max_wait_s: 120}` | 제안 |
 | log :8102 | get_evidence | incident_id, service, from, to | evidence[] (template_id·원문·count·baseline) | 확정 |
 | log | get_templates | template_ids | 원문 사전 | 확정 |
 | log | get_k8s_reasons | service, from, to | OOMKilled 등 | 동의 |
@@ -269,16 +276,26 @@ Trace는 **이미 `data` 객체·`tr-ev-n` 지속 증가·같은 msg_id 재시�
 
 ## 8. 실제 적용 · 롤백 (11/17, RCA 내부 — 다른 에이전트와의 메시지는 바뀌지 않는다)
 
-환경변수 두 개 (`.env.example`):
+환경변수 세 개 (`.env.example`):
 
 | 변수 | 기본 | 뜻 |
 |---|---|---|
-| `RCA_NAMESPACE` | `default` | RCA가 돌리는 **모든** kubectl 명령 끝에 `-n <값>`을 붙인다 (현재 한도 읽기·dry-run·실행·롤백). 카탈로그 템플릿에는 쓰지 않는다 |
-| `RCA_EXECUTE` | 없음 | `1`일 때만 실제 적용·롤백. 없으면 dry-run까지 (actions[0].executed null) |
+| `RCA_NAMESPACE` | `default` | RCA가 돌리는 **모든** kubectl 명령 끝에 `-n <값>`을 붙인다 (현재 한도 읽기·dry-run·실행·롤백·rollout status). 카탈로그 템플릿에는 쓰지 않는다 |
+| `RCA_KUBE_CONTEXT` | 없음 | (12/01, #59) 있으면 **모든** kubectl 명령에 `--context <값>`을 붙인다 — `KUBECONFIG`가 빠지면 kubectl 기본 컨텍스트(다른 사람 클러스터)로 명령이 나가던 문제. `RCA_EXECUTE=1`인데 이 값이 없으면 실제 적용·롤백을 **거부**한다 (`executed = {ok: null, reason: "RCA_KUBE_CONTEXT 없음 — 실제 실행 거부"}`, 롤백은 "악화 — 수동 롤백 필요", 로그 한 줄). dry-run까지는 그대로 |
+| `RCA_EXECUTE` | 없음 | `1`일 때만 실제 적용·롤백 (+ `RCA_KUBE_CONTEXT` 필요). 없으면 dry-run까지 (actions[0].executed null) |
 
-조치 한 번의 순서 (pipeline.run): 게이트 5단계 → 첫 `auto` 후보 → **`RCA_EXECUTE=1`이고 가정값이 없고 dry-run `ok`가 `True`(진짜 `--dry-run=server` 성공)일 때만** 카탈로그 `execute`를 돌린다.
+서버 시작 로그에 세 값이 한 줄로 찍힌다: `kubectl: namespace=train-ticket context=kind-aiops-mins RCA_EXECUTE=1` (컨텍스트 없이 `RCA_EXECUTE=1`이면 `… — 실제 적용·롤백은 거부됨 (…), dry-run 까지만`).
+
+조치 한 번의 순서 (pipeline.run): 게이트 5단계 → 첫 `auto` 후보 → **`RCA_EXECUTE=1`이고 `RCA_KUBE_CONTEXT`가 있고 가정값이 없고 dry-run `ok`가 `True`(진짜 `--dry-run=server` 성공)일 때만** 카탈로그 `execute`를 돌린다.
 dry-run `ok`가 `None`(kubectl·클러스터 없음)이면 `RCA_EXECUTE=1`이어도 실행하지 않는다. 실행 결과는 `actions[0].executed = {ok, command, output(마지막 줄), at}`.
-실패하면 `escalated` note `실행 실패: …` 이고 `metric.start_verification`은 보내지 않는다. 성공하면 지금처럼 `start_verification` → `verifying`.
+실패하면 `escalated` note `실행 실패: …` 이고 `metric.start_verification`은 보내지 않는다. 성공하면 `start_verification` → `verifying` — 단, 아래 롤아웃 대기 조치는 완료를 기다린 뒤.
+
+**롤아웃 대기 (12/01, #62)**: 12/01 A3 실행(00:58:55) 직후 `start_verification`을 보내 새 파드가 Ready(01:03) 되기 전에 +1(00:59:53)이 나왔다. 파드가 새로 뜨는 조치는 카탈로그 `actions.<id>.rollout_wait: true`
+(A1 scale_out · A3 raise_memory_limit · A6 restart_pod · A7 rolling_restart · A11 rollback — A12 pause는 파드가 안 바뀌어 false, 이유는 카탈로그 주석) — `execute`가 ok면 `kubectl rollout status deployment/<name> --timeout=<policy rollout_timeout_s>s`(600초 — 12/01 롤아웃이 약 4분)로 완료를 기다린 다음
+`start_verification`을 보낸다. **t0 = 롤아웃 완료 시각**, `action_started_at` = 실행 직전 시각. 기다리지 않는 조치와 dry-run은 두 값이 같다(파이프라인 시각). `actions[0]`에 `started_at`과 `rollout = {ok, waited_s, output, command, reason}`(안 기다리면 null)이 남는다.
+시간 안에 안 끝나거나 실패하면 `escalated` note `롤아웃 미완료 — 시간 초과 (601.2초, 최대 600초): error: timed out waiting for the condition (검증 안 함, 자동 롤백 없음, 사람 확인 필요)` — `start_verification`을 보내지 않고 자동 롤백도 하지 않는다 (적용은 된 상태, `executed.ok true`).
+기다리는 동안 `status: executing` — 같은 서비스 카드는 이 장애에 붙기만 하고(NO_RERUN), kubectl은 스레드(to_thread)라 다른 장애 처리는 막히지 않는다.
+로그: `rollout status 대기 A3 deployment/ts-order-service (최대 600초) — 끝난 뒤 검증 시작` → `rollout 완료 A3 (243.5초): deployment "ts-order-service" successfully rolled out` / `rollout 시간 초과 A3: …`.
 **가정값 금지 (11/19, #12)**: `state.assumed`(replicas·cpu_limit_cores)나 `actions[0].target.assumed`(memory_limit)가 비어 있지 않으면 `RCA_EXECUTE=1`이어도 실행하지 않는다 —
 dry-run까지만, `executed = {ok: null, reason: "가정값 있음 — 실행 안 함: memory_limit"}`. limit이 없는 Deployment가 그 예 (현재 한도를 모르니 되돌릴 값도 모름).
 

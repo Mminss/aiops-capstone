@@ -21,7 +21,9 @@
       −1 → rollback_command 있으면 rolled_back, 아니면 escalated, closed_at 있음, evaluation(store_evaluation 응답) 있음.
       실제 적용이 아니면(kubectl 없음 → dry-run 까지, CI scenario job 이 이 경우) outcome 과 무관하게 **열린** escalated(note "dry-run 까지만 — … 검증 결과(+1)는 참고",
       closed_at null — escalated_close_s 타이머와 닫기 전 확인이 닫는다) — 점수표 갱신 없음, store_evaluation 안 보냄(evaluation null).
-RCA_EXECUTE=1 이면 (kind 등 진짜 클러스터에서) 조치가 실제로 적용된다 — actions[0].executed 가 찍힌다.
+RCA_EXECUTE=1 + RCA_KUBE_CONTEXT(12/01 #59 — 없으면 실제 적용 거부, executed {ok null, reason}) 이면 (kind 등 진짜 클러스터에서) 조치가 실제로 적용된다 —
+      actions[0].executed 가 찍히고, 파드가 바뀌는 조치(A3 등, 카탈로그 rollout_wait)는 rollout status 완료를 기다린 뒤 검증 (#62: actions[0].rollout, t0 = 완료 시각,
+      started_at = 실행 직전). dry-run 이면 rollout null · t0 = started_at.
 """
 import asyncio
 import json
@@ -144,9 +146,9 @@ async def main(rca, outcome=1, approve=False):
             print(f"          {c['gate']} {c['name']:<8} {c['result']:<17} {c['reason']}")
     print("   actions:")
     for a in inc["actions"]:
-        print(f"     {a['action_id']} {a['name']} t0={a['t0']} dry_run.ok={a['dry_run']['ok']} "
+        print(f"     {a['action_id']} {a['name']} t0={a['t0']} started_at={a.get('started_at')} dry_run.ok={a['dry_run']['ok']} "
               f"parameters={a['parameters']} verification={a['verification']}\n       {a['dry_run']['command']}")
-        print(f"       executed={a.get('executed')}\n       rollback_command={a.get('rollback_command')}")
+        print(f"       executed={a.get('executed')}\n       rollout={a.get('rollout')}\n       rollback_command={a.get('rollback_command')}")
 
     expected = EXPECTED_STATUS[outcome]
     executed = bool(inc["actions"]) and executed_ok(inc["actions"][0])

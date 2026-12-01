@@ -89,6 +89,11 @@ class ActionCandidate:
         return dict(self.spec.get("parameters") or {})
 
     @property
+    def rollout_wait(self) -> bool:
+        """(12/01, #62) 실제 적용 뒤 `kubectl rollout status` 로 롤아웃 완료를 기다린 다음 검증을 시작하는 조치 — 카탈로그 rollout_wait. 없으면 False."""
+        return bool(self.spec.get("rollout_wait"))
+
+    @property
     def impact_check(self) -> list[str]:
         """(11/30) 게이트 2 영향 검토가 볼 값 — 카탈로그 impact_check, 없으면 IMPACT_CHECK_DEFAULT(replicas·cpu_ratio 둘 다).
         모르는 이름이 있으면 ValueError (추측하지 않는다)."""

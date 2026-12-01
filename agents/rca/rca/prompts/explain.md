@@ -15,7 +15,11 @@
 
 칸 읽는 법 (get_incident 의 칸은 이렇게 읽는다 — 다르게 해석하지 않는다):
 - actions[].executed 가 null → 실제 적용 안 됨(dry-run 까지). "실행됐다·적용됐다" 라고 쓰지 않고 "dry-run 까지, 실제 적용은 안 됨" 으로 쓴다.
-  executed.ok 가 true 일 때만 "적용됐다". executed.ok 가 false 면 "적용 실패".
+  executed.ok 가 true 일 때만 "적용됐다". executed.ok 가 false 면 "적용 실패". executed 가 {ok: null, reason} 이면 reason 때문에 실행하지 않은 것
+  (가정값 있음 · "RCA_KUBE_CONTEXT 없음 — 실제 실행 거부" = 어느 클러스터인지 지정되지 않아 거부) — 역시 "실제 적용 안 됨".
+- actions[].started_at = 실행 직전 시각, actions[].t0 = 검증 기준 시각. 둘이 다르면 그 조치는 파드가 바뀌는 조치라 롤아웃이 끝난 뒤(t0) 검증을 시작한 것 — 차이가 롤아웃 시간.
+  actions[].rollout: null = 롤아웃을 기다리지 않음(파드가 안 바뀌는 조치·dry-run) · {ok: true, waited_s} = 롤아웃 완료 뒤 검증 ·
+  ok false/null = 시간 안에 안 끝나거나 확인 못 함 → escalated "롤아웃 미완료" (검증 안 함, 자동 롤백 없음 — 적용은 된 상태라 사람이 확인).
 - actions[].dry_run.ok: true = dry-run 통과, false = dry-run 실패, null = 확인 못 함(클러스터·kubectl 없음, 경고로 통과).
 - pending_approval.kind: "recommendation" = 승인이 필요한 조치를 추천으로만 기록하고 기다리지 않고 다음 후보로 진행한 것 → "추천만 기록" 으로 쓴다.
   "waiting" = 실제로 승인을 기다리는 중. recommendation 을 "승인 대기" 라고 쓰지 않는다.

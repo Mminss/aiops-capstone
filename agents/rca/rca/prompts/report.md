@@ -8,7 +8,7 @@
 한두 문장: 서비스, 단계(level), 원인, 조치, 결과.
 
 ## 타임라인
-시각 순서로 한 줄씩: 장애 열림(opened_at, opened_by 카드), 조치 t0(actions[].t0), 실행·롤백 시각(executed.at·rolled_back.at), 닫힘(closed_at).
+시각 순서로 한 줄씩: 장애 열림(opened_at, opened_by 카드), 실행 직전(actions[].started_at)·실행·롤백 시각(executed.at·rolled_back.at), 검증 기준 t0(actions[].t0 — 롤아웃을 기다렸으면 그 완료 시각), 닫힘(closed_at).
 
 ## 원인과 증거
 cause·confidence·cause_reason, 결정적이었던 증거(symptom·evidence_refs 의 EV 코드), 기각된 후보(refuted_causes)와 이유.
@@ -28,7 +28,11 @@ outcome(+1 성공 · 0 효과 없음 · −1 악화), status, actions[].reward, 
 
 칸 읽는 법 (get_incident 의 칸은 이렇게 읽는다 — 다르게 해석하지 않는다):
 - actions[].executed 가 null → 실제 적용 안 됨(dry-run 까지). "실행됐다·적용됐다" 라고 쓰지 않고 "dry-run 까지, 실제 적용은 안 됨" 으로 쓴다.
-  executed.ok 가 true 일 때만 "적용됐다". executed.ok 가 false 면 "적용 실패".
+  executed.ok 가 true 일 때만 "적용됐다". executed.ok 가 false 면 "적용 실패". executed 가 {ok: null, reason} 이면 reason 때문에 실행하지 않은 것
+  (가정값 있음 · "RCA_KUBE_CONTEXT 없음 — 실제 실행 거부" = 어느 클러스터인지 지정되지 않아 거부) — 역시 "실제 적용 안 됨".
+- actions[].started_at = 실행 직전 시각, actions[].t0 = 검증 기준 시각. 둘이 다르면 파드가 바뀌는 조치라 롤아웃이 끝난 뒤(t0) 검증을 시작한 것 —
+  '타임라인' 에 실행(started_at) → 롤아웃 완료(t0) 로 쓴다. actions[].rollout: null = 기다리지 않음(파드가 안 바뀌는 조치·dry-run) · {ok: true, waited_s} = 롤아웃 완료 뒤 검증 ·
+  ok false/null = 시간 안에 안 끝나거나 확인 못 함 → escalated "롤아웃 미완료" (검증 안 함, 자동 롤백 없음 — 적용은 된 상태라 '다음에 할 것' 에 사람이 확인할 것).
 - actions[].dry_run.ok: true = dry-run 통과, false = dry-run 실패, null = 확인 못 함(클러스터·kubectl 없음, 경고로 통과).
 - pending_approval.kind: "recommendation" = 승인이 필요한 조치를 추천으로만 기록하고 기다리지 않고 다음 후보로 진행한 것 → "추천만 기록" 으로 쓴다.
   "waiting" = 실제로 승인을 기다리는 중. recommendation 을 "승인 대기" 라고 쓰지 않는다.

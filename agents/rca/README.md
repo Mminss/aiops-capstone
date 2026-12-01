@@ -27,7 +27,8 @@ pytest                               # 서버 없이 도구 함수 직접 검증
 | `METRIC_MCP_URL` `LOG_MCP_URL` `TRACE_MCP_URL` `KNOWLEDGE_MCP_URL` | `http://localhost:810N/mcp` | 상대 에이전트 주소 (5초 타임아웃, 실패하면 "확인 불가"로 진행) |
 | `RCA_HOST` · `RCA_PORT` | `127.0.0.1` · `8105` | RCA 서버 바인드 주소 |
 | `RCA_NAMESPACE` | `default` | kubectl 명령마다 붙는 `-n` |
-| `RCA_EXECUTE` | 없음 | `1`이면 게이트 auto + dry-run ok True 인 조치를 실제 적용 (아니면 dry-run까지) |
+| `RCA_KUBE_CONTEXT` | 없음 | 있으면 kubectl 명령마다 `--context <값>` (12/01 #59). `RCA_EXECUTE=1`인데 없으면 실제 적용·롤백 거부 (dry-run까지) |
+| `RCA_EXECUTE` | 없음 | `1`이면 게이트 auto + dry-run ok True 인 조치를 실제 적용 (아니면 dry-run까지). `RCA_KUBE_CONTEXT` 와 함께 |
 | `RCA_KILL_SWITCH` | 없음 | `1`이면 게이트 1에서 전부 멈춤 |
 | `RCA_APPROVAL_MODE` | policy.yaml `approval.mode` (recommend) | `recommend` 추천만 기록 + auto 즉시 · `wait` 첫 require_approval 에서 승인 대기 |
 | `RCA_LLM_PROVIDER` | `none` | `anthropic` · `openai` · `none`. none 이면 LLM 호출 자체가 없다 (규칙만, 지금과 같은 동작) |
@@ -79,7 +80,8 @@ outcome 0·−1이면 `escalated`(note "조치 효과 없음" / "악화 — 수�
 검증 카드가 `policy.yaml verification_timeout_s`(180초) 안에 안 오면 `escalated` "검증 응답 없음"으로 닫힌다.
 파이프라인이 `escalated`로 끝난 장애(원인 불명 L2+·auto 후보 없음·실행 실패 등)는 **마지막 카드**에서 `policy.yaml escalated_close_s`(600초) 조용하면 닫힌다(note 유지) — 그 뒤 같은 서비스 카드는 새 INC
 (직전 장애가 `relink_s` 안에 닫혔으면 `previous_incident_id`로 연결하고, 앞 장애의 마지막 카드부터 `evidence_reuse_s` 안에 받은 카드의 증거를 이어받는다 → `get_incident.inherited_evidence`).
-닫기 직전에는 최근 `escalated_recheck_window_s`(300초)를 `metric.get_burn_rate`(1h·6h만 — 3d는 회복 뒤에도 오래 1을 넘는다)·`trace.get_evidence`로 한 번 더 본다 — 아직 이상(증거 있음·burn rate 단계 ≥ 1)이면 "닫기 보류"로 두고 600초 뒤 다시,
+닫기 직전에는 최근 `escalated_recheck_window_s`(300초)를 한 번 더 본다 — `trace.get_evidence`에 증거가 있거나, `metric.get_series`의 최근 값(p99_ms·error_rate 마지막 값)이 `metric.get_baseline`(장애 열린 시각 기준)의 평소 p95보다
+`policy.yaml escalated_recheck`의 배수(1.5)·최소 차이(100ms·0.01) 이상 높으면 "닫기 보류"로 두고 600초 뒤 다시 (12/01 #61 — burn rate 1h는 누적이라 회복 뒤에도 최대 1시간 높아 안 쓴다. baseline이 없으면 Metric 쪽은 확인 불가 → Trace만으로),
 둘 다 확인 불가면 닫고, 열린 뒤 `escalated_max_open_s`(3600초)를 넘으면 확인 없이 닫는다 (11/30). 원인이 없는 채 열려 있는 장애는 `rediagnose_s`(120초)마다 다시 진단하고,
 L1 `diagnosing`은 `diagnosing_close_s`(1800초) 안에 조치 단계로 못 가면 `expired`로 닫힌다. 로그는 stdout 과 `data/rca.log`(`RCA_LOG_FILE`) 양쪽에, 시각은 UTC ms Z.
 판정 기록은 `data/gate_decisions.jsonl`, 점수표는 `data/scoreboard.json`·`score_history.jsonl`, 마지막 INC 번호는 `data/incident_seq.json`(재시작 뒤 이어 감, 지우면 001부터) (모두 gitignore).
@@ -116,19 +118,25 @@ RCA_APPROVAL_MODE=wait python -m rca.server                 # HTTP 서버를 wai
 
 ## 실제 실행 켜기 (kind 등 진짜 클러스터, SPEC 8절)
 
-기본은 **dry-run까지**다. 아래 둘을 켜면 게이트가 `auto`이고 `--dry-run=server`가 진짜로 성공한 조치만 실제로 적용한다.
+기본은 **dry-run까지**다. 아래를 켜면 게이트가 `auto`이고 `--dry-run=server`가 진짜로 성공한 조치만 실제로 적용한다.
 
 ```bash
 export RCA_NAMESPACE=default      # kubectl 명령마다 -n 으로 붙음. 기본 default (Windows: $env:RCA_NAMESPACE = "default")
+export RCA_KUBE_CONTEXT=kind-aiops  # kubectl 명령마다 --context 로 붙음 (12/01 #59). 없으면 RCA_EXECUTE=1 이어도 실제 적용·롤백 거부 — 다른 사람 클러스터로 안 나가게
 export RCA_EXECUTE=1              # 이게 없으면 execute·rollback 은 무조건 거부
 export KUBECONFIG=...             # 최소 권한 계정 권장 — deploy/README.md (rca-actuator ServiceAccount)
-python tests/run_scenario.py --inproc               # A3: 현재 한도 2Gi → 3072Mi 로 실제 적용, 검증 +1 → resolved
+python tests/run_scenario.py --inproc               # A3: 현재 한도 2Gi → 3072Mi 로 실제 적용, rollout status 완료 뒤 검증 +1 → resolved
 python tests/run_scenario.py --inproc --outcome -1  # 검증 −1 → rollback_command(이전 한도) 실행 → rolled_back
 ```
+
+서버 시작 로그 `kubectl: namespace=… context=… RCA_EXECUTE=…` 한 줄로 어느 클러스터에 명령이 나가는지 확인한다.
 
 주의:
 - `RCA_EXECUTE=1`은 **Deployment를 진짜로 바꾼다** (파드가 롤링 교체된다). 시연 뒤엔 환경변수를 지우고 한도·replicas를 확인할 것.
 - dry-run이 `ok None`(kubectl·클러스터 없음)이면 `RCA_EXECUTE=1`이어도 실행하지 않는다. 실패하면 `escalated` "실행 실패".
+- **파드가 바뀌는 조치(A1·A3·A6·A7·A11, 카탈로그 `rollout_wait`)는 롤아웃이 끝난 뒤 검증을 시작한다** (12/01 #62 — A3 실행 직후 검증해 새 파드 Ready 전에 +1이 났다).
+  `kubectl rollout status --timeout=<policy rollout_timeout_s>s`(600초)를 기다려 끝난 시각을 `t0`으로, 실행 직전 시각을 `action_started_at`으로 `start_verification`에 보낸다 (`actions[0].started_at`·`rollout {ok, waited_s, output}`).
+  시간 안에 안 끝나면 `escalated` "롤아웃 미완료 — …" (검증 안 함, 자동 롤백 없음). 기다리는 동안 `executing` — 같은 서비스 카드는 붙기만, 다른 장애는 막히지 않는다.
 - **가정값이 하나라도 있으면 실행하지 않는다** (replicas·CPU limit·메모리 한도 중 Deployment에서 못 읽어 policy 값을 쓴 것).
   `executed = {ok: null, reason: "가정값 있음 — 실행 안 함: memory_limit"}`, 롤백 명령도 없음(null). limit 없는 Deployment가 그 경우.
 - 닫힌 장애에 `revised: true` 검증 카드(Metric 정정)가 오면: −1은 실행됐으면 롤백 → `rolled_back`, 0은 `escalated` "정정 — 조치 효과 없음",

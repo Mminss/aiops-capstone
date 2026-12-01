@@ -12,7 +12,7 @@ from rca.planner import load_policy
 
 from tests.cards import log_detection, log_prediction, metric_prediction, trace_detection
 from tests.test_actuator import fake_deployment
-from tests.test_evidence import NOW, fake_agents, incident
+from tests.test_evidence import NOW, fake_agents, incident, mock_tool
 
 
 async def settle(inc, decision="reject"):
@@ -60,8 +60,10 @@ def test_full_run_reaches_verifying(monkeypatch, capsys, trace_available, expect
     assert a["verification"] == {"accepted": True, "max_wait_s": 120}
     sv = [args for ag, t, args in calls if (ag, t) == ("metric", "start_verification")]
     assert sv == [{"incident_id": inc.incident_id, "service": "ts-order-service", "action_id": "A3", "t0": a["t0"],
+                   "action_started_at": a["t0"],                                                   # dry-run → t0 와 같다 (#62)
                    "target": "deployment/ts-order-service", "parameters": {"memory": "1Gi"},      # kubectl 없음 → default_value
                    "affected_services": expected_services, "level": 2}]
+    assert a["started_at"] == a["t0"] and a["rollout"] is None
     assert a["parameters"] == {"memory": "1Gi"} and a["target"]["assumed"] == ["memory_limit"]
 
 
@@ -173,7 +175,7 @@ def test_metric_silent_at_verification_escalates(monkeypatch, capsys):
     async def acall(agent, tool, timeout_s=5, **args):
         if tool == "start_verification":
             return None
-        return await MockServer(agent, 0).call_tool(tool, args)
+        return await mock_tool(agent, tool, args)
 
     monkeypatch.setattr(clients, "acall", acall)
     inc = run(incident(log_prediction(), metric_prediction()))
@@ -278,17 +280,20 @@ def test_execute_runs_when_enabled_and_dry_run_ok(monkeypatch, capsys):
     fake_agents(monkeypatch)
     ran = fake_deployment(monkeypatch)                                 # get -o json: replicas 2 · cpu 2 · memory 2Gi, dry-run·execute 는 returncode 0
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     inc = run(incident(log_prediction(), metric_prediction()))
     assert inc.status == "verifying"
     a = inc.actions[0]
     assert a["action_id"] == "A3" and a["dry_run"]["ok"] is True
     assert a["executed"]["ok"] is True and a["executed"]["at"] and a["executed"]["output"] == ""
-    assert a["executed"]["command"] == "kubectl set resources deployment/ts-order-service --limits=memory=3072Mi -n default"
+    assert a["executed"]["command"] == "kubectl set resources deployment/ts-order-service --limits=memory=3072Mi -n default --context kind-aiops"
     assert a["rollback_command"] == "kubectl set resources deployment/ts-order-service --limits=memory=2Gi"   # 실행 전 한도
     assert a["rolled_back"] is None
     cmds = kubectl_commands(ran)
-    assert cmds[-1] == a["executed"]["command"]                                    # 실제 적용은 맨 마지막, --dry-run 없이
-    assert len(cmds) == 3 and all("--dry-run=server" in c for c in cmds[:-1])       # 그 앞은 A11·A3 dry-run 뿐
+    assert cmds[-2] == a["executed"]["command"]                                    # 실제 적용은 dry-run 뒤, --dry-run 없이
+    assert cmds[-1] == a["rollout"]["command"] == "kubectl rollout status deployment/ts-order-service --timeout=600s -n default --context kind-aiops"
+    assert len(cmds) == 4 and all("--dry-run=server" in c for c in cmds[:-2])       # 그 앞은 A11·A3 dry-run 뿐
+    assert a["rollout"]["ok"] is True and a["started_at"] <= a["t0"]                # A3 는 rollout_wait — 완료 뒤 t0 (#62, 아래 전용 테스트)
     assert "execute A3: ok=True" in capsys.readouterr().out
 
 
@@ -308,6 +313,7 @@ def test_execute_skipped_when_dry_run_not_confirmed(monkeypatch, capsys):
     ran = fake_deployment(monkeypatch)
     monkeypatch.setattr(actuator, "dry_run", lambda c, t: {"ok": None, "command": "x --dry-run=server", "output": "클러스터 없음", "reason": "클러스터 없음"})
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert inc.status == "verifying" and a["dry_run"]["ok"] is None and a["executed"] is None
@@ -321,6 +327,7 @@ def test_execute_refused_when_any_value_is_assumed(monkeypatch, capsys):
     fake_agents(monkeypatch)
     ran = fake_deployment(monkeypatch, replicas=2, cpu="2", memory=None)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert inc.status == "verifying" and a["action_id"] == "A3"
@@ -335,11 +342,134 @@ def test_execute_refused_when_replicas_or_cpu_limit_assumed(monkeypatch, capsys)
     """kubectl 없음 → replicas·cpu_limit_cores·memory_limit 전부 가정값 → 순서대로 reason 에."""
     fake_agents(monkeypatch)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert a["executed"] == {"ok": None, "reason": "가정값 있음 — 실행 안 함: replicas, cpu_limit_cores, memory_limit"}
     assert a["rollback_command"] is None
 
+
+# ---- (12/01, #59) RCA_EXECUTE=1 인데 RCA_KUBE_CONTEXT 가 없으면 실제 적용 안 함 (dry-run 까지, 가정값 경로와 같은 모양) ----
+def test_execute_skipped_without_kube_context(monkeypatch, capsys):
+    calls = fake_agents(monkeypatch)
+    ran = fake_deployment(monkeypatch)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.delenv("RCA_KUBE_CONTEXT", raising=False)
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert inc.status == "verifying" and a["dry_run"]["ok"] is True and a["target"]["assumed"] == []
+    assert a["executed"] == {"ok": None, "reason": "RCA_KUBE_CONTEXT 없음 — 실제 실행 거부"} and a["rollout"] is None
+    assert a["t0"] == a["started_at"] == "2026-11-09T05:22:00.000Z"
+    assert all("--dry-run=server" in c for c in kubectl_commands(ran)) and not any("--context" in c for c in kubectl_commands(ran))
+    assert not pipeline.action_executed(inc)
+    sv = [a_ for ag, t, a_ in calls if (ag, t) == ("metric", "start_verification")]
+    assert len(sv) == 1 and sv[0]["t0"] == sv[0]["action_started_at"]
+    assert "execute A3 건너뜀 — RCA_KUBE_CONTEXT 없음 — 실제 실행 거부 (dry-run 까지)" in capsys.readouterr().out
+
+
+# ---- (12/01, #62) 파드가 바뀌는 조치는 롤아웃이 끝난 뒤 검증을 시작한다 ----
+def fake_rollout(monkeypatch, status_rc=0, delay=0.0, stderr="", service="ts-order-service"):
+    """fake_deployment 와 같은데 `rollout status deployment/<service>` 만 따로: rc 와 지연(초, 스레드 안 sleep). 끝난 시각을 done_at 에 남긴다."""
+    import subprocess
+    from datetime import datetime, timezone
+    from tests.test_actuator import deployment_json
+    ran, done_at = [], []
+    body = deployment_json()
+
+    def run_(args, **kw):
+        ran.append(args)
+        if args[1:3] == ["rollout", "status"] and f"deployment/{service}" in args:
+            time.sleep(delay)
+            done_at.append(datetime.now(timezone.utc))
+            return subprocess.CompletedProcess(args, status_rc, "" if status_rc else f'deployment "{service}" successfully rolled out', stderr)
+        out = body if (args[1] == "get" and "json" in args) else ""
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(actuator.shutil, "which", lambda name: "C:/bin/kubectl.exe")
+    monkeypatch.setattr(actuator.subprocess, "run", run_)
+    return ran, done_at
+
+
+def test_rollout_wait_sets_t0_to_completion_and_started_at_to_before_execute(monkeypatch, capsys):
+    """A3(rollout_wait) 실제 적용 → rollout status 가 끝난 시각이 t0, 실행 직전 시각이 action_started_at. 둘 다 start_verification 에 간다."""
+    from datetime import datetime, timezone
+    calls = fake_agents(monkeypatch)
+    ran, done_at = fake_rollout(monkeypatch, delay=0.2)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
+    before = datetime.now(timezone.utc)
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert inc.status == "verifying" and a["action_id"] == "A3" and a["executed"]["ok"] is True
+    parse = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))                    # noqa: E731
+    ms = timedelta(milliseconds=1)                                                          # iso() 는 ms 로 내림 — 같은 ms 안이면 같게 보인다
+    assert len(done_at) == 1 and before - ms <= parse(a["started_at"]) < done_at[0] - timedelta(seconds=0.19) <= parse(a["t0"]) + ms
+    assert parse(a["started_at"]) <= parse(a["executed"]["at"]) <= parse(a["t0"])           # 실행 전 → 실행 → 롤아웃 완료
+    assert parse(a["t0"]) - parse(a["started_at"]) >= timedelta(seconds=0.19)               # 둘의 차이 = 롤아웃 시간
+    assert a["rollout"]["ok"] is True and a["rollout"]["waited_s"] >= 0.2 and a["rollout"]["reason"] is None
+    assert a["rollout"]["output"] == 'deployment "ts-order-service" successfully rolled out'
+    assert a["rollout"]["command"] == "kubectl rollout status deployment/ts-order-service --timeout=600s -n default --context kind-aiops"
+    assert kubectl_commands(ran)[-2:] == [a["executed"]["command"], a["rollout"]["command"]]    # 실행 바로 뒤에 rollout status
+    sv = [x for ag, t, x in calls if (ag, t) == ("metric", "start_verification")]
+    assert len(sv) == 1 and sv[0]["t0"] == a["t0"] and sv[0]["action_started_at"] == a["started_at"] and sv[0]["t0"] != sv[0]["action_started_at"]
+    out = capsys.readouterr().out
+    assert f"{inc.incident_id} rollout status 대기 A3 deployment/ts-order-service (최대 600초) — 끝난 뒤 검증 시작" in out
+    assert f"{inc.incident_id} rollout 완료 A3 (" in out and f"start_verification 보냄 action=A3 t0={a['t0']} action_started_at={a['started_at']}" in out
+
+
+def test_rollout_timeout_escalates_without_verification_or_rollback(monkeypatch, capsys):
+    """시간 안에 안 끝나면 escalated "롤아웃 미완료 — 시간 초과 …": start_verification 안 보냄, 자동 롤백 없음, 적용은 된 채(executed ok true)."""
+    calls = fake_agents(monkeypatch)
+    ran, _ = fake_rollout(monkeypatch, status_rc=1, stderr="error: timed out waiting for the condition")
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "rollout_timeout_s": 7})
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert inc.status == "escalated" and inc.is_open
+    assert inc.note.startswith("롤아웃 미완료 — 시간 초과 (") and inc.note.endswith("최대 7초): error: timed out waiting for the condition (검증 안 함, 자동 롤백 없음, 사람 확인 필요)")
+    assert a["executed"]["ok"] is True and pipeline.action_executed(inc) and a["rolled_back"] is None and a["verification"] is None
+    assert a["rollout"]["ok"] is False and a["rollout"]["reason"] == inc.note[len("롤아웃 미완료 — "):-len(" (검증 안 함, 자동 롤백 없음, 사람 확인 필요)")]
+    assert a["rollout"]["command"].endswith("--timeout=7s -n default --context kind-aiops") and a["t0"] == a["started_at"]
+    assert not any((ag, t) == ("metric", "start_verification") for ag, t, _ in calls)
+    assert not any("--limits=memory=2Gi" in c for c in kubectl_commands(ran))           # 롤백 명령 안 나감
+    out = capsys.readouterr().out
+    assert f"{inc.incident_id} rollout 시간 초과 A3: 시간 초과 (" in out and f"{inc.incident_id} escalated: 롤아웃 미완료" in out
+
+
+def test_rollout_failure_or_unknown_also_escalates(monkeypatch, capsys):
+    """rollout status 가 다른 이유로 실패(rc 1, 시간 초과 아님)하거나 확인 불가(클러스터 없음)여도 escalated — 검증은 시작하지 않는다."""
+    fake_agents(monkeypatch)
+    fake_rollout(monkeypatch, status_rc=1, stderr='Error from server (NotFound): deployments.apps "ts-order-service" not found')
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    assert inc.status == "escalated" and inc.note.startswith("롤아웃 미완료 — 실패 (") and "NotFound" in inc.note
+    fake_rollout(monkeypatch, status_rc=1, stderr="Unable to connect to the server: dial tcp 127.0.0.1:6443: connect: connection refused")
+    inc2 = run(incident(log_prediction(), metric_prediction()))
+    assert inc2.status == "escalated" and inc2.note.startswith("롤아웃 미완료 — 확인 불가 (") and inc2.actions[0]["rollout"]["ok"] is None
+
+
+def test_action_without_rollout_wait_verifies_at_once(monkeypatch, capsys):
+    """rollout_wait 가 없는 조치는 지금처럼 실행 직후 검증 — rollout status 안 돌고 t0 = action_started_at = 파이프라인 시각, rollout null."""
+    from rca.planner import ActionCandidate
+    calls = fake_agents(monkeypatch)
+    ran, done_at = fake_rollout(monkeypatch, delay=0.2)
+    monkeypatch.setattr(ActionCandidate, "rollout_wait", property(lambda self: False))      # A3 를 '기다리지 않는 조치' 로
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
+    inc = run(incident(log_prediction(), metric_prediction()))
+    a = inc.actions[0]
+    assert inc.status == "verifying" and a["executed"]["ok"] is True and a["rollout"] is None and done_at == []
+    assert a["t0"] == a["started_at"] == "2026-11-09T05:22:00.000Z"
+    assert not any("rollout status" in c for c in kubectl_commands(ran))
+    sv = [x for ag, t, x in calls if (ag, t) == ("metric", "start_verification")][0]
+    assert sv["t0"] == sv["action_started_at"] == a["t0"]
+    assert "rollout status 대기" not in capsys.readouterr().out
+    for aid, expect in (("A1", True), ("A3", True), ("A6", True), ("A7", True), ("A11", True), ("A12", False), ("A18", False)):
+        from rca.planner import load_catalog
+        assert bool(load_catalog()["actions"][aid].get("rollout_wait")) is expect, aid        # 카탈로그: 파드가 바뀌는 조치만
 
 # ---- 파이프라인 escalated 는 policy escalated_close_s 뒤 closed_at (note 유지). L1 원인 불명 diagnosing 은 그대로 ----
 def test_escalated_closes_after_timeout_keeping_note(monkeypatch, capsys):
@@ -397,6 +527,7 @@ def test_execute_failure_escalates(monkeypatch, capsys):
 
     monkeypatch.setattr(actuator.subprocess, "run", run_)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     inc = run(incident(log_prediction(), metric_prediction()))
     a = inc.actions[0]
     assert inc.status == "escalated" and inc.note.startswith("실행 실패: ") and "Forbidden" in inc.note
@@ -573,17 +704,20 @@ def test_approve_runs_approved_candidate_through_execute_path(wait_mode, monkeyp
     calls = fake_agents(monkeypatch)
     ran = fake_deployment(monkeypatch)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     inc = run(incident(log_prediction(), metric_prediction()), decision=None)
     assert inc.status == "awaiting_approval"
     asyncio.run(pipeline.decide(inc, "approve", approver="minhyuk", note="배포 직후라 롤백 OK", now=NOW))
     assert inc.status == "verifying" and inc.pending_approval is None and inc.approval_ctx is None and inc.approval_timer is None
     a = inc.actions[0]
-    assert a["action_id"] == "A11" and a["gate"] == "require_approval" and a["t0"] == "2026-11-09T05:22:00.000Z"
-    assert a["executed"]["ok"] is True
-    assert a["executed"]["command"] == "kubectl rollout undo deployment/ts-order-service -n default"
+    assert a["action_id"] == "A11" and a["gate"] == "require_approval"
+    assert a["t0"] >= a["started_at"] > "2026-11-09T05:22:00.000Z"                 # A11 은 rollout_wait — 실제 시각으로 (실행 직전 < 완료)
+    assert a["executed"]["ok"] is True and a["rollout"]["ok"] is True
+    assert a["executed"]["command"] == "kubectl rollout undo deployment/ts-order-service -n default --context kind-aiops"
     assert a["rollback_command"] is None                                             # A11 은 rollback_cmd 없음
-    undo_dry = "kubectl rollout undo deployment/ts-order-service --dry-run=server -n default"
-    assert kubectl_commands(ran) == [undo_dry, undo_dry, a["executed"]["command"]]   # 대기 때 dry-run · 승인 뒤 다시 dry-run · 실행. A3 dry-run 은 안 돌았다
+    undo_dry = "kubectl rollout undo deployment/ts-order-service --dry-run=server -n default --context kind-aiops"
+    status = "kubectl rollout status deployment/ts-order-service --timeout=600s -n default --context kind-aiops"
+    assert kubectl_commands(ran) == [undo_dry, undo_dry, a["executed"]["command"], status]   # 대기 때 dry-run · 승인 뒤 다시 dry-run · 실행 · 롤아웃 대기. A3 dry-run 은 안 돌았다
     assert len([x for x in ran if x[1] == "get"]) == 2                               # Deployment snapshot 도 승인 뒤 한 번 더
     d = inc.gate_decisions[0]
     assert d["action_id"] == "A11" and d["approved_by"] == "minhyuk" and d["approved_at"] == "2026-11-09T05:22:00.000Z"
@@ -601,6 +735,7 @@ def test_approve_still_refuses_execute_with_assumed_values(wait_mode, monkeypatc
     fake_agents(monkeypatch)
     fake_deployment(monkeypatch, replicas=None)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     inc = run(incident(log_prediction(), metric_prediction()), decision="approve")
     a = inc.actions[0]
     assert inc.status == "verifying" and a["action_id"] == "A11" and a["dry_run"]["ok"] is True
@@ -615,6 +750,7 @@ def _recheck_flow(monkeypatch, fail_undo=True, env="1"):
     monkeypatch.setenv("RCA_APPROVAL_MODE", "wait")
     if env:
         monkeypatch.setenv("RCA_EXECUTE", "1")
+        monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     inc = run(incident(log_prediction(), metric_prediction()), decision=None)
     before = len(ran)
     real_run = actuator.subprocess.run
@@ -679,6 +815,7 @@ def test_approve_recheck_unconfirmed_with_execute_env_moves_to_next_candidate(wa
     """RCA_EXECUTE=1 + kubectl 없음 → 승인 뒤 dry-run ok None 은 True 가 아니므로 실행하지 않고 다음 후보 (실제 적용 모드는 True 만 인정)."""
     fake_agents(monkeypatch)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
     inc = run(incident(log_prediction(), metric_prediction()), decision="approve")
     assert inc.status == "verifying" and inc.actions[0]["action_id"] == "A3"
     assert inc.note.startswith("승인 뒤 dry-run 실패 (A11: kubectl 없음")
@@ -983,10 +1120,18 @@ def test_level_excluded_candidate_keeps_waiting_at_level_1(monkeypatch, capsys):
     assert inc2.status == "escalated" and inc2.note == "단계 2에서 낼 수 있는 조치 후보 없음"
 
 
-# ---- (11/30, #51 2번) escalated 닫기 전 확인: 최근 구간이 아직 이상이면 닫지 않는다 · 정상·확인 불가·최대 시간 초과면 닫는다 ----
-def recheck_agents(monkeypatch, burn=None, trace=(), down=()):
-    """metric.get_burn_rate → burn(최상위 availability, None 이면 mock 값 1.4/0.6/0.3 = 단계 0) · trace.get_evidence → trace 코드들. down 은 None."""
+# ---- (11/30 #51 2번 · 12/01 #61) escalated 닫기 전 확인: 최근 구간이 아직 이상이면 닫지 않는다 · 정상·확인 불가·최대 시간 초과면 닫는다 ----
+# Metric 쪽은 burn rate 가 아니라 get_series 의 최근 값 vs get_baseline 의 평소 p95 (1h 소진율은 누적이라 회복 뒤에도 최대 1시간 높게 남는다 — 12/01)
+NORMAL_SERIES = {"p99_ms": [95.0, None, 90.0, 88.0], "error_rate": [0.0, 0.001, None]}      # 마지막 값(null 제외) 88 · 0.001
+NORMAL_BASELINE = {"p99_ms": 80.0, "error_rate": 0.001}                                     # 기준 = max(p95×1.5, p95+min_abs) → 180 · 0.011
+
+
+def recheck_agents(monkeypatch, series=None, baseline=None, burn=None, trace=(), down=(), no_baseline=False):
+    """metric.get_series → context 에 series(지표별 값 목록, 기본 NORMAL_SERIES) · metric.get_baseline → context.metrics 의 p95(기본 NORMAL_BASELINE,
+    no_baseline 이면 None) · metric.get_burn_rate → burn(기본 mock 값 1.4 — 닫기 전 확인은 이제 안 부른다) · trace.get_evidence → trace 코드들. down 은 None."""
     calls = []
+    series = NORMAL_SERIES if series is None else series
+    baseline = NORMAL_BASELINE if baseline is None else baseline
 
     async def acall(agent, tool, timeout_s=5, **args):
         calls.append((agent, tool, args))
@@ -994,6 +1139,14 @@ def recheck_agents(monkeypatch, burn=None, trace=(), down=()):
             return None
         if (agent, tool) == ("metric", "get_burn_rate"):
             return {"type": "none", "source": "metric", "availability": burn or {"1h": 1.4, "6h": 0.6, "3d": 0.3}}
+        if (agent, tool) == ("metric", "get_series"):
+            return {"type": "none", "source": "metric", "context": {"step_s": args.get("step_s"), "start": args.get("from"), "missing": [],
+                                                                    **{m: series.get(m, []) for m in args["metrics"]}}}
+        if (agent, tool) == ("metric", "get_baseline"):
+            if no_baseline:
+                return None
+            return {"type": "none", "source": "metric", "context": {"baseline_window": {"from": "x", "to": "y"}, "precursors": [],
+                                                                    "metrics": [{"metric": m, "p50": None, "p95": v} for m, v in baseline.items()]}}
         if (agent, tool) == ("trace", "get_evidence"):
             return {"type": "none", "source": "trace", "evidence": [
                 {"id": f"tr-ev-{n}", "ev_code": code, "detail": code, "data": {"caller": "ts-gateway-service", "callee": "ts-order-service"}}
@@ -1018,8 +1171,14 @@ def escalated_now(monkeypatch, close_s=0.1, **pol):
     return inc, now
 
 
+def rechecks_of(calls, start=0):
+    """닫기 전 확인에서 부른 (agent, tool) 순서 — start 번째 호출부터."""
+    return [(ag, t) for ag, t, _ in calls[start:] if t in ("get_series", "get_baseline", "get_evidence", "get_burn_rate") and ag in ("metric", "trace")]
+
+
 def test_escalated_close_is_held_while_trace_still_shows_delay(monkeypatch, capsys):
-    """route 지연이 이어지는 동안(카드는 안 옴) 닫기 타이머가 끝나도 trace 에 최근 EV-12 가 있으면 닫지 않고 타이머를 다시 건다."""
+    """route 지연이 이어지는 동안(카드는 안 옴) 닫기 타이머가 끝나도 trace 에 최근 EV-12 가 있으면 닫지 않고 타이머를 다시 건다.
+    확인 재료는 metric.get_series(최근 300초, p99_ms·error_rate) · metric.get_baseline(at=opened_at) · trace.get_evidence(최근 300초) — get_burn_rate 는 안 부른다."""
     from datetime import datetime, timezone
     calls = recheck_agents(monkeypatch, trace=("EV-12",))
     inc, now = escalated_now(monkeypatch)
@@ -1027,6 +1186,7 @@ def test_escalated_close_is_held_while_trace_still_shows_delay(monkeypatch, caps
     async def main():
         await pipeline.run(inc, now=now)
         assert inc.status == "escalated" and inc.is_open and inc.escalate_timer is not None
+        after_run = len(calls)
         await asyncio.sleep(0.25)                                       # 0.1 · 0.2 두 번 확인 → 둘 다 보류
         held_at, timer = inc.close_held_at, inc.escalate_timer
         assert inc.is_open and held_at is not None and timer is not None and not timer.done()
@@ -1035,24 +1195,47 @@ def test_escalated_close_is_held_while_trace_still_shows_delay(monkeypatch, caps
         pipeline.escalate(inc, "원인 없음 (원인 불명)", pipeline.load_policy(), datetime.now(timezone.utc))
         await asyncio.sleep(0.01)                                       # 보류 시각 기준이 아니면(마지막 카드 기준) 기한이 지나 바로 확인을 돌았을 것
         assert len(calls) == n and inc.is_open
-        return held_at
+        return after_run
 
-    held_at = asyncio.run(main())
+    after_run = asyncio.run(main())
     assert inc.status == "escalated" and inc.closed_at is None
-    rechecks = [(ag, t, a) for ag, t, a in calls if t in ("get_burn_rate", "get_evidence") and ag in ("metric", "trace")]
-    assert [(ag, t) for ag, t, _ in rechecks][-2:] == [("metric", "get_burn_rate"), ("trace", "get_evidence")]
-    tr = rechecks[-1][2]
-    assert set(tr) == {"service", "incident_id", "from", "to"} and tr["service"] == "ts-order-service"
-    f, t = (datetime.fromisoformat(tr[k].replace("Z", "+00:00")) for k in ("from", "to"))
+    assert rechecks_of(calls, after_run) == [("metric", "get_series"), ("metric", "get_baseline"), ("trace", "get_evidence")] * 2
+    se, ba, tr = (a for ag, t, a in calls[after_run:after_run + 3])
+    assert se["service"] == "ts-order-service" and se["metrics"] == ["p99_ms", "error_rate"] and se["step_s"] == 5
+    f, t = (datetime.fromisoformat(se[k].replace("Z", "+00:00")) for k in ("from", "to"))
     assert abs((t - f).total_seconds() - 300) < 1                       # [now−window, now)
+    assert ba == {"service": "ts-order-service", "at": pipeline.iso(inc.opened_at), "incident_id": inc.incident_id}   # 평소 = 장애 열린 시각 기준
+    assert set(tr) == {"service", "incident_id", "from", "to"} and tr["from"] == se["from"] and tr["to"] == se["to"]
     out = capsys.readouterr().out
     assert f"{inc.incident_id} 닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12 (0.1초 뒤 다시 확인)" in out
+    assert "닫기 전 확인 metric (최근 300초 마지막 값, ×1.5 이고 +min_abs 이상이면 이상): p99_ms 최근 88 / 평소 p95 80 (기준 ≥ 180) 정상 · " \
+           "error_rate 최근 0.001 / 평소 p95 0.001 (기준 ≥ 0.011) 정상" in out
     assert "escalated 닫음" not in out
 
 
-def test_escalated_close_is_held_on_burn_rate_level_alone(monkeypatch, capsys):
-    """trace 는 정상인데 burn rate 1h 가 단계 3(≥ 14.4) → 보류. level.py 를 호출만 (새 LevelJudge). 로그엔 본 값(1h·6h)만."""
-    recheck_agents(monkeypatch, burn={"1h": 15.0, "6h": 1.5, "3d": 0.4})
+def test_recovered_recent_values_close_even_if_burn_rate_1h_is_high(monkeypatch, capsys):
+    """(#61) 회복 뒤: 최근 값은 정상인데 1h 소진율은 아직 높음(누적) → 닫힌다. burn rate 는 닫기 전 확인에서 아예 안 부른다."""
+    calls = recheck_agents(monkeypatch, burn={"1h": 15.0, "6h": 6.5, "3d": 1.8})      # 11/30 기준이면 단계 3 → 보류였을 값
+    inc, now = escalated_now(monkeypatch)
+
+    async def main():
+        await pipeline.run(inc, now=now)
+        n = len(calls)
+        await asyncio.sleep(0.2)
+        return n
+
+    after_run = asyncio.run(main())
+    assert inc.status == "escalated" and inc.closed_at is not None and inc.close_held_at is None
+    assert ("metric", "get_burn_rate") not in rechecks_of(calls, after_run)
+    out = capsys.readouterr().out
+    assert "닫기 보류" not in out and "burn rate" not in out
+    assert f"{inc.incident_id} escalated 닫음 (마지막 카드 뒤 0.1초 경과 · 최근 300초 정상)" in out
+    assert "p99_ms 최근 88 / 평소 p95 80 (기준 ≥ 180) 정상" in out
+
+
+def test_recent_p99_above_baseline_holds(monkeypatch, capsys):
+    """최근 p99 가 평소 p95 의 1.5배 이상이고 100ms 넘게 높으면 보류. 로그에 본 값과 기준."""
+    recheck_agents(monkeypatch, series={"p99_ms": [100.0, 400.0, 420.0], "error_rate": [0.0, 0.0]})
     inc, now = escalated_now(monkeypatch)
 
     async def main():
@@ -1061,37 +1244,87 @@ def test_escalated_close_is_held_on_burn_rate_level_alone(monkeypatch, capsys):
         return inc.is_open
 
     assert asyncio.run(main()) is True
-    assert "닫기 보류 — 아직 이상: burn rate 단계 3 ({'1h': 15.0, '6h': 1.5})" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "닫기 보류 — 아직 이상: p99_ms 최근 420 ≥ 평소 p95 80 × 1.5 (+100 이상) (0.1초 뒤 다시 확인)" in out
+    assert "p99_ms 최근 420 / 평소 p95 80 (기준 ≥ 180) 이상 · error_rate 최근 0 / 평소 p95 0.001 (기준 ≥ 0.011) 정상" in out
 
 
-def test_escalated_close_ignores_3d_burn_rate(monkeypatch, capsys):
-    """(PR #58 리뷰) 3d 는 3일 누적이라 장애 뒤 며칠 동안 1 을 넘는다 — 3d 만 높고 1h·6h 정상이면 닫는다. 6h 가 단계 2(≥ 6)면 보류."""
-    recheck_agents(monkeypatch, burn={"1h": 0.5, "6h": 0.3, "3d": 1.8})
+def test_metric_abnormal_needs_both_ratio_and_min_abs():
+    """기준 = max(p95 × ratio, p95 + min_abs): 배수만 넘거나(평소가 작을 때) 차이만 넘으면 정상. p95 0 이면 min_abs 만. None 은 확인 불가."""
+    metrics, ratio, min_abs = pipeline.recheck_settings(load_policy())
+    assert metrics == ["p99_ms", "error_rate"] and ratio == 1.5 and min_abs == {"p99_ms": 100.0, "error_rate": 0.01}
+    ab = lambda recent, base: pipeline.metric_abnormal(recent, base, metrics, ratio, min_abs)    # noqa: E731
+    assert ab({"p99_ms": 150.0, "error_rate": 0.0}, {"p99_ms": 80.0, "error_rate": 0.0})[0] == []          # 1.9배지만 +70 < 100
+    assert ab({"p99_ms": 170.0, "error_rate": 0.0}, {"p99_ms": 150.0, "error_rate": 0.0})[0] == []         # +20, 1.13배
+    assert ab({"p99_ms": 180.0, "error_rate": 0.0}, {"p99_ms": 80.0, "error_rate": 0.0})[0] == ["p99_ms 최근 180 ≥ 평소 p95 80 × 1.5 (+100 이상)"]
+    assert ab({"p99_ms": 80.0, "error_rate": 0.005}, {"p99_ms": 80.0, "error_rate": 0.0})[0] == []        # 평소 0 → 1%p 미만은 정상
+    bad, lines = ab({"p99_ms": None, "error_rate": 0.02}, {"p99_ms": 80.0, "error_rate": 0.0})
+    assert bad == ["error_rate 최근 0.02 ≥ 평소 p95 0 × 1.5 (+0.01 이상)"]
+    assert lines == ["p99_ms 확인 불가 (최근 None / 평소 p95 80.0)", "error_rate 최근 0.02 / 평소 p95 0 (기준 ≥ 0.01) 이상"]
+    with pytest.raises(ValueError):
+        pipeline.recheck_settings({**load_policy(), "escalated_recheck": None})
+    with pytest.raises(ValueError):
+        pipeline.recheck_settings({**load_policy(), "escalated_recheck": {"metrics": ["p99_ms", "rps"], "ratio": 1.5, "min_abs": {"p99_ms": 100}}})
+
+
+def test_no_baseline_makes_metric_signal_unknown(monkeypatch, capsys):
+    """get_baseline 이 없으면(None) Metric 쪽은 확인 불가 — trace 만으로 판단: trace 정상이면 닫고, EV-12 면 보류, trace 도 없으면 "둘 다 확인 불가" 로 닫는다."""
+    recheck_agents(monkeypatch, series={"p99_ms": [900.0], "error_rate": [0.5]}, no_baseline=True)      # 값은 높지만 평소를 모른다
     inc, now = escalated_now(monkeypatch)
 
-    async def main():
+    async def main(inc, now):
         await pipeline.run(inc, now=now)
         await asyncio.sleep(0.2)
 
-    asyncio.run(main())
+    asyncio.run(main(inc, now))
     assert inc.closed_at is not None
     out = capsys.readouterr().out
-    assert "닫기 보류" not in out and "· 최근 300초 정상)" in out
-    recheck_agents(monkeypatch, burn={"1h": 0.5, "6h": 6.5, "3d": 1.8})
+    assert f"{inc.incident_id} 닫기 전 확인 metric 확인 불가 (metric.get_baseline 응답 없음) — trace 만으로 판단" in out
+    assert "닫기 보류" not in out and "escalated 닫음 (마지막 카드 뒤 0.1초 경과 · 최근 300초 정상)" in out
+
+    recheck_agents(monkeypatch, no_baseline=True, trace=("EV-12",))
     inc2, now2 = escalated_now(monkeypatch)
+    asyncio.run(main(inc2, now2))
+    assert inc2.is_open and "닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12" in capsys.readouterr().out
 
-    async def main2():
-        await pipeline.run(inc2, now=now2)
-        await asyncio.sleep(0.15)
-        return inc2.is_open
+    recheck_agents(monkeypatch, no_baseline=True, down=("trace",))
+    inc3, now3 = escalated_now(monkeypatch)
+    asyncio.run(main(inc3, now3))
+    assert inc3.closed_at is not None
+    out = capsys.readouterr().out
+    assert "닫기 전 확인 불가 (metric·trace 모두 응답 없음) — 지금처럼 닫는다" in out and "escalated 닫음 (마지막 카드 뒤 0.1초 경과)" in out
 
-    assert asyncio.run(main2()) is True
-    assert "닫기 보류 — 아직 이상: burn rate 단계 2 ({'1h': 0.5, '6h': 6.5})" in capsys.readouterr().out
-    assert pipeline.RECHECK_BURN_WINDOWS == ("1h", "6h")
+
+def test_null_p95_for_one_metric_is_unknown_for_that_metric_only(monkeypatch, capsys):
+    """baseline 에 p99_ms p95 가 null → 그 지표만 확인 불가 (이상으로 안 셈). error_rate 가 정상이면 닫힌다. get_series 가 없으면 Metric 쪽 전체 확인 불가."""
+    recheck_agents(monkeypatch, series={"p99_ms": [900.0], "error_rate": [0.0]}, baseline={"p99_ms": None, "error_rate": 0.001})
+    inc, now = escalated_now(monkeypatch)
+
+    async def main(inc, now):
+        await pipeline.run(inc, now=now)
+        await asyncio.sleep(0.2)
+
+    asyncio.run(main(inc, now))
+    assert inc.closed_at is not None
+    out = capsys.readouterr().out
+    assert "p99_ms 확인 불가 (최근 900.0 / 평소 p95 None) · error_rate 최근 0 / 평소 p95 0.001 (기준 ≥ 0.011) 정상" in out and "닫기 보류" not in out
+
+    calls = recheck_agents(monkeypatch, trace=("EV-12",))
+    real_acall = clients.acall
+
+    async def no_series(agent, tool, timeout_s=5, **args):
+        res = await real_acall(agent, tool, timeout_s=timeout_s, **args)
+        return None if tool == "get_series" and "p99_ms" in args.get("metrics", []) else res      # 닫기 전 확인의 get_series 만 실패
+
+    monkeypatch.setattr(clients, "acall", no_series)
+    inc2, now2 = escalated_now(monkeypatch)
+    asyncio.run(main(inc2, now2))
+    assert inc2.is_open
+    assert "닫기 전 확인 metric 확인 불가 (metric.get_series 응답 없음) — trace 만으로 판단" in capsys.readouterr().out
 
 
 def test_escalated_closes_when_recent_window_is_normal(monkeypatch, capsys):
-    recheck_agents(monkeypatch)                                           # trace 증거 없음 · burn rate 단계 0
+    recheck_agents(monkeypatch)                                           # trace 증거 없음 · 최근 값 정상
     inc, now = escalated_now(monkeypatch)
 
     async def main():
@@ -1119,7 +1352,7 @@ def test_escalated_closes_when_both_rechecks_fail(monkeypatch, capsys):
 
 
 def test_escalated_one_recheck_failing_uses_the_other(monkeypatch, capsys):
-    """metric 만 실패하고 trace 가 EV-12 를 주면 보류, trace 만 실패하고 burn rate 가 정상이면 닫는다."""
+    """metric 만 실패하고 trace 가 EV-12 를 주면 보류, trace 만 실패하고 최근 값이 정상이면 닫는다."""
     recheck_agents(monkeypatch, trace=("EV-12",), down=("metric",))
     inc, now = escalated_now(monkeypatch)
 
@@ -1172,13 +1405,20 @@ def test_recheck_off_when_window_is_null(monkeypatch, capsys):
     assert "escalated 닫음 (마지막 카드 뒤 0.1초 경과)" in capsys.readouterr().out
 
 
-def test_worst_burn_rate_and_recent_signals_shapes(monkeypatch):
+def test_recent_signals_shapes(monkeypatch):
     from rca import evidence
-    assert evidence.worst_burn_rate({"availability": {"1h": 1.4, "6h": 0.6}, "latency": {"1h": 2.1, "3d": 0.4}}) == {"1h": 2.1, "6h": 0.6, "3d": 0.4}
-    assert evidence.worst_burn_rate({"context": {}}) is None and evidence.worst_burn_rate({"availability": "x"}) is None
+    assert evidence.last_values({"context": {"p99_ms": [1, None, 2.5, None], "error_rate": [None]}}, ["p99_ms", "error_rate", "rps"]) \
+        == {"p99_ms": 2.5, "error_rate": None, "rps": None}
+    assert evidence.last_values({"context": "x"}, ["p99_ms"]) is None and evidence.last_values(None, ["p99_ms"]) is None
+    assert evidence.baseline_p95({"context": {"metrics": [{"metric": "p99_ms", "p50": 50, "p95": 80}, {"metric": "rps", "p95": None}, "junk"]}},
+                                 ["p99_ms", "rps", "error_rate"]) == {"p99_ms": 80.0, "rps": None, "error_rate": None}
+    assert evidence.baseline_p95({"context": {}}, ["p99_ms"]) is None and evidence.baseline_p95(None, ["p99_ms"]) is None
     recheck_agents(monkeypatch, trace=("EV-12", "EV-01"), down=("metric",))
     sig = asyncio.run(evidence.recent_signals(incident(metric_prediction()), 300, NOW))
-    assert sig == {"burn_rate": None, "trace_codes": ["EV-12", "EV-01"]}
+    assert sig == {"recent": None, "baseline": None, "trace_codes": ["EV-12", "EV-01"]}
+    recheck_agents(monkeypatch, down=("trace",))
+    sig = asyncio.run(evidence.recent_signals(incident(metric_prediction()), 300, NOW))
+    assert sig == {"recent": {"p99_ms": 88.0, "error_rate": 0.001}, "baseline": {"p99_ms": 80.0, "error_rate": 0.001}, "trace_codes": None}
 
 
 # ---- (11/30, #51 2번 b) 이어서 열린 장애가 앞 장애의 증거를 실제로 이어받는다 — 앞 장애 마지막 카드 기준 evidence_reuse_s ----
