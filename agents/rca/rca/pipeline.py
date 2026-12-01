@@ -40,7 +40,8 @@
 롤백 준비: 카탈로그 rollback_cmd 를 실행 때의 target 으로 채워 actions[0].rollback_command 에 둔다 (A3: 실행 전 한도, A1: 원래 replicas).
            채울 값이 None 이면(현재 한도를 못 읽음) 명령을 만들지 않는다 (null). 검증 outcome −1 이면 server.report_verification 이 이것을 돌린다.
 verifying 뒤에는 policy.yaml verification_timeout_s 안에 검증 카드(server.report_verification)가 와야 한다.
-안 오면 escalated "검증 응답 없음" 으로 닫는다 (incident.verification_timer).
+안 오면 escalated "검증 응답 없음" 으로 닫는다 (incident.verification_timer) — 단 조치가 실제로 적용됐으면(12/01) 닫지 않고 열린 escalated
+"검증 응답 없음 (180초) — 적용된 조치 A3 확인 필요" (아래 재실행 금지를 타게).
 파이프라인 escalated(원인 없음 L2+·후보 없음·auto 후보 없음·실행 실패·start_verification 확인 불가)는 열린 채로 두되
 "마지막 카드(incident.last_card_at)" 에서 policy.yaml escalated_close_s(600초) 조용하면 closed_at 을 채운다(note 유지, incident.escalate_timer)
 — 그 뒤 같은 서비스 카드는 새 INC. 카드가 붙으면 server 가 touch_escalated 로 타이머를 다시 건다(11/26, 고정 600초라 장애가 쪼개지던 문제).
@@ -91,6 +92,10 @@ LLM 자리 (rca/llm.py, 11/24): 규칙이 결정하고 LLM 은 보조만. ① ca
     기다리지 않는 조치와 dry-run 은 t0 = action_started_at. actions[0] 에 started_at·rollout {ok, waited_s, output, command} (안 기다리면 rollout null).
     시간 안에 안 끝나거나 실패하면 escalated "롤아웃 미완료 — …" (검증 안 보냄, 자동 롤백 없음). 기다리는 동안 status executing — 같은 서비스 카드는
     붙기만 하고(server NO_RERUN), kubectl 은 to_thread 라 다른 장애 처리는 막히지 않는다.
+  · (팀장 리뷰) 실제로 적용된 조치가 있는 열린 장애는 다시 돌지 않는다 (server._start_pipeline 이 action_executed 로 막는다). 적용 뒤 열린 escalated 가 되는
+    경로는 셋 — 롤아웃 미완료(_act) · start_verification 확인 불가(_act) · 검증 응답 없음(_verification_timeout, 적용됐을 때만 열어 둠). 다시 돌면 A3 가
+    한 번 더 자동 실행되고(한도 또 1.5배 — 롤아웃 대기 600초면 게이트 4 의 10분 창에서도 빠질 수 있다) inc.actions 가 바뀌어 처음 rollback_command 가 사라진다.
+    "실행 실패"(executed.ok False)·dry-run 까지(executed None / ok None)는 적용된 것이 없으니 지금처럼 다시 돈다.
 """
 import asyncio
 import os
@@ -382,9 +387,15 @@ def touch_escalated(inc: Incident, pol: dict | None = None) -> None:
 
 
 async def _verification_timeout(inc: Incident, timeout_s: float):
+    """검증 카드가 timeout_s 안에 안 왔다. dry-run 까지만이면 지금처럼 escalated 로 닫는다.
+    (12/01, 팀장 리뷰) 조치가 실제로 적용됐으면(action_executed) 닫지 않고 **열린** escalated — 클러스터가 바뀐 채라 같은 서비스의 다음 카드가 새 INC 를 열어
+    조치를 또 실행하지 않게(server._start_pipeline 이 적용된 조치가 있는 열린 장애는 다시 돌리지 않는다). 닫기 타이머·닫기 전 확인은 escalate() 가 건다."""
     await asyncio.sleep(timeout_s)
     if inc.status == "verifying" and inc.is_open:
         inc.verification_timer = None
+        if action_executed(inc):
+            escalate(inc, f"검증 응답 없음 ({timeout_s:g}초) — 적용된 조치 {inc.actions[0]['action_id']} 확인 필요")
+            return
         inc.close("escalated", "검증 응답 없음")
         say(f"{inc.incident_id} escalated: 검증 응답 없음 ({timeout_s}초)")
 

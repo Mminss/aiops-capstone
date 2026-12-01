@@ -10,6 +10,9 @@ kind "recommendation")으로만 남기고 auto 후보를 바로 실행 — 그 �
 INC 번호는 data/incident_seq.json 에 남겨 재시작 뒤 이어 간다 (incidents.IncidentStore).
 (12/01, #59) 시작 로그에 kubectl namespace · context(RCA_KUBE_CONTEXT) · RCA_EXECUTE 를 한 줄로 (actuator.settings_line). RCA_EXECUTE=1 인데 컨텍스트가 없으면
 실제 적용(pipeline)·롤백(_rollback_possible)을 거부한다 — 롤백은 "악화 — 수동 롤백 필요" 로.
+(12/01, 팀장 리뷰) 실제로 적용된 조치가 있는 열린 장애(pipeline.action_executed — 롤아웃 미완료 · start_verification 확인 불가 · 검증 응답 없음으로 열린 escalated)는
+카드가 붙거나 단계가 올라도 파이프라인을 다시 돌리지 않는다(_start_pipeline, 로그 "재실행 안 함 — 이미 적용된 조치 A3 있음, 사람 확인 필요") — 카드는 붙고 닫기 타이머만 다시.
+dry-run 까지만인 장애는 지금처럼 다시 돈다.
 
 실행: python -m rca.server
 바인드 주소: 환경변수 RCA_HOST(기본 127.0.0.1 — 공용 서버는 연구실 규칙대로 로컬만, 외부는 SSH 터널) · RCA_PORT(기본 8105).
@@ -171,7 +174,8 @@ def _report_evidence(card: dict) -> dict:
             inc.pending_approval["cards_since"] = inc.pending_approval.get("cards_since", 0) + 1
             inc.pending_approval["last_card_at"] = iso(now)
         if not attached or inc.level > prev_level:      # 새로 열렸거나 단계가 올랐을 때
-            _start_pipeline(inc)
+            if not _start_pipeline(inc) and inc.status == "escalated":   # (12/01) 적용된 조치가 있어 안 돌면 — 카드는 붙었으니 닫기 타이머만 다시
+                pipeline.touch_escalated(inc, pol)
         elif _needs_rediagnosis(inc) and _since_last_run(inc, now) >= CARD_REDIAGNOSE_GAP_S:
             say(f"{inc.incident_id} 카드 붙음 — 원인 없는 {inc.status} 라 다시 진단 (직전 실행 {_since_last_run(inc, now):.0f}초 전)")
             _start_pipeline(inc)
@@ -211,23 +215,30 @@ async def _rediagnose_later(inc: Incident, wait_s: float):
         _start_pipeline(inc)
 
 
-def _start_pipeline(inc: Incident):
-    """pipeline.run 을 뒤에서 돌린다. 응답은 기다리지 않는다."""
+def _start_pipeline(inc: Incident) -> bool:
+    """pipeline.run 을 뒤에서 돌린다. 응답은 기다리지 않는다. 돌리지 않으면(NO_RERUN · 이미 적용된 조치 있음 · 루프 밖) False.
+    (12/01, 팀장 리뷰) 실제로 적용된 조치가 있는 열린 장애(pipeline.action_executed — 롤아웃 미완료·start_verification 확인 불가·검증 응답 없음으로
+    열린 escalated)는 카드가 붙거나 단계가 올라도 다시 돌지 않는다 — 다시 돌면 A3 가 또 자동 실행(한도가 또 1.5배)되고 inc.actions 가 새 조치로 바뀌어
+    처음 값의 rollback_command 가 사라진다. 사람이 확인할 몫. dry-run 까지만인 장애(적용 없음)는 지금처럼 다시 돈다."""
     if inc.status in NO_RERUN:
         say(f"{inc.incident_id} {inc.status} 중 — 카드만 붙임, 파이프라인 다시 안 돌림")
-        return
+        return False
+    if inc.is_open and pipeline.action_executed(inc):
+        say(f"{inc.incident_id} 재실행 안 함 — 이미 적용된 조치 {inc.actions[0]['action_id']} 있음, 사람 확인 필요")
+        return False
     if inc.pipeline_running:
         inc.rerun = True                # 겹쳐 돌리지 않고, 끝난 뒤 새 카드까지 넣어 한 번 더
-        return
+        return True
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:                # 테스트처럼 이벤트 루프 밖에서 직접 부를 때
-        return
+        return False
     inc.pipeline_running = True
     inc.status = "diagnosing"
     task = loop.create_task(_run_pipeline(inc))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
+    return True
 
 
 async def _run_pipeline(inc: Incident):

@@ -1067,3 +1067,28 @@ rebase 뒤 커밋 5개(e8983b4 → 68fde31) 각각 pytest 통과 (282 → 291 �
 기한 0.3 에 0.2 뒤 카드를 붙이면 여유가 0.1 − 파이프라인 시간(느린 러너 0.2) 이라 이미 닫힌 뒤였다. 같은 모양(짧은 타이머 + 기한 0.3초 안쪽 sleep 으로 열림/닫힘 단정)을 tests 전체에서 찾아
 모든 기한과 sleep 사이를 **0.5초 이상**으로 (제품 코드 변경 없음). 고친 테스트 22개 (server 13 · pipeline 7 + 닫기 전 확인 블록 공용 wait · llm 2). 전체 실행 시간 약 45초 → 약 70초 (+25초).
 `pytest` 5번 연속 353 passed. push 안 함.
+## 2026-12-01 (화, 밤) — 팀장 리뷰 후속: 적용된 조치가 있는 열린 장애는 다시 돌리지 않는다 (브랜치 rca/fix-integ-1201, 78a67c3 위, rebase 없음)
+
+### 문제 (가짜 kubectl 로 재현)
+A3 를 실제로 적용했는데 rollout status 가 실패해 escalated "롤아웃 미완료" 가 된 장애에 단계가 더 높은 카드가 오면 `server._start_pipeline` 이 `pipeline.run` 을 다시 돌려 A3 가 한 번 더 자동 실행됐다
+(set resources 2번 — 한도가 또 1.5배). 롤아웃 대기가 600초라 게이트 4 의 10분 반복 창(3번째부터 승인)에서도 빠질 수 있고, `inc.actions` 가 새 조치로 바뀌어 처음 값의 `rollback_command` 도 사라졌다.
+
+### 적용 뒤 열린 escalated 가 되는 경로 (코드에서 확인)
+| 경로 | 어디 | 전 | 후 |
+|---|---|---|---|
+| 롤아웃 미완료 | `pipeline._act` → `escalate` | 열림 | 그대로 열림, 재실행 금지 |
+| start_verification 확인 불가 | `pipeline._act` → `escalate` | 열림 | 그대로 열림, 재실행 금지 |
+| 검증 응답 없음 | `pipeline._verification_timeout` → `inc.close` | **닫힘** — 다음 카드가 새 INC 를 열어 A3 를 또 실행할 수 있었다 (게이트 4 는 3번째부터 승인) | 적용됐으면(`action_executed`) `escalate` 로 **열린** escalated `검증 응답 없음 (180초) — 적용된 조치 A3 확인 필요`, 재실행 금지. dry-run 이면 전처럼 닫음 |
+| 파이프라인 실패(`_guarded`·`_approval_timeout`) | `escalate` | 열림 | 적용 뒤 예외였다면 같은 규칙 |
+"실행 실패"(`executed.ok false`)·dry-run(`executed` null / `ok` null)·롤백 뒤 닫힘·검증 outcome 으로 닫힘은 적용된 것이 없거나 닫혀 있어 해당 없음.
+
+### 고친 방법
+- `server._start_pipeline` 이 bool 을 돌려준다. `inc.is_open and pipeline.action_executed(inc)` 면 로그 `재실행 안 함 — 이미 적용된 조치 A3 있음, 사람 확인 필요` 하고 안 돈다 (NO_RERUN 다음, 모든 호출 경로 — 카드·단계 상승·재진단 타이머 — 한 곳).
+  `_report_evidence` 는 안 돌았고 escalated 면 `touch_escalated` 로 닫기 타이머만 다시 (카드는 지금처럼 붙는다). `inc.actions`·`rollback_command` 는 그대로.
+- `pipeline._verification_timeout`: 적용됐으면 `escalate(…)` (닫기 타이머·닫기 전 확인), 아니면 전처럼 `close`.
+- 테스트(server +4): rollout status 실패 → L3 카드 → `pipeline.run` 호출 수 그대로·set resources 1번·`rollback_command` 처음 값(`--limits=memory=2Gi`)·타이머 재시작·로그 / start_verification 확인 불가 → 같음 /
+  검증 타임아웃(적용됨) → 열린 escalated note `검증 응답 없음 (0.1초) — 적용된 조치 A3 확인 필요`, 새 INC 아님, 같음 / dry-run escalated 는 L3 카드에 다시 돌아 verifying.
+
+### 결과
+- `pytest` 3번 연속 **357 passed** (353 → +4). push 안 함.
+- 팀장 확인: "검증 응답 없음" 을 적용된 조치가 있을 때만 열어 두는 것은 리뷰의 "타임아웃도 같다" 를 맞추기 위한 판단 — 전에는 닫혀서 재실행 금지가 걸릴 자리가 없었다. SPEC 2절에 적음.

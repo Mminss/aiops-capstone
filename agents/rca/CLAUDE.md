@@ -19,6 +19,8 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
                  approve_action(incident_id, action_id, decision, approver, note) — awaiting_approval 장애에 사람이 approve|reject (인자만)
                  승인 모드 policy.yaml approval.mode (env RCA_APPROVAL_MODE 우선): recommend(기본) 추천만 기록 + auto 즉시 · wait 첫 require_approval 에서 대기
                  장애가 새로 열리거나 단계가 오르면 pipeline.run 을 뒤에서 돌린다 (awaiting_approval·executing·verifying 중엔 안 돌림)
+                 실제로 적용된 조치가 있는 열린 장애(pipeline.action_executed — 롤아웃 미완료·start_verification 확인 불가·검증 응답 없음으로 열린 escalated)도 안 돌림 (12/01)
+                 — 로그 "재실행 안 함 — 이미 적용된 조치 A3 있음, 사람 확인 필요", 카드만 붙고 닫기 타이머 다시. dry-run 장애는 다시 돎. 검증 응답 없음은 적용됐을 때만 열어 둔다
                  원인이 없는 채 열려 있으면(diagnosing, escalated+cause None) rediagnose_s 뒤 타이머로 다시 돌린다 · 카드가 붙을 때도 직전 실행 60초 지났으면 다시
                  escalated 에 카드만 붙으면 pipeline.touch_escalated 로 닫기 타이머를 마지막 카드 기준으로 다시 건다
                  검증 카드(11/30): 실제 실행(pipeline.action_executed — executed.ok True)일 때만 outcome 으로 닫음(resolved/escalated/rolled_back + 보상·점수표·store_evaluation executed true)

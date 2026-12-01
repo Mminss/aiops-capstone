@@ -40,6 +40,11 @@
 ```
 Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_supporting_evidence_600s"`
 
+**다시 돌리기 (12/01, 팀장 리뷰)**: 새로 열렸거나 단계가 오르면 파이프라인을 다시 돌린다 (`awaiting_approval`·`executing`·`verifying` 중엔 카드만 붙는다). 단 **실제로 적용된 조치가 있는 열린 장애**
+(`actions[0].executed.ok` true — 롤아웃 미완료 · `start_verification` 확인 불가 · 검증 응답 없음으로 열린 `escalated`)는 단계가 올라도 다시 돌리지 않는다 — 다시 돌면 A3가 한 번 더 자동 실행되고(한도가 또 1.5배,
+롤아웃 대기 600초면 게이트 4의 10분 반복 창에서도 빠질 수 있다) `actions`가 새 조치로 바뀌어 처음 값의 `rollback_command`가 사라진다. 카드는 붙고 닫기 타이머만 다시 건다,
+로그 `재실행 안 함 — 이미 적용된 조치 A3 있음, 사람 확인 필요`. dry-run까지만인 장애(적용 없음 — `executed` null·`ok` null)와 "실행 실패"(`ok` false)는 지금처럼 다시 돈다.
+
 ### report_verification(card: 봉투) — Metric이 부름, type = verification
 `context`에 `action_id, t0, outcome(+1/0/−1), decided_at_s, confidence, method, revised, before, after, side_effect`.
 응답 `{accepted: true, reply_to}`. 모르는 incident_id → `unknown_incident`. `outcome`이 +1/0/−1이 아니면 `invalid_envelope`(field `context.outcome`).
@@ -68,7 +73,8 @@ note `dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 
 실제 실행된 장애는 위 표 그대로(`store_evaluation` `executed: true`). dry-run 뒤 `start_verification`을 보내 검증 카드를 기다리는 것 자체는 바꾸지 않았다. CI scenario job(kubectl 없음)과 `run_scenario.py`는 dry-run이라 기대값이 "열린 `escalated`, `closed_at` null, `evaluation` null".
 닫힌 장애에는 같은 서비스의 다음 카드가 붙지 않는다 → 새 INC. 이미 닫힌 장애에 검증 카드가 오면 기록만 하고 `note: "already_closed (…)"`.
 `metric.start_verification` 뒤 `rules/policy.yaml verification_timeout_s`(180초) 안에 검증 카드가 안 오면 `escalated` note `검증 응답 없음` + 닫음
-(store_evaluation은 보내지 않는다).
+(store_evaluation은 보내지 않는다). 단 조치가 **실제로 적용됐으면**(12/01, 팀장 리뷰) 닫지 않고 **열린** `escalated` note `검증 응답 없음 (180초) — 적용된 조치 A3 확인 필요`
+(`escalated_close_s` 타이머·닫기 전 확인을 탄다) — 닫아 버리면 같은 서비스의 다음 카드가 새 INC를 열어 조치를 또 실행할 수 있다. 열린 채라 위 "다시 돌리기" 규칙으로 재실행도 막힌다.
 
 **정정 카드 (11/19, #12)**: 닫힌 장애에 `context.revised: true` 검증 카드가 오면 Metric의 정정으로 본다.
 
