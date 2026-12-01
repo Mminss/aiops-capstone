@@ -75,10 +75,12 @@ LLM 자리 (rca/llm.py, 11/24): 규칙이 결정하고 LLM 은 보조만. ① ca
     재진단마다 바로 확인을 돌지 않는다). 둘 다 확인 불가면 지금처럼 닫는다. 열린 뒤 policy escalated_max_open_s 를 넘으면 확인 없이 닫는다.
     window 가 null 이면 확인 자체가 없다 (11/29 동작).
     (12/01, #61) Metric 쪽은 burn rate 가 아니라 **최근 값**: 1h 소진율은 지난 1시간 누적이라 회복 뒤에도 최대 1시간 높게 남아 12/01 auth·route 가
-    최대 시간(3600초)까지 보류됐다. 이제 metric.get_series(policy escalated_recheck.metrics = p99_ms·error_rate, [now−window, now)) 의 지표별 마지막 값을
-    metric.get_baseline(at=장애 opened_at) 의 평소 p95 와 비교 — 최근 값 ≥ p95 × ratio 이고 차이 ≥ min_abs[지표] (둘 다, policy escalated_recheck) 면 이상.
-    get_series·get_baseline 중 하나라도 확인 불가(None)거나 그 지표 값·p95 가 null 이면 그 지표는 확인 불가 — Metric 쪽 전체가 확인 불가면 trace 만으로.
-    로그 `닫기 전 확인 metric: p99_ms 최근 95 / 평소 p95 80 (기준 ≥ 180) 정상 · error_rate …` 에 본 값과 기준이 보인다.
+    최대 시간(3600초)까지 보류됐다. 이제 metric.get_series(policy escalated_recheck.metrics = p99_ms·error_rate, [now−window, now)) 의 지표별
+    null 아닌 점들의 **중앙값**(점이 min_points 보다 적으면 그 지표는 확인 불가)을 metric.get_baseline(at=장애 opened_at) 의 평소 **p50** 과 비교 —
+    중앙값 ≥ p50 × ratio 이고 차이 ≥ min_abs[지표] (둘 다, policy escalated_recheck) 면 이상. (#62 리뷰 — 마지막 한 점은 흔들리고, p95 는 평소에도
+    5% 는 넘는 값이며 기준 기간 6시간에 앞 장애가 섞이면 p95 가 올라가 아직 이상한데 정상으로 봤다. 중앙값끼리면 앞 장애가 절반을 넘지 않는 한 p50 은 그대로.)
+    get_series·get_baseline 중 하나라도 확인 불가(None)거나 그 지표 p50 이 null 이면 그 지표는 확인 불가 — Metric 쪽 전체가 확인 불가면 trace 만으로.
+    로그 `닫기 전 확인 metric (…): p99_ms 최근 중앙값 90 (점 60개) / 평소 p50 80 (기준 ≥ 180) 정상 · error_rate …` 에 중앙값·점 개수·p50·기준이 보인다.
   · previous_incident_id 장애의 카드 증거 이어받기 기준이 "지금부터 evidence_reuse_s" 에서 "앞 장애의 마지막 카드부터 evidence_reuse_s" 로 (evidence.py).
     이어받은 증거는 incident.inherited_evidence(get_incident)와 로그에. 원인 이름은 복사하지 않는다 — 판정은 규칙이.
 (12/01, #59 · #62)
@@ -415,47 +417,52 @@ async def _escalated_close(inc: Incident, close_s: float, delay: float):
         await write_report(inc)
 
 
-def recheck_settings(pol: dict) -> tuple[list[str], float, dict]:
-    """policy escalated_recheck → (metrics, ratio, min_abs). 없는 키는 ValueError (추측하지 않는다)."""
+def recheck_settings(pol: dict) -> tuple[list[str], float, dict, int]:
+    """policy escalated_recheck → (metrics, ratio, min_abs, min_points). 없는 키는 ValueError (추측하지 않는다)."""
     rc = pol.get("escalated_recheck")
     if not isinstance(rc, dict):
-        raise ValueError("policy.yaml escalated_recheck 가 없음 (metrics · ratio · min_abs)")
+        raise ValueError("policy.yaml escalated_recheck 가 없음 (metrics · ratio · min_abs · min_points)")
     metrics = list(rc.get("metrics") or evidence.RECHECK_METRICS)
-    ratio, min_abs = rc.get("ratio"), rc.get("min_abs") or {}
+    ratio, min_abs, min_points = rc.get("ratio"), rc.get("min_abs") or {}, rc.get("min_points")
     missing = [m for m in metrics if m not in min_abs]
-    if ratio is None or missing:
-        raise ValueError(f"policy.yaml escalated_recheck: ratio {ratio!r}, min_abs 없는 지표 {missing}")
-    return metrics, float(ratio), {m: float(min_abs[m]) for m in metrics}
+    if ratio is None or missing or min_points is None:
+        raise ValueError(f"policy.yaml escalated_recheck: ratio {ratio!r}, min_points {min_points!r}, min_abs 없는 지표 {missing}")
+    return metrics, float(ratio), {m: float(min_abs[m]) for m in metrics}, int(min_points)
 
 
-def metric_abnormal(recent: dict, baseline: dict, metrics: list[str], ratio: float, min_abs: dict) -> tuple[list[str], list[str]]:
-    """(12/01, #61) 지표마다 최근 값을 평소 p95 와 비교 — 이상 = 값 ≥ p95 × ratio 이고 값 − p95 ≥ min_abs (둘 다 → 기준 = max(p95×ratio, p95+min_abs)).
-    → (이상인 지표의 이유 목록, 로그용 지표별 한 줄 목록). 값이나 p95 가 None 인 지표는 "확인 불가" 로 적고 이상으로 세지 않는다."""
+def metric_abnormal(recent: dict, baseline: dict, metrics: list[str], ratio: float, min_abs: dict, min_points: int) -> tuple[list[str], list[str]]:
+    """(12/01, #61 · #62 리뷰) 지표마다 최근 구간 **중앙값**을 평소 **p50** 과 비교 — 이상 = 중앙값 ≥ p50 × ratio 이고 중앙값 − p50 ≥ min_abs
+    (둘 다 → 기준 = max(p50×ratio, p50+min_abs)). recent[m] = {median, n} (evidence.recent_medians), baseline[m] = p50.
+    → (이상인 지표의 이유 목록, 로그용 지표별 한 줄 목록). 점이 min_points 보다 적거나 p50 이 None 인 지표는 "확인 불가" 로 적고 이상으로 세지 않는다."""
     reasons, lines = [], []
     for m in metrics:
-        v, base = recent.get(m), baseline.get(m)
-        if v is None or base is None:
-            lines.append(f"{m} 확인 불가 (최근 {v} / 평소 p95 {base})")
+        r = recent.get(m) or {}
+        v, n, base = r.get("median"), int(r.get("n") or 0), baseline.get(m)
+        if v is None or n < min_points:
+            lines.append(f"{m} 확인 불가 (최근 점 {n}개 < 최소 {min_points}개)")
+            continue
+        if base is None:
+            lines.append(f"{m} 확인 불가 (평소 p50 없음, 최근 중앙값 {v:g} 점 {n}개)")
             continue
         threshold = max(base * ratio, base + min_abs[m])
         bad = v >= threshold
-        lines.append(f"{m} 최근 {v:g} / 평소 p95 {base:g} (기준 ≥ {threshold:g}) {'이상' if bad else '정상'}")
+        lines.append(f"{m} 최근 중앙값 {v:g} (점 {n}개) / 평소 p50 {base:g} (기준 ≥ {threshold:g}) {'이상' if bad else '정상'}")
         if bad:
-            reasons.append(f"{m} 최근 {v:g} ≥ 평소 p95 {base:g} × {ratio:g} (+{min_abs[m]:g} 이상)")
+            reasons.append(f"{m} 최근 중앙값 {v:g} (점 {n}개) ≥ 평소 p50 {base:g} × {ratio:g} (+{min_abs[m]:g} 이상)")
     return reasons, lines
 
 
 async def still_abnormal(inc: Incident, pol: dict, now: datetime) -> str | None:
     """escalated 닫기 직전 확인 (11/30, #51 2번 — route 지연이 이어지는 동안 카드가 안 와 INC-007 이 닫히고 008·009 가 원인 불명으로 열리던 문제).
     최근 policy escalated_recheck_window_s 구간을 본다 (evidence.recent_signals): trace.get_evidence([now−window, now)) 의 ev_code 증거와,
-    (12/01 #61) metric.get_series 의 지표별 마지막 값 vs metric.get_baseline(at=opened_at) 의 평소 p95 (policy escalated_recheck — metric_abnormal).
-    burn rate 는 안 본다 — 1h 는 누적이라 회복 뒤에도 최대 1시간 높게 남는다.
+    (12/01 #61 · #62 리뷰) metric.get_series 의 지표별 최근 구간 중앙값(점 min_points 이상) vs metric.get_baseline(at=opened_at) 의 평소 p50
+    (policy escalated_recheck — metric_abnormal). burn rate 는 안 본다 — 1h 는 누적이라 회복 뒤에도 최대 1시간 높게 남는다.
     돌려주는 값: 이상이면 그 이유 문자열 · 정상이면 "" · 둘 다 확인 불가(None)거나 window 가 null 이면 None (→ 지금처럼 닫는다).
     Metric 쪽은 get_series·get_baseline 둘 다 와야 본다 (baseline 없음 → 그 신호는 확인 불가)."""
     window_s = pol.get("escalated_recheck_window_s")
     if window_s is None:
         return None
-    metrics, ratio, min_abs = recheck_settings(pol)
+    metrics, ratio, min_abs, min_points = recheck_settings(pol)
     sig = await evidence.recent_signals(inc, float(window_s), now, metrics)
     metric_known = sig["recent"] is not None and sig["baseline"] is not None
     if not metric_known and sig["trace_codes"] is None:
@@ -463,8 +470,9 @@ async def still_abnormal(inc: Incident, pol: dict, now: datetime) -> str | None:
         return None
     reasons = []
     if metric_known:
-        bad, lines = metric_abnormal(sig["recent"], sig["baseline"], metrics, ratio, min_abs)
-        say(f"{inc.incident_id} 닫기 전 확인 metric (최근 {window_s:g}초 마지막 값, ×{ratio:g} 이고 +min_abs 이상이면 이상): " + " · ".join(lines))
+        bad, lines = metric_abnormal(sig["recent"], sig["baseline"], metrics, ratio, min_abs, min_points)
+        say(f"{inc.incident_id} 닫기 전 확인 metric (최근 {window_s:g}초 중앙값, 점 {min_points}개 이상, 평소 p50 ×{ratio:g} 이고 +min_abs 이상이면 이상): "
+            + " · ".join(lines))
         reasons += bad
     else:
         which = "get_series" if sig["recent"] is None else "get_baseline"

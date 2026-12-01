@@ -1120,18 +1120,32 @@ def test_level_excluded_candidate_keeps_waiting_at_level_1(monkeypatch, capsys):
     assert inc2.status == "escalated" and inc2.note == "단계 2에서 낼 수 있는 조치 후보 없음"
 
 
-# ---- (11/30 #51 2번 · 12/01 #61) escalated 닫기 전 확인: 최근 구간이 아직 이상이면 닫지 않는다 · 정상·확인 불가·최대 시간 초과면 닫는다 ----
-# Metric 쪽은 burn rate 가 아니라 get_series 의 최근 값 vs get_baseline 의 평소 p95 (1h 소진율은 누적이라 회복 뒤에도 최대 1시간 높게 남는다 — 12/01)
-NORMAL_SERIES = {"p99_ms": [95.0, None, 90.0, 88.0], "error_rate": [0.0, 0.001, None]}      # 마지막 값(null 제외) 88 · 0.001
-NORMAL_BASELINE = {"p99_ms": 80.0, "error_rate": 0.001}                                     # 기준 = max(p95×1.5, p95+min_abs) → 180 · 0.011
+# ---- (11/30 #51 2번 · 12/01 #61 · #62 리뷰) escalated 닫기 전 확인: 최근 구간이 아직 이상이면 닫지 않는다 · 정상·확인 불가·최대 시간 초과면 닫는다 ----
+# Metric 쪽은 burn rate 가 아니라 get_series 최근 구간의 **중앙값**(점 min_points 이상) vs get_baseline 의 평소 **p50**
+# (1h 소진율은 누적이라 회복 뒤에도 최대 1시간 높게 남는다 — 12/01. 마지막 한 점·p95 는 흔들리고 앞 장애가 섞인 baseline 의 p95 는 올라가 있다 — #62 리뷰)
+def pts(value, n=12, **at):
+    """값 value 가 n 개인 점 목록. at={번호: 값} 으로 특정 점을 바꾼다 (None 도 됨). 기본 12 = policy min_points."""
+    out = [value] * n
+    for i, v in at.items():
+        out[int(i)] = v
+    return out
+
+
+NORMAL_SERIES = {"p99_ms": pts(90.0, n=14, **{"3": None, "11": 95.0}), "error_rate": pts(0.0, n=14, **{"5": 0.001, "7": None})}   # 중앙값 90 (점 13개) · 0 (점 13개)
+NORMAL_BASELINE = {"p99_ms": {"p50": 80.0, "p95": 120.0}, "error_rate": {"p50": 0.0, "p95": 0.002}}                # 기준 = max(p50×2, p50+min_abs) → 180 · 0.01
 
 
 def recheck_agents(monkeypatch, series=None, baseline=None, burn=None, trace=(), down=(), no_baseline=False):
-    """metric.get_series → context 에 series(지표별 값 목록, 기본 NORMAL_SERIES) · metric.get_baseline → context.metrics 의 p95(기본 NORMAL_BASELINE,
-    no_baseline 이면 None) · metric.get_burn_rate → burn(기본 mock 값 1.4 — 닫기 전 확인은 이제 안 부른다) · trace.get_evidence → trace 코드들. down 은 None."""
+    """metric.get_series → context 에 series(지표별 값 목록, 기본 NORMAL_SERIES) · metric.get_baseline → context.metrics 의 p50·p95(기본 NORMAL_BASELINE —
+    값이 숫자면 p50 만, dict 면 {p50, p95}; no_baseline 이면 None) · metric.get_burn_rate → burn(기본 mock 값 1.4 — 닫기 전 확인은 이제 안 부른다) ·
+    trace.get_evidence → trace 코드들. down 은 None."""
     calls = []
     series = NORMAL_SERIES if series is None else series
     baseline = NORMAL_BASELINE if baseline is None else baseline
+
+    def row(m, v):
+        p = v if isinstance(v, dict) else {"p50": v, "p95": None}
+        return {"metric": m, "p50": p.get("p50"), "p95": p.get("p95")}
 
     async def acall(agent, tool, timeout_s=5, **args):
         calls.append((agent, tool, args))
@@ -1146,7 +1160,7 @@ def recheck_agents(monkeypatch, series=None, baseline=None, burn=None, trace=(),
             if no_baseline:
                 return None
             return {"type": "none", "source": "metric", "context": {"baseline_window": {"from": "x", "to": "y"}, "precursors": [],
-                                                                    "metrics": [{"metric": m, "p50": None, "p95": v} for m, v in baseline.items()]}}
+                                                                    "metrics": [row(m, v) for m, v in baseline.items()]}}
         if (agent, tool) == ("trace", "get_evidence"):
             return {"type": "none", "source": "trace", "evidence": [
                 {"id": f"tr-ev-{n}", "ev_code": code, "detail": code, "data": {"caller": "ts-gateway-service", "callee": "ts-order-service"}}
@@ -1174,6 +1188,18 @@ def escalated_now(monkeypatch, close_s=0.1, **pol):
 def rechecks_of(calls, start=0):
     """닫기 전 확인에서 부른 (agent, tool) 순서 — start 번째 호출부터."""
     return [(ag, t) for ag, t, _ in calls[start:] if t in ("get_series", "get_baseline", "get_evidence", "get_burn_rate") and ag in ("metric", "trace")]
+
+
+def run_recheck(inc, now, wait=0.2):
+    """escalated 로 두고 닫기 타이머(0.1초) + 닫기 전 확인이 한 번 돌 때까지."""
+    async def main():
+        await pipeline.run(inc, now=now)
+        await asyncio.sleep(wait)
+    asyncio.run(main())
+    return inc
+
+
+METRIC_HEAD = "닫기 전 확인 metric (최근 300초 중앙값, 점 12개 이상, 평소 p50 ×2 이고 +min_abs 이상이면 이상): "
 
 
 def test_escalated_close_is_held_while_trace_still_shows_delay(monkeypatch, capsys):
@@ -1208,8 +1234,7 @@ def test_escalated_close_is_held_while_trace_still_shows_delay(monkeypatch, caps
     assert set(tr) == {"service", "incident_id", "from", "to"} and tr["from"] == se["from"] and tr["to"] == se["to"]
     out = capsys.readouterr().out
     assert f"{inc.incident_id} 닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12 (0.1초 뒤 다시 확인)" in out
-    assert "닫기 전 확인 metric (최근 300초 마지막 값, ×1.5 이고 +min_abs 이상이면 이상): p99_ms 최근 88 / 평소 p95 80 (기준 ≥ 180) 정상 · " \
-           "error_rate 최근 0.001 / 평소 p95 0.001 (기준 ≥ 0.011) 정상" in out
+    assert METRIC_HEAD + "p99_ms 최근 중앙값 90 (점 13개) / 평소 p50 80 (기준 ≥ 180) 정상 · error_rate 최근 중앙값 0 (점 13개) / 평소 p50 0 (기준 ≥ 0.01) 정상" in out
     assert "escalated 닫음" not in out
 
 
@@ -1230,53 +1255,86 @@ def test_recovered_recent_values_close_even_if_burn_rate_1h_is_high(monkeypatch,
     out = capsys.readouterr().out
     assert "닫기 보류" not in out and "burn rate" not in out
     assert f"{inc.incident_id} escalated 닫음 (마지막 카드 뒤 0.1초 경과 · 최근 300초 정상)" in out
-    assert "p99_ms 최근 88 / 평소 p95 80 (기준 ≥ 180) 정상" in out
+    assert "p99_ms 최근 중앙값 90 (점 13개) / 평소 p50 80 (기준 ≥ 180) 정상" in out
 
 
-def test_recent_p99_above_baseline_holds(monkeypatch, capsys):
-    """최근 p99 가 평소 p95 의 1.5배 이상이고 100ms 넘게 높으면 보류. 로그에 본 값과 기준."""
-    recheck_agents(monkeypatch, series={"p99_ms": [100.0, 400.0, 420.0], "error_rate": [0.0, 0.0]})
+def test_mostly_normal_with_one_spiking_last_point_closes(monkeypatch, capsys):
+    """(#62 리뷰) 최근 구간 대부분 정상 + 마지막 한 점만 튐 → 중앙값은 정상 → 닫힌다 (전에는 마지막 점만 봐서 보류됐다)."""
+    recheck_agents(monkeypatch, series={"p99_ms": pts(90.0, **{"11": 900.0}), "error_rate": pts(0.0, **{"11": 0.5})})
     inc, now = escalated_now(monkeypatch)
-
-    async def main():
-        await pipeline.run(inc, now=now)
-        await asyncio.sleep(0.15)
-        return inc.is_open
-
-    assert asyncio.run(main()) is True
+    run_recheck(inc, now)
+    assert inc.closed_at is not None
     out = capsys.readouterr().out
-    assert "닫기 보류 — 아직 이상: p99_ms 최근 420 ≥ 평소 p95 80 × 1.5 (+100 이상) (0.1초 뒤 다시 확인)" in out
-    assert "p99_ms 최근 420 / 평소 p95 80 (기준 ≥ 180) 이상 · error_rate 최근 0 / 평소 p95 0.001 (기준 ≥ 0.011) 정상" in out
+    assert "닫기 보류" not in out and "escalated 닫음 (마지막 카드 뒤 0.1초 경과 · 최근 300초 정상)" in out
+    assert "p99_ms 최근 중앙값 90 (점 12개) / 평소 p50 80 (기준 ≥ 180) 정상 · error_rate 최근 중앙값 0 (점 12개) / 평소 p50 0 (기준 ≥ 0.01) 정상" in out
+
+
+def test_mostly_high_with_one_normal_last_point_holds(monkeypatch, capsys):
+    """(#62 리뷰) 대부분 높음 + 마지막 한 점만 정상 → 중앙값이 높다 → 보류 (전에는 마지막 점만 봐서 닫혔다). 로그에 중앙값·점 개수·p50·기준."""
+    recheck_agents(monkeypatch, series={"p99_ms": pts(420.0, **{"11": 85.0}), "error_rate": pts(0.0)})
+    inc, now = escalated_now(monkeypatch)
+    run_recheck(inc, now, wait=0.15)
+    assert inc.is_open
+    out = capsys.readouterr().out
+    assert "닫기 보류 — 아직 이상: p99_ms 최근 중앙값 420 (점 12개) ≥ 평소 p50 80 × 2 (+100 이상) (0.1초 뒤 다시 확인)" in out
+    assert "p99_ms 최근 중앙값 420 (점 12개) / 평소 p50 80 (기준 ≥ 180) 이상 · error_rate 최근 중앙값 0 (점 12개) / 평소 p50 0 (기준 ≥ 0.01) 정상" in out
+
+
+def test_baseline_with_past_incident_uses_p50_not_p95(monkeypatch, capsys):
+    """(#62 리뷰) 기준 기간 6시간에 앞 장애가 섞여 p95 는 높지만(500) p50 은 평소 수준(80) — 최근 중앙값 300 은 p95 기준이면 정상이지만 p50 기준이면 이상 → 보류."""
+    recheck_agents(monkeypatch, series={"p99_ms": pts(300.0), "error_rate": pts(0.0)},
+                   baseline={"p99_ms": {"p50": 80.0, "p95": 500.0}, "error_rate": {"p50": 0.0, "p95": 0.2}})
+    inc, now = escalated_now(monkeypatch)
+    run_recheck(inc, now, wait=0.15)
+    assert inc.is_open
+    out = capsys.readouterr().out
+    assert "닫기 보류 — 아직 이상: p99_ms 최근 중앙값 300 (점 12개) ≥ 평소 p50 80 × 2 (+100 이상)" in out and "p95" not in out.split("닫기 전 확인 metric")[1].split("\n")[0]
+
+
+def test_too_few_points_is_unknown_for_that_metric(monkeypatch, capsys):
+    """점이 min_points(12) 보다 적으면 그 지표는 확인 불가 — 값이 높아도 이상으로 안 센다. 다른 지표가 정상이고 trace 도 정상이면 닫힌다."""
+    recheck_agents(monkeypatch, series={"p99_ms": pts(900.0, n=11), "error_rate": pts(0.0, n=20, **{"0": None, "1": None})})
+    inc, now = escalated_now(monkeypatch)
+    run_recheck(inc, now)
+    assert inc.closed_at is not None
+    out = capsys.readouterr().out
+    assert "p99_ms 확인 불가 (최근 점 11개 < 최소 12개) · error_rate 최근 중앙값 0 (점 18개) / 평소 p50 0 (기준 ≥ 0.01) 정상" in out and "닫기 보류" not in out
+    # 전부 null 인 지표도 점 0개 → 확인 불가
+    recheck_agents(monkeypatch, series={"p99_ms": pts(None), "error_rate": []})
+    inc2, now2 = escalated_now(monkeypatch)
+    run_recheck(inc2, now2)
+    assert inc2.closed_at is not None
+    assert "p99_ms 확인 불가 (최근 점 0개 < 최소 12개) · error_rate 확인 불가 (최근 점 0개 < 최소 12개)" in capsys.readouterr().out
 
 
 def test_metric_abnormal_needs_both_ratio_and_min_abs():
-    """기준 = max(p95 × ratio, p95 + min_abs): 배수만 넘거나(평소가 작을 때) 차이만 넘으면 정상. p95 0 이면 min_abs 만. None 은 확인 불가."""
-    metrics, ratio, min_abs = pipeline.recheck_settings(load_policy())
-    assert metrics == ["p99_ms", "error_rate"] and ratio == 1.5 and min_abs == {"p99_ms": 100.0, "error_rate": 0.01}
-    ab = lambda recent, base: pipeline.metric_abnormal(recent, base, metrics, ratio, min_abs)    # noqa: E731
-    assert ab({"p99_ms": 150.0, "error_rate": 0.0}, {"p99_ms": 80.0, "error_rate": 0.0})[0] == []          # 1.9배지만 +70 < 100
-    assert ab({"p99_ms": 170.0, "error_rate": 0.0}, {"p99_ms": 150.0, "error_rate": 0.0})[0] == []         # +20, 1.13배
-    assert ab({"p99_ms": 180.0, "error_rate": 0.0}, {"p99_ms": 80.0, "error_rate": 0.0})[0] == ["p99_ms 최근 180 ≥ 평소 p95 80 × 1.5 (+100 이상)"]
-    assert ab({"p99_ms": 80.0, "error_rate": 0.005}, {"p99_ms": 80.0, "error_rate": 0.0})[0] == []        # 평소 0 → 1%p 미만은 정상
-    bad, lines = ab({"p99_ms": None, "error_rate": 0.02}, {"p99_ms": 80.0, "error_rate": 0.0})
-    assert bad == ["error_rate 최근 0.02 ≥ 평소 p95 0 × 1.5 (+0.01 이상)"]
-    assert lines == ["p99_ms 확인 불가 (최근 None / 평소 p95 80.0)", "error_rate 최근 0.02 / 평소 p95 0 (기준 ≥ 0.01) 이상"]
+    """기준 = max(p50 × ratio, p50 + min_abs): 배수만 넘거나(평소가 작을 때) 차이만 넘으면 정상. p50 0 이면 min_abs 만. 점 부족·p50 None 은 확인 불가."""
+    metrics, ratio, min_abs, min_points = pipeline.recheck_settings(load_policy())
+    assert metrics == ["p99_ms", "error_rate"] and ratio == 2.0 and min_abs == {"p99_ms": 100.0, "error_rate": 0.01} and min_points == 12
+    r = lambda v, n=12: {"median": v, "n": n}                                                               # noqa: E731
+    ab = lambda recent, base: pipeline.metric_abnormal(recent, base, metrics, ratio, min_abs, min_points)   # noqa: E731
+    assert ab({"p99_ms": r(170.0), "error_rate": r(0.0)}, {"p99_ms": 80.0, "error_rate": 0.0})[0] == []         # 2.1배지만 +90 < 100
+    assert ab({"p99_ms": r(260.0), "error_rate": r(0.0)}, {"p99_ms": 150.0, "error_rate": 0.0})[0] == []        # +110 이지만 1.7배
+    assert ab({"p99_ms": r(180.0), "error_rate": r(0.0)}, {"p99_ms": 80.0, "error_rate": 0.0})[0] == ["p99_ms 최근 중앙값 180 (점 12개) ≥ 평소 p50 80 × 2 (+100 이상)"]
+    assert ab({"p99_ms": r(80.0), "error_rate": r(0.005)}, {"p99_ms": 80.0, "error_rate": 0.0})[0] == []       # 평소 0 → 1%p 미만은 정상
+    bad, lines = ab({"p99_ms": r(900.0, n=3), "error_rate": r(0.02, n=40)}, {"p99_ms": 80.0, "error_rate": 0.0})
+    assert bad == ["error_rate 최근 중앙값 0.02 (점 40개) ≥ 평소 p50 0 × 2 (+0.01 이상)"]
+    assert lines == ["p99_ms 확인 불가 (최근 점 3개 < 최소 12개)", "error_rate 최근 중앙값 0.02 (점 40개) / 평소 p50 0 (기준 ≥ 0.01) 이상"]
+    assert ab({"p99_ms": r(900.0), "error_rate": r(None, n=0)}, {"p99_ms": None, "error_rate": 0.0}) == \
+        ([], ["p99_ms 확인 불가 (평소 p50 없음, 최근 중앙값 900 점 12개)", "error_rate 확인 불가 (최근 점 0개 < 최소 12개)"])
     with pytest.raises(ValueError):
         pipeline.recheck_settings({**load_policy(), "escalated_recheck": None})
     with pytest.raises(ValueError):
-        pipeline.recheck_settings({**load_policy(), "escalated_recheck": {"metrics": ["p99_ms", "rps"], "ratio": 1.5, "min_abs": {"p99_ms": 100}}})
+        pipeline.recheck_settings({**load_policy(), "escalated_recheck": {"metrics": ["p99_ms", "rps"], "ratio": 2, "min_points": 12, "min_abs": {"p99_ms": 100}}})
+    with pytest.raises(ValueError):                                                                          # min_points 없음
+        pipeline.recheck_settings({**load_policy(), "escalated_recheck": {"metrics": ["p99_ms"], "ratio": 2, "min_abs": {"p99_ms": 100}}})
 
 
 def test_no_baseline_makes_metric_signal_unknown(monkeypatch, capsys):
     """get_baseline 이 없으면(None) Metric 쪽은 확인 불가 — trace 만으로 판단: trace 정상이면 닫고, EV-12 면 보류, trace 도 없으면 "둘 다 확인 불가" 로 닫는다."""
-    recheck_agents(monkeypatch, series={"p99_ms": [900.0], "error_rate": [0.5]}, no_baseline=True)      # 값은 높지만 평소를 모른다
+    recheck_agents(monkeypatch, series={"p99_ms": pts(900.0), "error_rate": pts(0.5)}, no_baseline=True)      # 값은 높지만 평소를 모른다
     inc, now = escalated_now(monkeypatch)
-
-    async def main(inc, now):
-        await pipeline.run(inc, now=now)
-        await asyncio.sleep(0.2)
-
-    asyncio.run(main(inc, now))
+    run_recheck(inc, now)
     assert inc.closed_at is not None
     out = capsys.readouterr().out
     assert f"{inc.incident_id} 닫기 전 확인 metric 확인 불가 (metric.get_baseline 응답 없음) — trace 만으로 판단" in out
@@ -1284,32 +1342,28 @@ def test_no_baseline_makes_metric_signal_unknown(monkeypatch, capsys):
 
     recheck_agents(monkeypatch, no_baseline=True, trace=("EV-12",))
     inc2, now2 = escalated_now(monkeypatch)
-    asyncio.run(main(inc2, now2))
+    run_recheck(inc2, now2)
     assert inc2.is_open and "닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12" in capsys.readouterr().out
 
     recheck_agents(monkeypatch, no_baseline=True, down=("trace",))
     inc3, now3 = escalated_now(monkeypatch)
-    asyncio.run(main(inc3, now3))
+    run_recheck(inc3, now3)
     assert inc3.closed_at is not None
     out = capsys.readouterr().out
     assert "닫기 전 확인 불가 (metric·trace 모두 응답 없음) — 지금처럼 닫는다" in out and "escalated 닫음 (마지막 카드 뒤 0.1초 경과)" in out
 
 
-def test_null_p95_for_one_metric_is_unknown_for_that_metric_only(monkeypatch, capsys):
-    """baseline 에 p99_ms p95 가 null → 그 지표만 확인 불가 (이상으로 안 셈). error_rate 가 정상이면 닫힌다. get_series 가 없으면 Metric 쪽 전체 확인 불가."""
-    recheck_agents(monkeypatch, series={"p99_ms": [900.0], "error_rate": [0.0]}, baseline={"p99_ms": None, "error_rate": 0.001})
+def test_null_p50_for_one_metric_is_unknown_for_that_metric_only(monkeypatch, capsys):
+    """baseline 에 p99_ms p50 이 null → 그 지표만 확인 불가 (p95 가 있어도 안 쓴다). error_rate 가 정상이면 닫힌다. get_series 가 없으면 Metric 쪽 전체 확인 불가."""
+    recheck_agents(monkeypatch, series={"p99_ms": pts(900.0), "error_rate": pts(0.0)},
+                   baseline={"p99_ms": {"p50": None, "p95": 120.0}, "error_rate": 0.0})
     inc, now = escalated_now(monkeypatch)
-
-    async def main(inc, now):
-        await pipeline.run(inc, now=now)
-        await asyncio.sleep(0.2)
-
-    asyncio.run(main(inc, now))
+    run_recheck(inc, now)
     assert inc.closed_at is not None
     out = capsys.readouterr().out
-    assert "p99_ms 확인 불가 (최근 900.0 / 평소 p95 None) · error_rate 최근 0 / 평소 p95 0.001 (기준 ≥ 0.011) 정상" in out and "닫기 보류" not in out
+    assert "p99_ms 확인 불가 (평소 p50 없음, 최근 중앙값 900 점 12개) · error_rate 최근 중앙값 0 (점 12개) / 평소 p50 0 (기준 ≥ 0.01) 정상" in out and "닫기 보류" not in out
 
-    calls = recheck_agents(monkeypatch, trace=("EV-12",))
+    recheck_agents(monkeypatch, trace=("EV-12",))
     real_acall = clients.acall
 
     async def no_series(agent, tool, timeout_s=5, **args):
@@ -1318,7 +1372,7 @@ def test_null_p95_for_one_metric_is_unknown_for_that_metric_only(monkeypatch, ca
 
     monkeypatch.setattr(clients, "acall", no_series)
     inc2, now2 = escalated_now(monkeypatch)
-    asyncio.run(main(inc2, now2))
+    run_recheck(inc2, now2)
     assert inc2.is_open
     assert "닫기 전 확인 metric 확인 불가 (metric.get_series 응답 없음) — trace 만으로 판단" in capsys.readouterr().out
 
@@ -1326,12 +1380,7 @@ def test_null_p95_for_one_metric_is_unknown_for_that_metric_only(monkeypatch, ca
 def test_escalated_closes_when_recent_window_is_normal(monkeypatch, capsys):
     recheck_agents(monkeypatch)                                           # trace 증거 없음 · 최근 값 정상
     inc, now = escalated_now(monkeypatch)
-
-    async def main():
-        await pipeline.run(inc, now=now)
-        await asyncio.sleep(0.2)
-
-    asyncio.run(main())
+    run_recheck(inc, now)
     assert inc.status == "escalated" and inc.closed_at is not None and inc.close_held_at is None
     out = capsys.readouterr().out
     assert "닫기 보류" not in out and f"{inc.incident_id} escalated 닫음 (마지막 카드 뒤 0.1초 경과 · 최근 300초 정상)" in out
@@ -1340,12 +1389,7 @@ def test_escalated_closes_when_recent_window_is_normal(monkeypatch, capsys):
 def test_escalated_closes_when_both_rechecks_fail(monkeypatch, capsys):
     recheck_agents(monkeypatch, trace=("EV-12",), down=("metric", "trace"))
     inc, now = escalated_now(monkeypatch)
-
-    async def main():
-        await pipeline.run(inc, now=now)
-        await asyncio.sleep(0.2)
-
-    asyncio.run(main())
+    run_recheck(inc, now)
     assert inc.closed_at is not None
     out = capsys.readouterr().out
     assert "닫기 전 확인 불가 (metric·trace 모두 응답 없음) — 지금처럼 닫는다" in out and "escalated 닫음 (마지막 카드 뒤 0.1초 경과)" in out
@@ -1355,21 +1399,11 @@ def test_escalated_one_recheck_failing_uses_the_other(monkeypatch, capsys):
     """metric 만 실패하고 trace 가 EV-12 를 주면 보류, trace 만 실패하고 최근 값이 정상이면 닫는다."""
     recheck_agents(monkeypatch, trace=("EV-12",), down=("metric",))
     inc, now = escalated_now(monkeypatch)
-
-    async def main():
-        await pipeline.run(inc, now=now)
-        await asyncio.sleep(0.15)
-        return inc.is_open
-
-    assert asyncio.run(main()) is True
+    run_recheck(inc, now, wait=0.15)
+    assert inc.is_open
     recheck_agents(monkeypatch, down=("trace",))
     inc2, now2 = escalated_now(monkeypatch)
-
-    async def main2():
-        await pipeline.run(inc2, now=now2)
-        await asyncio.sleep(0.2)
-
-    asyncio.run(main2())
+    run_recheck(inc2, now2)
     assert inc2.closed_at is not None
 
 
@@ -1377,12 +1411,7 @@ def test_escalated_closes_after_max_open_even_if_still_abnormal(monkeypatch, cap
     """끝없이 열려 있지 않게 — 열린 뒤 escalated_max_open_s 를 넘으면 아직 이상이어도 (확인 없이) 닫는다."""
     calls = recheck_agents(monkeypatch, trace=("EV-12",))
     inc, now = escalated_now(monkeypatch, escalated_max_open_s=0.45)
-
-    async def main():
-        await pipeline.run(inc, now=now)
-        await asyncio.sleep(0.7)
-
-    asyncio.run(main())
+    run_recheck(inc, now, wait=0.7)
     assert inc.status == "escalated" and inc.closed_at is not None
     out = capsys.readouterr().out
     assert out.count("닫기 보류") >= 2
@@ -1407,18 +1436,20 @@ def test_recheck_off_when_window_is_null(monkeypatch, capsys):
 
 def test_recent_signals_shapes(monkeypatch):
     from rca import evidence
-    assert evidence.last_values({"context": {"p99_ms": [1, None, 2.5, None], "error_rate": [None]}}, ["p99_ms", "error_rate", "rps"]) \
-        == {"p99_ms": 2.5, "error_rate": None, "rps": None}
-    assert evidence.last_values({"context": "x"}, ["p99_ms"]) is None and evidence.last_values(None, ["p99_ms"]) is None
-    assert evidence.baseline_p95({"context": {"metrics": [{"metric": "p99_ms", "p50": 50, "p95": 80}, {"metric": "rps", "p95": None}, "junk"]}},
-                                 ["p99_ms", "rps", "error_rate"]) == {"p99_ms": 80.0, "rps": None, "error_rate": None}
-    assert evidence.baseline_p95({"context": {}}, ["p99_ms"]) is None and evidence.baseline_p95(None, ["p99_ms"]) is None
+    assert evidence.median([]) is None and evidence.median([5.0]) == 5.0 and evidence.median([3.0, 1.0, 2.0]) == 2.0 and evidence.median([4.0, 1.0, 3.0, 2.0]) == 2.5
+    assert evidence.recent_medians({"context": {"p99_ms": [1, None, 2.5, None, 900], "error_rate": [None]}}, ["p99_ms", "error_rate", "rps"]) \
+        == {"p99_ms": {"median": 2.5, "n": 3}, "error_rate": {"median": None, "n": 0}, "rps": {"median": None, "n": 0}}
+    assert evidence.recent_medians({"context": "x"}, ["p99_ms"]) is None and evidence.recent_medians(None, ["p99_ms"]) is None
+    assert evidence.baseline_p50({"context": {"metrics": [{"metric": "p99_ms", "p50": 50, "p95": 80}, {"metric": "rps", "p50": None, "p95": 3}, "junk"]}},
+                                 ["p99_ms", "rps", "error_rate"]) == {"p99_ms": 50.0, "rps": None, "error_rate": None}
+    assert evidence.baseline_p50({"context": {}}, ["p99_ms"]) is None and evidence.baseline_p50(None, ["p99_ms"]) is None
     recheck_agents(monkeypatch, trace=("EV-12", "EV-01"), down=("metric",))
     sig = asyncio.run(evidence.recent_signals(incident(metric_prediction()), 300, NOW))
     assert sig == {"recent": None, "baseline": None, "trace_codes": ["EV-12", "EV-01"]}
     recheck_agents(monkeypatch, down=("trace",))
     sig = asyncio.run(evidence.recent_signals(incident(metric_prediction()), 300, NOW))
-    assert sig == {"recent": {"p99_ms": 88.0, "error_rate": 0.001}, "baseline": {"p99_ms": 80.0, "error_rate": 0.001}, "trace_codes": None}
+    assert sig == {"recent": {"p99_ms": {"median": 90.0, "n": 13}, "error_rate": {"median": 0.0, "n": 13}},
+                   "baseline": {"p99_ms": 80.0, "error_rate": 0.0}, "trace_codes": None}
 
 
 # ---- (11/30, #51 2번 b) 이어서 열린 장애가 앞 장애의 증거를 실제로 이어받는다 — 앞 장애 마지막 카드 기준 evidence_reuse_s ----

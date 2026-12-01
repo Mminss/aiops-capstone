@@ -80,8 +80,8 @@ outcome 0·−1이면 `escalated`(note "조치 효과 없음" / "악화 — 수�
 검증 카드가 `policy.yaml verification_timeout_s`(180초) 안에 안 오면 `escalated` "검증 응답 없음"으로 닫힌다.
 파이프라인이 `escalated`로 끝난 장애(원인 불명 L2+·auto 후보 없음·실행 실패 등)는 **마지막 카드**에서 `policy.yaml escalated_close_s`(600초) 조용하면 닫힌다(note 유지) — 그 뒤 같은 서비스 카드는 새 INC
 (직전 장애가 `relink_s` 안에 닫혔으면 `previous_incident_id`로 연결하고, 앞 장애의 마지막 카드부터 `evidence_reuse_s` 안에 받은 카드의 증거를 이어받는다 → `get_incident.inherited_evidence`).
-닫기 직전에는 최근 `escalated_recheck_window_s`(300초)를 한 번 더 본다 — `trace.get_evidence`에 증거가 있거나, `metric.get_series`의 최근 값(p99_ms·error_rate 마지막 값)이 `metric.get_baseline`(장애 열린 시각 기준)의 평소 p95보다
-`policy.yaml escalated_recheck`의 배수(1.5)·최소 차이(100ms·0.01) 이상 높으면 "닫기 보류"로 두고 600초 뒤 다시 (12/01 #61 — burn rate 1h는 누적이라 회복 뒤에도 최대 1시간 높아 안 쓴다. baseline이 없으면 Metric 쪽은 확인 불가 → Trace만으로),
+닫기 직전에는 최근 `escalated_recheck_window_s`(300초)를 한 번 더 본다 — `trace.get_evidence`에 증거가 있거나, `metric.get_series`의 최근 구간 중앙값(p99_ms·error_rate, 점 12개 이상)이 `metric.get_baseline`(장애 열린 시각 기준)의 평소 p50보다
+`policy.yaml escalated_recheck`의 배수(2.0)·최소 차이(100ms·0.01) 이상 높으면 "닫기 보류"로 두고 600초 뒤 다시 (12/01 #61·#62 리뷰 — burn rate 1h는 누적이라 회복 뒤에도 최대 1시간 높아 안 쓰고, 마지막 한 점·p95는 흔들려 중앙값끼리. baseline이 없거나 점이 부족하면 확인 불가 → Trace만으로),
 둘 다 확인 불가면 닫고, 열린 뒤 `escalated_max_open_s`(3600초)를 넘으면 확인 없이 닫는다 (11/30). 원인이 없는 채 열려 있는 장애는 `rediagnose_s`(120초)마다 다시 진단하고,
 L1 `diagnosing`은 `diagnosing_close_s`(1800초) 안에 조치 단계로 못 가면 `expired`로 닫힌다. 로그는 stdout 과 `data/rca.log`(`RCA_LOG_FILE`) 양쪽에, 시각은 UTC ms Z.
 판정 기록은 `data/gate_decisions.jsonl`, 점수표는 `data/scoreboard.json`·`score_history.jsonl`, 마지막 INC 번호는 `data/incident_seq.json`(재시작 뒤 이어 감, 지우면 001부터) (모두 gitignore).

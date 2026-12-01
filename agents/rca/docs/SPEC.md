@@ -92,12 +92,14 @@ note `dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 
 "마지막 카드 뒤 600초"로 닫히고 이어 열린 INC-008·009는 원인 불명이었다. 이제 닫기 타이머가 끝나면 바로 닫지 않고 **최근 구간**(`policy.yaml escalated_recheck_window_s`, 300초)을 본다:
 - `trace.get_evidence`(`from`=now−300초, `to`=now)에 `ev_code` 증거가 있으면 이상.
 - Metric 쪽 (12/01, #61 — 전에는 `get_burn_rate`의 1h·6h 단계였는데 1h 소진율은 지난 1시간 **누적**이라 회복 뒤에도 최대 1시간 높게 남아 12/01 auth·route가 최대 시간 3600초까지 "닫기 보류"였다. burn rate는 이 확인에서 더는 쓰지 않는다):
-  `metric.get_series(service, [p99_ms, error_rate], from=now−300초, to=now, step_s=5)`의 지표별 **마지막 값**(null 제외 — Metric이 점 하나를 60초 창으로 계산하므로 "최근 1분")을
-  `metric.get_baseline(service, at=장애 opened_at, incident_id)`의 평소 **p95**와 비교한다. 이상 = 최근 값 ≥ p95 × `ratio`(1.5) **이고** 최근 값 − p95 ≥ `min_abs`(p99_ms 100ms · error_rate 0.01) — 지표·배수·최소 차이는 `policy.yaml escalated_recheck`(값을 고른 이유는 주석).
-  `get_series`·`get_baseline` 중 하나라도 실패(None)거나 그 지표의 값·p95가 null이면 그 지표는 **확인 불가**(이상으로 세지 않음) — Metric 쪽 전체가 확인 불가면 Trace만으로 판단(로그 `닫기 전 확인 metric 확인 불가 (metric.get_baseline 응답 없음) — trace 만으로 판단`).
-  로그에 본 값과 기준이 남는다: `닫기 전 확인 metric (최근 300초 마지막 값, ×1.5 이고 +min_abs 이상이면 이상): p99_ms 최근 420 / 평소 p95 80 (기준 ≥ 180) 이상 · error_rate 최근 0 / 평소 p95 0.001 (기준 ≥ 0.011) 정상`.
+  `metric.get_series(service, [p99_ms, error_rate], from=now−300초, to=now, step_s=5)`의 지표별 null 아닌 점들의 **중앙값**(점이 `min_points`(12 — step 5초로 1분치, 점 하나가 Metric의 60초 창 값이라 그 아래면 한 점짜리 중앙값)보다 적으면 그 지표는 확인 불가)을
+  `metric.get_baseline(service, at=장애 opened_at, incident_id)`의 평소 **p50**과 비교한다. 이상 = 최근 중앙값 ≥ p50 × `ratio`(2.0) **이고** 최근 중앙값 − p50 ≥ `min_abs`(p99_ms 100ms · error_rate 0.01) — 지표·최소 점 수·배수·최소 차이는 `policy.yaml escalated_recheck`(값을 고른 이유는 주석).
+  (#62 리뷰 — 처음 구현은 마지막 한 점 vs p95 × 1.5 였다. 한 점은 흔들려서 정상인데 보류되거나 장애 중 한 점만 잠깐 정상이면 닫혔고, p95는 평소에도 5%는 넘는 값인 데다 baseline 기준 기간(at 30분 전부터 앞 6시간, `common/policy.yaml baseline`)에 같은 서비스의 앞 장애가 섞이면 p95가 같이 올라 아직 이상한데 정상으로 봤다.
+  중앙값끼리 비교하면 앞 장애가 기준 기간의 절반을 넘지 않는 한 p50은 그대로다. ratio는 p50 기준에 맞춰 2.0 — p99_ms는 정상일 때도 점마다 중앙값 위아래로 흔들려 상위 5%가 중앙값의 1.3~1.8배쯤이라 2배면 흔들림 밖.)
+  `get_series`·`get_baseline` 중 하나라도 실패(None)거나 그 지표의 p50이 null이면 그 지표는 **확인 불가**(이상으로 세지 않음) — Metric 쪽 전체가 확인 불가면 Trace만으로 판단(로그 `닫기 전 확인 metric 확인 불가 (metric.get_baseline 응답 없음) — trace 만으로 판단`).
+  로그에 최근 중앙값·점 개수·p50·기준이 남는다: `닫기 전 확인 metric (최근 300초 중앙값, 점 12개 이상, 평소 p50 ×2 이고 +min_abs 이상이면 이상): p99_ms 최근 중앙값 420 (점 60개) / 평소 p50 80 (기준 ≥ 180) 이상 · error_rate 최근 중앙값 0 (점 60개) / 평소 p50 0 (기준 ≥ 0.01) 정상` / `p99_ms 확인 불가 (최근 점 3개 < 최소 12개)`.
 
-이상이면 닫지 않고 `escalated_close_s` 뒤 다시 확인 — 로그 `닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12 (600초 뒤 다시 확인)` / `… p99_ms 최근 420 ≥ 평소 p95 80 × 1.5 (+100 이상) …`. 보류 시각은 닫기 타이머 기준에 마지막 카드와 함께 들어가(`close_held_at`) 재진단으로 다시 `escalated`가 돼도 바로 확인을 돌지 않는다.
+이상이면 닫지 않고 `escalated_close_s` 뒤 다시 확인 — 로그 `닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12 (600초 뒤 다시 확인)` / `… p99_ms 최근 중앙값 420 (점 60개) ≥ 평소 p50 80 × 2 (+100 이상) …`. 보류 시각은 닫기 타이머 기준에 마지막 카드와 함께 들어가(`close_held_at`) 재진단으로 다시 `escalated`가 돼도 바로 확인을 돌지 않는다.
 Metric·Trace가 **모두** 확인 불가면 지금처럼 닫는다 (`닫기 전 확인 불가`). 열린 뒤(`opened_at`) `escalated_max_open_s`(3600초)를 넘으면 아직 이상이어도 확인 없이 닫는다 (끝없이 열려 있지 않게). `escalated_recheck_window_s: null`이면 확인 자체가 없다(11/29 동작).
 닫힘 로그는 `escalated 닫음 (마지막 카드 뒤 600초 경과 · 최근 300초 정상)` / `(… · 열린 뒤 3601초 ≥ 최대 3600초, 확인 없이 닫음)`.
 
@@ -201,7 +203,7 @@ code: `invalid_envelope`(형식) · `unknown_field` · `unknown_incident` · 중
 |---|---|---|---|---|
 | metric :8101 | get_burn_rate | service | burn_rate | 확정 |
 | metric | get_series | service, metrics, from, to, step_s | 시계열 (context.<metric> = [값…], 빈 칸 null). 진단(cpu_cores·mem_mib)과 닫기 전 확인(p99_ms·error_rate, 12/01) | 확정 |
-| metric | get_baseline | service, at(장애 opened_at), incident_id | context.metrics = [{metric, p50, p95}…] — 닫기 전 확인의 "평소" (12/01, #61). mock fixture 없음 → mock 통합에서는 확인 불가(Trace만으로) | 확정 (Metric 코드 기준) |
+| metric | get_baseline | service, at(장애 opened_at), incident_id | context.metrics = [{metric, p50, p95}…] — 닫기 전 확인의 "평소" = **p50** (12/01, #61 · #62 리뷰). mock fixture 없음 → mock 통합에서는 확인 불가(Trace만으로) | 확정 (Metric 코드 기준) |
 | metric | start_verification | incident_id, service, action_id, target(`deployment/<service>`), parameters(A3 `{memory: "3072Mi"}` — dry-run에 쓴 값), t0, **action_started_at**(12/01 #62 — 실행 직전 시각. 롤아웃을 기다린 조치는 t0 = 롤아웃 완료 시각이라 둘이 다르고, 그 밖엔 같다. Metric은 아직 이 인자를 읽지 않는다 — FastMCP가 모르는 인자를 버린다, 제안), affected_services(`[service]` + Trace EV-12 `data.callee`, 중복 제거), level | `{accepted, max_wait_s: 120}` | 제안 |
 | log :8102 | get_evidence | incident_id, service, from, to | evidence[] (template_id·원문·count·baseline) | 확정 |
 | log | get_templates | template_ids | 원문 사전 | 확정 |
