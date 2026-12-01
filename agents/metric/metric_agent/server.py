@@ -61,7 +61,7 @@ def build_server(agent: MetricAgent) -> FastMCP:
     async def get_job_type(service: str | None = None, pod: str | None = None, msg_id: str | None = None) -> dict:
         return await agent.get_job_type(service, pod, msg_id)
 
-    @mcp.tool(name="start_verification", description="조치 검증 시작. 결과는 120초 안에 rca.report_verification 으로 보낸다")
+    @mcp.tool(name="start_verification", description="조치 검증 시작. t0 = 관찰 시작(롤아웃 완료), action_started_at = 실행 직전(없으면 t0). 결과는 t0 뒤 120초 안에 rca.report_verification 으로 보낸다")
     async def start_verification(
         incident_id: str,
         service: str,
@@ -71,9 +71,11 @@ def build_server(agent: MetricAgent) -> FastMCP:
         parameters: dict[str, Any] | None = None,
         affected_services: list[str] | None = None,
         level: int | None = None,
+        action_started_at: str | None = None,
     ) -> dict:
         return agent.start_verification(
-            incident_id, service, action_id, target or "", parameters or {}, t0, affected_services or [service], level or 0)
+            incident_id, service, action_id, target or "", parameters or {}, t0, affected_services or [service], level or 0,
+            action_started_at)
 
     return mcp
 

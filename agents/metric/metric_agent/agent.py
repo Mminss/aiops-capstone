@@ -344,19 +344,24 @@ class MetricAgent:
 
     def start_verification(
         self, incident_id: str, service: str, action_id: str, target: str, parameters: dict,
-        t0: str, affected_services: list[str], level: int,
+        t0: str, affected_services: list[str], level: int, action_started_at: str | None = None,
     ) -> dict:
-        task = asyncio.create_task(self.verify(incident_id, service, action_id, target, parameters, t0, affected_services, level))
+        if action_started_at:
+            from_iso(action_started_at)     # 잘못된 시각은 뒤에서 조용히 죽지 말고 호출한 쪽에 바로 오류로
+        task = asyncio.create_task(self.verify(
+            incident_id, service, action_id, target, parameters, t0, affected_services, level, action_started_at))
         self._verifications.add(task)
         task.add_done_callback(self._verifications.discard)
-        log.info("검증 시작 incident=%s action=%s t0=%s", incident_id, action_id, t0)
+        log.info("검증 시작 incident=%s action=%s t0=%s action_started_at=%s", incident_id, action_id, t0, action_started_at)
         return {"accepted": True, "max_wait_s": self.policy["verification"]["max_wait_s"]}
 
     async def verify(
         self, incident_id: str, service: str, action_id: str, target: str, parameters: dict,
-        t0: str, affected_services: list[str], level: int,
+        t0: str, affected_services: list[str], level: int, action_started_at: str | None = None,
     ) -> list[dict]:
         """조치 검증. policy verification.method 로 고른다.
+        t0 = 관찰 시작(롤아웃 완료), action_started_at = 실행 직전 (없으면 t0). 조치 전 값과 예측 카드 30분은 실행 직전 기준 (#62):
+        12/01 INC-001 은 실행 1분 만에 +1 인데 새 파드는 4분 뒤 Ready. t0 만 뒤로 밀면 롤아웃으로 튄 값을 "조치 전"으로 읽는다.
         forecast: 30분 안에 이 서비스 예측 카드를 보냈으면 (예측으로 연 장애), 에러율·p99 정상에 더해 그 지표의 예측 확률이
                하한 아래로 내려가야 정상. 체크포인트는 fixed 와 같음 (모델 칸이 30초라 매초 볼 필요 없음).
                11/29 INC-001·002: 에러율·p99 만 보니 메모리가 오르는 중인데도 dry-run 10초 만에 +1.
@@ -378,8 +383,9 @@ class MetricAgent:
         else:
             checkpoints = v["checkpoints_s"]
         t0_dt = from_iso(t0)
-        before = await self.snapshot(service, t0_dt - timedelta(seconds=1))
-        watch = {m for (s, m), (ts, _) in self._last_pred.items() if s == service and t0_dt - ts <= PRED_WATCH}
+        started = from_iso(action_started_at) if action_started_at else t0_dt
+        before = await self.snapshot(service, started - timedelta(seconds=1))
+        watch = {m for (s, m), (ts, _) in self._last_pred.items() if s == service and started - ts <= PRED_WATCH}
         if watch:
             method, checkpoints = "forecast", v["checkpoints_s"]
         normals: list[bool] = []
