@@ -636,14 +636,14 @@ def test_escalated_without_cause_and_expired_make_no_llm_calls(monkeypatch, caps
 def test_explain_later_replaces_running_explain(monkeypatch):
     """explain 이 아직 도는데 다시 부르면(재진단·승인 뒤 escalated) 앞 것은 취소되고 새 것이 llm_task — 보고서는 새 것을 기다린다."""
     from rca.incidents import Incident
-    fake = llm_on(monkeypatch, delay={"explain": 0.5})
+    fake = llm_on(monkeypatch, delay={"explain": 0.6})
 
     async def main():
         inc = Incident("INC-x", "s", 2, NOW)
         inc.cause = "memory_leak"
         pipeline._explain_later(inc)
         first = inc.llm_task
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)                                             # explain 이 끝나기(0.6) 0.5 전에 다시 부른다
         pipeline._explain_later(inc)
         second = inc.llm_task
         assert first is not second
@@ -658,7 +658,7 @@ def test_explain_later_replaces_running_explain(monkeypatch):
 
 def test_rerun_cancels_previous_explain(monkeypatch):
     """재진단으로 run 이 다시 돌면 inc.llm 이 리셋되고 앞 실행의 explain 은 취소된다 — 옛 설명이 새 결과 위에 덮이지 않게."""
-    fake = llm_on(monkeypatch, delay={"explain": 0.5})
+    fake = llm_on(monkeypatch, delay={"explain": 0.6})
     quiet_agents(monkeypatch)
     real = pipeline.load_policy
     monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 600})
@@ -666,7 +666,7 @@ def test_rerun_cancels_previous_explain(monkeypatch):
     async def main():
         inc = await pipeline.run(route_incident(2), now=NOW)
         first = inc.llm_task
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)                                             # explain 이 끝나기(0.6) 0.5 전에 재진단
         await pipeline.run(inc, now=NOW)                                     # 재진단 — 앞 explain 취소, 새 explain
         assert first.cancelled() or first.cancelling() and inc.llm_task is not first
         while pipeline._bg:

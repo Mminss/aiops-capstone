@@ -1061,3 +1061,9 @@ rebase 뒤 커밋 5개(e8983b4 → 68fde31) 각각 pytest 통과 (282 → 291 �
 ### 결과
 - `pytest` 3번 연속 **353 passed** (350 → +3).
 - push 안 함.
+## 2026-12-01 (화, 밤) — PR #65 CI(3.11) 타이머 테스트 깨짐 → tests 의 시간 여유 넓힘 (테스트만, 브랜치 rca/fix-integ-1201)
+
+`test_card_on_escalated_rearms_close_and_next_incident_links_previous` 가 CI 에서 실패 — 닫기 타이머는 마지막 카드(파이프라인 전) 기준인데 테스트 sleep 은 파이프라인이 끝난 뒤부터 세서
+기한 0.3 에 0.2 뒤 카드를 붙이면 여유가 0.1 − 파이프라인 시간(느린 러너 0.2) 이라 이미 닫힌 뒤였다. 같은 모양(짧은 타이머 + 기한 0.3초 안쪽 sleep 으로 열림/닫힘 단정)을 tests 전체에서 찾아
+모든 기한과 sleep 사이를 **0.5초 이상**으로 (제품 코드 변경 없음). 고친 테스트 22개 (server 13 · pipeline 7 + 닫기 전 확인 블록 공용 wait · llm 2). 전체 실행 시간 약 45초 → 약 70초 (+25초).
+`pytest` 5번 연속 353 passed. push 안 함.

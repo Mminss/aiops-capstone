@@ -440,7 +440,7 @@ def test_dry_run_verification_keeps_open_escalated_without_learning(monkeypatch,
     닫는 것은 escalated_close_s 타이머(+ 닫기 전 확인) — 닫힌 뒤에도 store_evaluation 없음. 그 사이 같은 서비스 카드는 붙는다 (새 INC 아님)."""
     from rca import pipeline
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.3, **NO_RECHECK})
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.8, **NO_RECHECK})   # 열림 확인은 파이프라인 시간만큼 여유가 준다 — 0.5초는 남게
     calls = _mock_agents(monkeypatch)
 
     async def main():
@@ -456,7 +456,7 @@ def test_dry_run_verification_keeps_open_escalated_without_learning(monkeypatch,
         assert inc.verification_timer is None and inc.escalate_timer is not None                 # 검증 타이머 취소, 닫기 타이머 걸림
         attached = server.report_evidence(trace_detection())                                     # 열려 있어 붙는다 (닫기 타이머 다시)
         await drain()
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(1.3)                                                                 # 카드 뒤 기한 0.8 + 여유 0.5
         return inc_id, before, ver, open_view, attached
 
     inc_id, (score_before, history_before), ver, open_view, attached = asyncio.run(main())
@@ -472,7 +472,7 @@ def test_dry_run_verification_keeps_open_escalated_without_learning(monkeypatch,
     out = capsys.readouterr().out
     assert f"{inc_id} escalated: dry-run 까지만" in out and f"{inc_id} 검증 outcome {outcome:+d} 는 참고 — 실제 실행 아님, 열린 escalated" in out
     assert f"{inc_id} store_evaluation 안 보냄 — 실제 실행 아님" in out and "store_evaluation 보냄" not in out
-    assert "점수표 memory_leak" not in out and f"{inc_id} escalated 닫음 (마지막 카드 뒤 0.3초 경과" in out
+    assert "점수표 memory_leak" not in out and f"{inc_id} escalated 닫음 (마지막 카드 뒤 0.8초 경과" in out
 
 
 def test_dry_run_escalated_goes_through_close_recheck(monkeypatch, capsys):
@@ -483,7 +483,7 @@ def test_dry_run_escalated_goes_through_close_recheck(monkeypatch, capsys):
 
     async def then(inc_id):
         server.report_verification(verification_card(inc_id, 1))
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.6)                                                                 # 기한 0.1 + 여유 0.5
         return server.get_incident(incident_id=inc_id)
 
     res, view, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
@@ -513,7 +513,7 @@ def test_revised_card_on_dry_run_incident_only_updates_outcome_and_note(monkeypa
     점수표·store_evaluation 은 끝까지 없다. (CI 3.11 에서 깨졌던 '두 closed_at 이 다르다' 단정은 쓰지 않는다 — 닫힌 시각은 그대로여야 한다)"""
     from rca import pipeline
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.2, **NO_RECHECK})
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.8, **NO_RECHECK})   # 열린 채 확인에 파이프라인 시간을 빼고도 0.5초 남게
     calls = _mock_agents(monkeypatch)
 
     async def main():
@@ -529,7 +529,7 @@ def test_revised_card_on_dry_run_incident_only_updates_outcome_and_note(monkeypa
         open_view = server.get_incident(incident_id=inc_id)
         assert inc.escalate_timer is timer and inc.is_open                                       # 타이머 그대로, 닫지 않음
         plain = server.report_verification(verification_card(inc_id, 0, msg_id="met-ver-2b"))        # 정정 아닌 두 번째 카드 — 기록만
-        await asyncio.sleep(0.4)                                                                 # 타이머로 닫힘
+        await asyncio.sleep(1.3)                                                                 # 타이머로 닫힘 (기한 0.8 + 여유 0.5)
         closed_at = inc.closed_at
         r_minus = server.report_verification(verification_card(inc_id, -1, msg_id="met-ver-3", revised=True))   # 닫힌 뒤
         await drain()
@@ -583,7 +583,7 @@ def test_verification_timeout_escalates_and_closes(monkeypatch, capsys):
     async def then(inc_id):
         inc = server.store.incidents[inc_id]
         assert inc.status == "verifying" and inc.verification_timer is not None
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.6)                                                   # 기한 0.1 + 여유 0.5
         late = server.report_verification(verification_card(inc_id, 1))           # 늦게 온 검증 카드 → 기록만
         nxt = server.report_evidence(metric_prediction(msg_id="met-second-wave"))
         return late, nxt
@@ -600,11 +600,11 @@ def test_verification_timeout_escalates_and_closes(monkeypatch, capsys):
 def test_verification_card_cancels_timeout(monkeypatch, capsys):
     from rca import pipeline
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "verification_timeout_s": 0.2})
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "verification_timeout_s": 0.5})   # 카드는 기한 0.5초 전에 온다
 
     async def then(inc_id):
         res = server.report_verification(verification_card(inc_id, 1))
-        await asyncio.sleep(0.4)                                                   # 타이머가 살아 있었다면 여기서 escalated 로 덮었을 것
+        await asyncio.sleep(1.0)                                                   # 타이머가 살아 있었다면 여기서 escalated 로 덮었을 것 (기한 0.5 + 여유 0.5)
         return res
 
     res, _, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
@@ -854,14 +854,14 @@ NO_RECHECK = {"escalated_recheck_window_s": None}     # mock Trace 는 늘 EV-12
 def test_pipeline_escalated_closes_after_timeout_then_new_incident(monkeypatch, capsys):
     from rca import pipeline
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.1, **NO_RECHECK})
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.8, **NO_RECHECK})   # early 카드가 붙을 때 파이프라인 시간을 빼고도 0.5초 남게
     ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]      # L2 인데 EV-05 없음 → 원인 없음
 
     async def then(inc_id):
         inc = server.store.incidents[inc_id]
         assert inc.status == "escalated" and inc.is_open and inc.note.startswith("원인 없음")
-        early = server.report_evidence(trace_detection())                                  # 닫히기 전 → 붙음 (단계 그대로, 재실행 없음)
-        await asyncio.sleep(0.3)
+        early = server.report_evidence(trace_detection())                                  # 닫히기 전 → 붙음 (단계 그대로, 재실행 없음), 기한은 지금부터 0.8
+        await asyncio.sleep(1.3)                                                           # 기한 0.8 + 여유 0.5
         nxt = server.report_evidence(metric_prediction(msg_id="met-second-wave", evidence=ev17_only))
         return early, nxt
 
@@ -879,7 +879,7 @@ def test_level_1_unknown_cause_does_not_close_after_timeout(monkeypatch, capsys)
     monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.1})
 
     async def then(inc_id):
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.6)                                                           # escalated 였다면 닫혔을 기한 0.1 + 여유 0.5
         return server.report_evidence(trace_detection())
 
     res, nxt, _ = _flow(monkeypatch, [log_prediction()], then)
@@ -1027,7 +1027,7 @@ def test_approval_timeout_moves_to_a3(wait_mode, monkeypatch, capsys):
     async def then(inc_id):
         inc = server.store.incidents[inc_id]
         assert inc.status == "awaiting_approval" and inc.approval_timer is not None
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.6)                                                   # 기한 0.1 + 여유 0.5
         return await _settle(inc_id)
 
     res, inc, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then, decision=None)
@@ -1096,7 +1096,7 @@ def test_card_during_reject_continuation_is_blocked_by_rerun_path(wait_mode, mon
         return await real_run(inc, now=now)
 
     def slow_dry_run(cand, target):
-        time.sleep(0.3)
+        time.sleep(0.6)                                            # 카드는 0.1초에 보낸다 — 0.5초 여유
         return real_dry(cand, target)
 
     monkeypatch.setattr(pipeline, "run", counting_run)
@@ -1243,7 +1243,7 @@ def test_rediagnose_timer_reruns_until_cause_is_found(monkeypatch, capsys):
         await drain()
         inc = server.store.incidents[first["incident_id"]]
         assert inc.status == "diagnosing" and inc.cause is None and inc.rediagnose_timer is not None
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.6)                                                   # 기한 0.1 + 여유 0.5
         await drain()
         return first, inc
 
@@ -1258,7 +1258,7 @@ def test_escalated_without_cause_rediagnoses_but_still_closes_from_last_card(mon
     """L2 원인 없음 escalated 도 rediagnose_s 마다 다시 진단한다. 매번 원인이 없어도 닫히는 시점은 마지막 카드 + escalated_close_s 그대로."""
     from rca import pipeline
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "rediagnose_s": 0.1, "escalated_close_s": 0.35, **NO_RECHECK})
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "rediagnose_s": 0.1, "escalated_close_s": 0.5, **NO_RECHECK})
     calls = _quiet_agents(monkeypatch)
     ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
 
@@ -1267,34 +1267,36 @@ def test_escalated_without_cause_rediagnoses_but_still_closes_from_last_card(mon
         await drain()
         inc = server.store.incidents[first["incident_id"]]
         assert inc.status == "escalated" and inc.cause is None and inc.is_open and inc.rediagnose_timer is not None
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(1.0)                                                   # 기한 0.5 + 여유 0.5 (그 사이 재진단 여러 번)
         await drain()
         return first, inc
 
     first, inc = asyncio.run(main())
     assert inc.status == "escalated" and inc.closed_at is not None and inc.note.startswith("원인 없음")
     assert inc.rediagnose_timer is None and inc.escalate_timer is None
-    assert 2 <= _count(calls, "knowledge", "search_cases") <= 5                          # 0.1초마다 재진단, 0.35초에 닫힘
+    assert 2 <= _count(calls, "knowledge", "search_cases") <= 7                          # 0.1초마다 재진단, 0.5초에 닫힘
     out = capsys.readouterr().out
     assert f"{first['incident_id']} 재진단 (0.1초 경과, 원인 없는 escalated)" in out
-    assert "escalated 닫음 (마지막 카드 뒤 0.35초 경과" in out
+    assert "escalated 닫음 (마지막 카드 뒤 0.5초 경과" in out
 
 
 def test_card_on_escalated_rearms_close_and_next_incident_links_previous(monkeypatch, capsys):
     """escalated 에 카드가 붙으면 닫기 타이머가 마지막 카드 기준으로 다시 간다. 닫힌 뒤 relink_s 안에 열린 새 장애는 previous_incident_id."""
     from rca import pipeline
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.3, **NO_RECHECK})
+    # 타이머는 마지막 카드(= 첫 카드, 파이프라인 전) 기준이고 sleep 은 파이프라인이 끝난 뒤(p 초, CI 느린 러너 0.2~0.3) 시작한다 —
+    # 전에는 0.3 기한에 0.2 뒤 카드를 붙여 여유가 0.1−p 라 CI 에서 이미 닫힌 뒤였다. 모든 기한과 sleep 사이를 0.5초 이상으로
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 2.0, **NO_RECHECK})
     ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
 
     async def then(inc_id):
         inc = server.store.incidents[inc_id]
-        await asyncio.sleep(0.2)
-        tr = server.report_evidence(trace_detection())                                  # 0.2초: 카드 붙음 → 기한 0.5초로
+        await asyncio.sleep(1.0)
+        tr = server.report_evidence(trace_detection())                                  # p+1.0초: 카드 붙음 (기한 2.0 까지 ≥ 0.5 남음) → 기한 p+3.0 으로
         assert tr["attached"] is True and inc.status == "escalated"
-        await asyncio.sleep(0.2)                                                        # 0.4초: 원래 기한은 지났지만 열려 있다
+        await asyncio.sleep(1.5)                                                        # p+2.5초: 원래 기한(2.0)은 0.5+p 전에 지났지만 새 기한(p+3.0)까지 0.5 남아 열려 있다
         still_open = inc.is_open
-        await asyncio.sleep(0.25)                                                       # 0.65초: 닫힘
+        await asyncio.sleep(1.0)                                                        # p+3.5초: 새 기한 + 0.5 → 닫힘
         nxt = server.report_evidence(metric_prediction(msg_id="met-second-wave", evidence=ev17_only))
         return still_open, nxt
 
@@ -1318,7 +1320,7 @@ def test_diagnosing_expires_then_next_card_opens_linked_incident(monkeypatch, ca
     async def then(inc_id):
         inc = server.store.incidents[inc_id]
         assert inc.status == "diagnosing" and inc.diagnosing_timer is not None
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.6)                                                        # 기한 0.1 + 여유 0.5
         late = server.report_evidence(trace_detection())                                # 닫힌 뒤 → L0 보관
         nxt = server.report_evidence(log_prediction(msg_id="log-second-wave"))
         return late, nxt
