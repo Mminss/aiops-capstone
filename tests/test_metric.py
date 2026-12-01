@@ -175,6 +175,23 @@ async def test_verification_after_prediction_uses_forecast_not_slo(agent, prob_a
     assert (ctx["outcome"], ctx["decided_at_s"], ctx["method"]) == (outcome, decided_at, "forecast")
 
 
+@pytest.mark.parametrize("prob_after, outcomes", [
+    (lambda off: 1.0, [(0, False)]),                              # 위험 그대로 → 120초에 0
+    (lambda off: 0.1 if off < 90 else 1.0, [(1, False), (0, True)]),  # 60초엔 사라졌다 120초에 다시 → 정정 0
+])
+async def test_verification_forecast_even_if_latency_was_bad_before(agent, source, prob_after, outcomes):
+    """12/01 INC-002: 조치 직전 p99 가 앞 A3 롤아웃으로 튀어 있으면 forecast 를 건너뛰고 sprt(에러율·p99만)로 9초 만에 +1.
+    예측 카드가 있으면 조치 전 상태와 상관없이 forecast — 메모리 위험이 남아 있으면 +1 이 아니다."""
+    source.inject(SVC, "latency_spike", T0 - timedelta(minutes=5))
+    source.value = (lambda orig: lambda svc, m, at: orig(svc, m, at) if at < T0 + timedelta(seconds=5)
+                    else FakeMetricSource().value(svc, m, at))(source.value)
+    agent.predictor = MemRisk(lambda at: 1.0 if at < T0 else prob_after((at - T0).total_seconds()))
+    agent._last_pred[(SVC, "mem_mib")] = (T0 - timedelta(minutes=1), 1.0)
+    cards = await agent.verify("INC-20261130-002", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 1)
+    assert [(c["context"]["outcome"], c["context"]["revised"]) for c in cards] == outcomes
+    assert {c["context"]["method"] for c in cards} == {"forecast"}
+
+
 def test_recovering_ignores_small_wobble_far_below_threshold():
     """11/29 route: 장애(p99 900ms) 뒤 평소값 45→55ms 흔들림(10% 넘음)에 회복 판정이 꺼져 INC-009 가 열림."""
     after_fault = [900.0] * 5 + [45.0] * 15 + [55.0] * 10

@@ -357,9 +357,11 @@ class MetricAgent:
         t0: str, affected_services: list[str], level: int,
     ) -> list[dict]:
         """조치 검증. policy verification.method 로 고른다.
-        forecast: 조치 전에도 에러율·p99 가 정상이고 30분 안에 이 서비스 예측 카드를 보냈으면 (예측으로 연 장애),
-               그 지표의 예측 확률이 하한 아래로 내려가야 정상. 체크포인트는 fixed 와 같음 (모델 칸이 30초라 매초 볼 필요 없음).
+        forecast: 30분 안에 이 서비스 예측 카드를 보냈으면 (예측으로 연 장애), 에러율·p99 정상에 더해 그 지표의 예측 확률이
+               하한 아래로 내려가야 정상. 체크포인트는 fixed 와 같음 (모델 칸이 30초라 매초 볼 필요 없음).
                11/29 INC-001·002: 에러율·p99 만 보니 메모리가 오르는 중인데도 dry-run 10초 만에 +1.
+               12/01 INC-002: 조치 직전 p99 가 앞 A3 롤아웃으로 튀어 있어 forecast 를 건너뛰고 sprt 로 9초 만에 +1
+               → 조치 전 상태와 상관없이 예측 카드가 있으면 forecast.
         fixed: t0 기준 30 · 60 · 120초에 확인, 연속 2회 정상이면 +1.
         sprt : 매초 확인. "정상인가"를 베르누이로 보고 누적 로그우도비가 경계를 넘으면 +1 (조기 판정).
                조치 전보다 나쁜 게 worse_streak 초 이어지면 바로 -1.
@@ -378,7 +380,7 @@ class MetricAgent:
         t0_dt = from_iso(t0)
         before = await self.snapshot(service, t0_dt - timedelta(seconds=1))
         watch = {m for (s, m), (ts, _) in self._last_pred.items() if s == service and t0_dt - ts <= PRED_WATCH}
-        if watch and self.is_normal(before):
+        if watch:
             method, checkpoints = "forecast", v["checkpoints_s"]
         normals: list[bool] = []
         sent: list[dict] = []
