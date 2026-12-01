@@ -193,6 +193,29 @@ async def test_verification_forecast_even_if_latency_was_bad_before(agent, sourc
     assert {c["context"]["method"] for c in cards} == {"forecast"}
 
 
+async def test_verification_before_is_taken_at_action_start_not_after_rollout(agent, source):
+    """#62: 롤아웃(4분) 중 p99 가 튀었다가 t0 뒤에도 안 내려옴. 조치 전 값을 실행 직전에서 읽어야 악화(-1)를 본다."""
+    started = T0 - timedelta(minutes=4)
+    source.inject(SVC, "latency_spike", started + timedelta(seconds=30))
+    run = lambda **kw: agent.verify("INC-20261201-001", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 1, **kw)  # noqa: E731
+    assert (await run(action_started_at=to_iso(started)))[-1]["context"]["outcome"] == -1
+    assert (await run())[-1]["context"]["outcome"] == 0                 # 안 주면 지금처럼 t0 직전이 조치 전
+
+
+async def test_verification_prediction_window_counts_from_action_start(agent):
+    """예측 카드 30분 기준도 실행 직전: 카드 28분 뒤 실행 + 롤아웃 4분이면 t0 기준으로는 32분이지만 forecast 로 본다."""
+    agent.predictor = MemRisk(lambda at: 1.0)
+    agent._last_pred[(SVC, "mem_mib")] = (T0 - timedelta(minutes=32), 1.0)
+    cards = await agent.verify("INC-20261201-001", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 1,
+                               action_started_at=to_iso(T0 - timedelta(minutes=4)))
+    assert (cards[-1]["context"]["method"], cards[-1]["context"]["outcome"]) == ("forecast", 0)
+
+
+async def test_start_verification_rejects_bad_action_started_at(agent):
+    with pytest.raises(ValueError):
+        agent.start_verification("INC-20261201-001", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 1, "not-a-time")
+
+
 def test_memory_queries_use_largest_pod_not_service_sum():
     """12/01 order: 롤아웃 중 파드 3개의 합(2189MiB)을 한 파드 값처럼 봐서 INC-002·003. 사용량과 limit 은 같은 방식이어야 한다."""
     import yaml
@@ -232,6 +255,7 @@ async def test_mcp_tools_registered_without_dots(agent):
         r = await c.call_tool("start_verification", {
             "incident_id": "INC-20261109-001", "service": SVC, "action_id": "A3", "target": "deployment/x", "t0": to_iso(T0),
             "parameters": {"memory_limit": "2Gi -> 3Gi"}, "affected_services": [SVC], "level": 2,
+            "action_started_at": to_iso(T0 - timedelta(minutes=4)),
         })
         assert '"max_wait_s": 120' in r.content[0].text
 
