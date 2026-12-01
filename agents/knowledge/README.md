@@ -14,7 +14,7 @@
   `context.sources`는 라벨 → 원본 ID (사례는 evidence id, 런북은 chunk_id). 원인별 건수 같은 집계는 넣지 않는다.
   **Knowledge는 LLM을 쓰지 않는다**: RCA 호출 제한 5초 안에 LLM 응답(4~7초)이 안 들어가고, 요약을 RCA LLM이 또 읽으면
   원본에 없는 말을 확인할 수 없고, 공용 서버라 키 보관 문제가 있어서다. 요약은 RCA LLM에서 한 번만 한다 (#45 뒤 RCA가 붙임).
-- `store_evaluation`: RCA 최종 평가 저장, 같은 `incident_id` 재호출 시 정정
+- `store_evaluation`: RCA 최종 평가 저장, 같은 `incident_id` 재호출 시 정정. `executed: true`인 실제 실행 조치만 저장하며 false/null/누락은 `stored: false`로 답한다.
 - 공통 봉투 v2, `IdGen`, `evidence`, `make_card` 사용
 
 ## 잘못된 입력
@@ -29,7 +29,7 @@
 
 code: `invalid_value`. 검사하는 칸: `incident_id` 형식 · `service` 빈 값 · `cause`와 `refuted_causes`가 원인 9종인지(검색 · 런북 · 평가의 8종 + RCA에만 있는 `network_delay`, #47) ·
 `outcome`과 `actions[].outcome`이 −1/0/1인지(`actions` 안은 bool 불가. 최상위 `outcome: true`는 MCP가 1로 바꿔 넘긴다) · `opened_at` `resolved_at` `actions[].t0`가 ISO 8601인지 ·
-`resolved_at ≥ opened_at` · `confidence` 0~1. `action_id` 범위는 아직 검사하지 않는다
+`resolved_at ≥ opened_at` · `confidence` 0~1 · `executed`가 bool/null인지 검사한다. `action_id` 범위는 아직 검사하지 않는다
 (명세 1차 6종과 RCA `action_catalog.yaml`의 A18 등 합의 전).
 필수 인자가 빠졌거나 타입이 틀린 경우(예: `outcome: "x"`, `action_id: null`)는 우리 코드 전에
 MCP 인자 검증에서 막혀 여전히 도구 오류(`isError`)로 나간다. `missing_field`는 `KnowledgeAgent`를

@@ -228,10 +228,22 @@ class KnowledgeAgent:
                 check_outcome(action["outcome"], f"actions[{i}].outcome")
             if action.get("t0") is not None:
                 check_time(action["t0"], f"actions[{i}].t0")
+        executed = payload.get("executed")
+        if executed is not None and not isinstance(executed, bool):
+            raise Rejected("invalid_value", "executed", "executed must be a boolean or null")
+        if executed is not True:
+            return {
+                "accepted": True,
+                "stored": False,
+                "reason": "action_not_executed",
+                "incident_id": payload["incident_id"],
+                "reply_to": payload.get("msg_id"),
+            }
         # action_id 범위는 아직 안 본다: 명세 1차 6종 vs RCA action_catalog(A18 등) 합의 전
         knowledge_id = self.store.save_evaluation(payload)
         return {
             "accepted": True,
+            "stored": True,
             "knowledge_id": knowledge_id,
             "incident_id": payload["incident_id"],
             "reply_to": payload.get("msg_id"),

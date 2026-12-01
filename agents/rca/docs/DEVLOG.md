@@ -952,3 +952,112 @@ rebase 뒤 커밋 5개(e8983b4 → 68fde31) 각각 pytest 통과 (282 → 291 �
 - 호출자가 하나뿐인 서비스는 EV-13 이 안 나와 0.7(신뢰도 부족)에 머문다 — EV13_MIN_CALLERS 와 같은 한계.
 - Knowledge 런북(causes/network_delay.md)·평가 질문은 Knowledge 담당 판단. 조치가 생기기 전에는 store_evaluation 에 cause 로 가지 않는다.
 
+## 2026-11-30 (월) — 11/29 재테스트 후속 #51 (브랜치 rca/fix-integ-1129, main 최신 위)
+
+### 시킨 것 (#51 중 다섯 가지, agents/rca 안만)
+1. 실제 실행이 아니면 검증 결과로 닫지 않는다 — 서버는 `RCA_EXECUTE` 가 꺼져 A3 가 dry-run(`executed` null)이었는데 +1 로 resolved·점수표 갱신·Knowledge validated 저장까지 갔다.
+2. `knowledge.store_evaluation` payload 에 최상위 `executed`(bool) — Knowledge #56 은 true 일 때만 저장.
+3. 게이트 2 cpu_ratio 조건을 조치별로 — INC-004 에서 A3 가 "cpu_ratio 0.99 < 0.6" 으로 보류(OOM 뒤 JVM 재시작으로 CPU 높음).
+4. RCA 재시작 뒤 INC 번호가 001 부터 다시 시작해 결과 파일이 덮어써짐.
+5. 장애가 진행 중인데 escalated 가 닫힘(#51 2번) — route 지연 중 INC-007 이 "마지막 카드 뒤 600초" 로 닫히고 INC-008·009 는 원인 불명. (a) 닫기 전 확인 (b) 이어받기 기준.
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| 1 판정 | `pipeline.executed_ok(action)` / `action_executed(inc)` 한 곳 — `(actions[0].get("executed") or {}).get("ok") is True`. server 의 검증 처리·`_revise`·`_rollback_possible`·`_finish`, `run_scenario` 가 전부 이것을 쓴다 (dry-run 은 `executed` 가 None 이라 `.get` 을 바로 쓰면 죽는다) |
+| 1 닫기 | `server._report_verification`: 열린 장애인데 실제 실행이 아니면 outcome 과 무관하게 `escalated`, note `dry-run 까지만 — 실제 적용 안 됨{(executed.reason)}. 검증 결과(+1)는 참고. 조치 A3 확인 필요` (`NOT_EXECUTED_NOTE`). outcome 은 `incident.outcome` 에 참고로. `_revise` 도 같은 규칙(+1·0·−1 전부, note 앞 "정정 — ", 응답 `revised (escalated → escalated)`) |
+| 1 학습 | `_finish`: 실제 실행일 때만 `_reward`·`_learn`. 아니면 `actions[0].reward = None`, 로그 `점수표 갱신 안 함 — 실제 실행 아님`, score_history 에도 안 씀 |
+| 2 | `evaluation_payload(inc, ver, reward_value, executed)` — 최상위 `executed`, `actions[].reward` 는 받은 값 그대로(None 허용). 응답은 `incident.evaluation` 에 그대로, 로그 `store_evaluation → {...} · Knowledge 저장 됨/안 됨 (action_not_executed)` (`stored` 칸이 없는 옛 Knowledge·mock 은 `knowledge_id` 로 판단) |
+| 3 | `action_catalog.yaml actions.A3.impact_check: [replicas]` (키 없으면 `planner.IMPACT_CHECK_DEFAULT` replicas·cpu_ratio). `ActionCandidate.impact_check` 가 모르는 이름이면 ValueError. `gate.check` 게이트 2: 보는 값만 None 검사(`insufficient_data: cpu_ratio=None` 처럼 빠진 것만), 조건도 보는 값만, 안 보는 값의 가정값은 "(가정값)" 에 안 넣음(`ASSUMED_FOR`), reason 끝에 `, cpu_ratio 조건 제외 (A3 impact_check)` |
+| 4 | `incidents.IncidentStore(seq_path=None)`: 처음 `new_id` 때 `DATA_DIR/incident_seq.json` `{day, seq}` 를 읽어 이어 가고(로그 `INC 번호 이어 감`), 뽑을 때마다 쓴다. 없음·JSON 아님·키 없음·형식 다름(day 8자리 아님, seq 가 int 아님·음수)이면 로그 한 줄 + 001. 쓰기 실패(OSError)는 로그만. `incidents.DATA_DIR` 은 planner 것과 같은 곳이되 순환 import 때문에 따로(conftest 가 tmp_path 로) |
+| 5a | `pipeline._escalated_close`: 타이머가 끝나면 ① 열린 뒤 `escalated_max_open_s`(3600) 넘었으면 확인 없이 닫음 ② 아니면 `still_abnormal` — `evidence.recent_signals(inc, escalated_recheck_window_s=300, now)` 로 `metric.get_burn_rate`(현재값)와 `trace.get_evidence([now−300, now))` 를 캐시 없이 부르고, burn rate 는 `worst_burn_rate`(availability·latency 창별 큰 쪽) → 새 `LevelJudge().judge(current={burn_rate}, forecasts=[])` 단계 ≥ 1 이면 이상, trace 는 `ev_code` 있는 증거 하나라도 있으면 이상. 이상이면 `close_held_at = now`, 로그 `닫기 보류 — 아직 이상: …`, `escalated_close_s` 뒤 다시. 둘 다 None 이면 `닫기 전 확인 불가` 로 지금처럼 닫음. `escalate()` 의 타이머 기준은 `max(last_card_at, close_held_at)` — 원인 없는 escalated 가 재진단(120초)마다 다시 escalate 돼도 매번 확인을 돌지 않는다. 닫힘 로그 끝에 `· 최근 300초 정상` / `· 열린 뒤 N초 ≥ 최대 3600초, 확인 없이 닫음`. `window: null` 이면 11/29 동작 |
+| 5b | `evidence._previous_cards(incident, reuse_s)`: 기준을 `now` 에서 `previous.last_card_at` 으로 — 앞 장애 마지막 카드부터 `evidence_reuse_s` 안에 받은 카드. `_inherit` 가 실제로 들어간 증거만 `incident.inherited_evidence [{source, evidence_id, ev_code, msg_id, from_incident}]` 에 (view 에 노출), 로그 `직전 장애 INC-… 카드 3장의 증거를 이어받는다 (앞 장애 마지막 카드 기준 600초 안): 3개 EV-01, EV-12`. 원인 이름은 복사 안 함 |
+| policy.yaml | `escalated_recheck_window_s: 300` · `escalated_max_open_s: 3600` |
+| run_scenario | `from rca.pipeline import executed_ok`. 기대 status: 실제 적용이면 지금처럼(+1 resolved · 0 escalated · −1 rolled_back/escalated), 아니면 `escalated`. 요약 줄에 "검증 결과는 참고만, 점수표 갱신 없음, Knowledge 저장 없음(executed false)". CI scenario job(kubectl 없음)은 이 경로 |
+| 프롬프트 | `explain.md`·`report.md` 칸 읽는 법에 두 줄: escalated + note "dry-run 까지만 — …" 이면 outcome 은 참고값이라 "해결됐다" 금지(reward null · evaluation.stored false) · `inherited_evidence` 는 앞 장애 증거를 이어받은 것 |
+
+### 도구 조회 구간에 대해 (시킨 것 5a 의 확인 요청)
+- `metric.get_burn_rate(service, msg_id?)` 는 **구간 인자가 없다** (metric_agent/server.py) — 현재 시점 burn rate 를 돌려준다. 구간을 좁힐 수 없지만 "지금 이상한가" 를 보는 용도라 그대로 쓴다.
+- `trace.get_evidence(service, from, to, incident_id?, top_n?)` 는 `[from, to)` 창을 받는다 → `[now−escalated_recheck_window_s, now)` 로 좁힌다. mock fixture 는 인자와 무관하게 EV-12 한 장을 늘 돌려주므로 mock 상대로는 escalated 가 `escalated_max_open_s` 까지 닫히지 않는다 — 서버 테스트(test_server)는 `escalated_recheck_window_s: null` 로 두고, 확인 동작은 test_pipeline 에서 가짜 응답으로 본다.
+
+### 테스트 (+20, 333)
+- server: dry-run + 검증 +1/0/−1 → escalated(note 에 조치·값), reward None, 점수표 0.6·score_history 없음, payload executed false, Knowledge #56 응답이 evaluation 에, 로그 "Knowledge 저장 안 됨 (action_not_executed)" / RCA_EXECUTE=1 인데 가정값으로 안 돌린 것도 같은 규칙(note 에 이유) / dry-run 장애의 revised +1·−1 → "정정 — dry-run 까지만", executed false 세 번 재전송 / 실제 실행(가짜 kubectl) + +1 → resolved·점수표 갱신·executed true (기존 +1 테스트를 실행 경로로) / 0·−1 escalated 테스트는 `_executed_flow(env="")` 로. 기존 dry-run 테스트 8곳은 기대를 escalated 로.
+- gate: A3 는 cpu_ratio 0.99 에서도 auto(reason "cpu_ratio 조건 제외 (A3 impact_check)"), A11 은 그대로 보류 / A3 는 cpu_ratio None 이어도 통과, replicas None 이면 보류 / 모르는 impact_check 값 → ValueError / 가정값 표시는 보는 값만.
+- incidents: 두 store 가 같은 파일로 001·002 → 003, 날짜 바뀌면 001 / 없음·깨진 파일 6종 → 001 + 로그 / 쓰기 실패해도 번호는 나간다. 전부 tmp_path.
+- pipeline: 닫기 타이머 시점에 trace EV-12 → 보류(두 번) + 재escalate 때 바로 확인 안 돎 / burn rate 단계 1 만으로 보류 / 정상 → 닫힘 "· 최근 300초 정상" / 둘 다 실패 → 닫힘 / 하나만 실패 → 다른 쪽으로 판단 / 최대 시간 초과 → 보류 뒤 닫힘 / window null → 호출 없이 닫힘 / `worst_burn_rate`·`recent_signals` 모양 / 앞 장애(network_delay)가 마지막 카드 뒤 600초에 닫히고 10초 뒤 열린 새 장애가 앞 카드 3장(EV-01·EV-12×2)을 이어받아 network_delay 0.8 을 다시 냄 + inherited_evidence.
+- evidence: 앞 장애 마지막 카드 기준(700초 전 카드 ✕, 마지막 카드 ○), 지금 시각과 무관, 같은 증거 id 가 새 카드에 있으면 이어받은 것으로 안 셈.
+
+### 결과
+- `pytest` **333 passed** (313 → +20).
+- mock 4개 + `python tests/run_scenario.py --inproc` exit 0 — memory_leak 0.95 · A11 추천 + A3 auto(dry-run) · 검증 +1 → **escalated** "dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 조치 A3 확인 필요" · store_evaluation(executed false) → mock KN-0032. `--inproc --approve` exit 0 — A11 승인 → 같은 이유로 escalated. INC 번호는 두 실행에 걸쳐 001 → 002 로 이어졌다 (data/incident_seq.json).
+- push 안 함.
+
+### 남은 것
+- `escalated_recheck_window_s` 300 · `escalated_max_open_s` 3600 은 제안값. 실환경에서 route 지연 장애 하나가 몇 분 이어지는지 보고 조정.
+- 닫기 전 확인은 Metric·Trace 두 도구만 본다 — Log(EV-10 등)는 안 본다. 필요하면 `recent_signals` 에 `log.get_evidence` 를 같은 창으로.
+- Knowledge 가 `executed: false` 를 받으면 저장하지 않으므로 dry-run 통합(지금 CI)에서는 Knowledge 에 사례가 쌓이지 않는다 — 의도한 것. 실제 조치 결과는 팀장 OK 뒤 `RCA_EXECUTE=1` 로.
+
+## 2026-11-30 (월, 저녁) — PR #58 리뷰 반영 + CI 실패 수정 (브랜치 rca/fix-integ-1129, rebase 없음)
+
+### 시킨 것
+1. 닫기 전 확인에서 3d 소진율 제외 (리뷰 1) — 3d 는 3일 누적이라 장애가 한 번 나면 회복 뒤에도 며칠 동안 1 을 넘어 늘 "닫기 보류".
+2. dry-run 장애는 검증 카드가 와도 닫지 말고 열린 escalated 로 (리뷰 2) — `inc.close` 로 바로 닫아 새 닫기 타이머·닫기 전 확인을 안 타고 "열림 → dry-run → 검증 → 닫힘 → 다음 카드에 새 INC" 가 반복됐다.
+3. CI pytest(3.11) 실패 — `test_revised_card_on_dry_run_incident_follows_same_rule` 의 `closed_at != closed_at` 이 같은 밀리초면 깨진다.
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| 1 | `pipeline.RECHECK_BURN_WINDOWS = ("1h", "6h")`. `still_abnormal` 이 `recent_signals` 의 burn rate 에서 이 창만 골라 새 `LevelJudge` 에 넣는다 (level.py 는 그대로). 로그 `burn rate 단계 2 ({'1h': 0.5, '6h': 6.5})` 처럼 본 값만 |
+| 2 | `server._verify_not_executed(inc, env, outcome, now)`: 첫 검증 카드(열려 있고 escalated 가 아님)면 `inc.outcome` 기록 + 검증 타이머 취소 + `pipeline.escalate(inc, note, now=now)` — 닫지 않는다, 닫기 타이머(마지막 카드 기준)·닫기 전 확인·타이머 닫힘 때 LLM 보고서(원인 있음)를 그대로 탄다. 로그 `검증 outcome +1 는 참고 — 실제 실행 아님, 열린 escalated 로 두고 닫기 전 확인을 기다린다` + `store_evaluation 안 보냄 — 실제 실행 아님` (`_after_close` 안 부름 — 열린 장애라 resolved_at 이 없어 Knowledge 가 거절하고, #56 도 저장 안 함). revised 카드는 열렸든 타이머로 닫혔든 `outcome`·note(`정정 — dry-run 까지만 …`)만, 응답 `revised (dry-run 참고 — outcome −1, 열림\|닫힘 그대로)`. 정정 아닌 두 번째 카드는 `already_escalated (…, dry-run 참고)` / `already_closed (…)`. `_revise`·`_finish` 는 실제 실행된 장애 전용으로 되돌림 (`evaluation_payload` 의 `executed` 는 늘 true). 그 사이 같은 서비스 카드는 붙는다(touch_escalated) |
+| 3 | 2번으로 동작이 바뀌어 그 테스트는 "열린 채 outcome·note 만 → 타이머로 닫힘 → 닫힌 채 outcome·note 만, `closed_at` 은 그대로(==)" 로 다시 씀. 실제 실행 revised 테스트 2곳의 `closed_at != closed_at` 도 `>=` 로 (같은 밀리초 가능) |
+| run_scenario | dry-run 이면 기대 = 열린 `escalated` + `closed_at` null + `evaluation` null, `settle_close(wait_eval=False)` 로 store_evaluation 을 기다리지 않음. 실제 실행이면 전과 같음. CI scenario job 은 dry-run 경로 |
+| 프롬프트 | 칸 읽는 법: dry-run escalated 는 `actions[].reward` 없음 · `evaluation` null(보내지 않음) · `closed_at` null 이면 닫기 전 확인 대기 중 |
+| 테스트 | server: dry-run + 검증 +1/0/−1 → 열린 escalated(검증 타이머 취소·닫기 타이머 걸림), 그 사이 카드는 붙음, 타이머로 닫혀도 store_evaluation 0건·점수표 그대로 / dry-run escalated 가 닫기 전 확인(mock Trace EV-12)으로 "닫기 보류" / revised 열림·닫힘 각각 outcome·note 만 / 가정값 경우 열린 채. 검증 카드로 닫히는(resolved) 테스트들(next_card·store_evaluation 실패·LLM 보고서 4개)은 실제 실행 경로(가짜 kubectl + RCA_EXECUTE=1)로. pipeline: 3d 만 1.8 → 닫힘, 6h 6.5 → 보류 "단계 2 ({'1h': 0.5, '6h': 6.5})" |
+
+### 결과
+- `pytest` 3번 연속 **335 passed** (333 → +2).
+- mock 4개 + `run_scenario.py --inproc` / `--inproc --approve` exit 0 — 검증 +1 뒤 열린 escalated(closed_at null, evaluation null).
+- push 안 함.
+
+## 2026-12-01 (화) — 12/01 통합 후속 #59 · #61 · #62 (브랜치 rca/fix-integ-1201, main 68f6ec0 위 — bfd67aa 에서 만든 브랜치를 ff 로 올림)
+
+### 시킨 것 (agents/rca 안만 — 예외: 레포 루트 `.env.example` 에 `RCA_KUBE_CONTEXT` 한 줄은 시킨 대로)
+1. (#59) kubectl 클러스터 고정 — `-n` 만 붙여 `KUBECONFIG` 가 빠지면 다른 사람 클러스터로 명령이 나간다.
+2. (#61) escalated 닫기 전 확인을 누적값(burn rate 1h)이 아닌 최근 구간 값으로 — 12/01 auth·route 가 회복 뒤에도 최대 시간(3600초)까지 "닫기 보류".
+3. (#62) 파드가 바뀌는 조치는 롤아웃이 끝난 뒤 검증 — 12/01 A3 실행(00:58:55) 직후 start_verification 을 보내 새 파드 Ready(01:03) 전에 +1(00:59:53).
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| 1 | `actuator.kube_context()` = 환경변수 `RCA_KUBE_CONTEXT`(빈 값은 없음). `_suffix()` = `["-n", ns] + ["--context", ctx]` 를 `argv`·`_run` 이 모든 명령(스냅샷·dry-run·execute·rollback·rollout status)에 붙인다 — 기록되는 command 문자열에도. `_apply`(execute·rollback)는 `RCA_EXECUTE=1` 인데 컨텍스트가 없으면 `{ok: None, reason: "RCA_KUBE_CONTEXT 없음 — 실제 실행 거부", executed: False}` + 로그 한 줄. `pipeline._act` 는 가정값 경로처럼 execute 를 부르지 않고 `executed = {ok: None, reason}` 으로 두고 start_verification 까지(dry-run 까지 그대로 — 검증 카드가 오면 "dry-run 까지만 …" 열린 escalated). `server._rollback_possible` 도 컨텍스트가 없으면 False + 로그 `롤백 거부 (…) — 수동 롤백 필요` → "악화 — 수동 롤백 필요". 서버 시작 둘째 줄 `actuator.settings_line()` = `kubectl: namespace=… context=… RCA_EXECUTE=…`(컨텍스트 없이 EXECUTE=1 이면 "… 실제 적용·롤백은 거부됨 …, dry-run 까지만"). `.env.example`·`docs/서버_운영.md`·README·SPEC 8절 |
+| 2 | (→ 같은 날 저녁 항목에서 팀장 리뷰대로 **마지막 한 점·p95 → 최근 구간 중앙값·p50, min_points·ratio 2.0** 으로 바꿈. 아래는 처음 구현) `evidence.recent_signals(inc, window_s, now, metrics)` → `{recent, baseline, trace_codes}`: `metric.get_series(service, [p99_ms, error_rate], from=now−300, to=now, step_s=5)` 의 지표별 **마지막 값**(null 제외, `last_values`) · `metric.get_baseline(service, at=opened_at, incident_id)` 의 지표별 **p95**(`baseline_p95`) · trace 는 그대로. get_burn_rate 는 안 부른다(`worst_burn_rate`·`RECHECK_BURN_WINDOWS`·LevelJudge 호출 삭제). `pipeline.still_abnormal`: `recheck_settings(pol)` 로 `policy.yaml escalated_recheck {metrics, ratio 1.5, min_abs {p99_ms 100, error_rate 0.01}}` 를 읽고(없으면 ValueError) `metric_abnormal` — 이상 = 값 ≥ p95×ratio **이고** 값−p95 ≥ min_abs (= 값 ≥ max(p95×ratio, p95+min_abs); p95 0 이면 min_abs 만). 값·p95 가 None 인 지표는 "확인 불가"(이상 아님). get_series·get_baseline 중 하나라도 None 이면 Metric 쪽 전체 확인 불가 → 로그 `닫기 전 확인 metric 확인 불가 (metric.get_baseline 응답 없음) — trace 만으로 판단`, trace 도 None 이면 지금처럼 `닫기 전 확인 불가 … 닫는다`. 로그 `닫기 전 확인 metric (최근 300초 마지막 값, ×1.5 이고 +min_abs 이상이면 이상): p99_ms 최근 420 / 평소 p95 80 (기준 ≥ 180) 이상 · error_rate …` / 보류 사유 `p99_ms 최근 420 ≥ 평소 p95 80 × 1.5 (+100 이상)`. 값 선택 이유는 policy.yaml 주석(p95 는 이미 윗단이라 1.2 는 흔들림 안·2 는 덜 회복을 정상으로 봄 → 1.5 / min_abs 는 평소가 작을 때 배수만으로 튀는 것 방지, 100ms·1%p). 실제 응답 모양은 `agents/metric/metric_agent/agent.py get_series·get_baseline` 로 확인(읽기만) — `common/mocks/metric` 에 get_baseline fixture 가 없어 mock 통합에서는 Metric 쪽 확인 불가 → Trace 만으로 (agents/rca 밖이라 fixture 는 안 넣음) |
+| 3 | 카탈로그 `actions.<id>.rollout_wait: true` = A1(새 replica Ready) · A3(limit 변경 = 롤링 교체) · A6(새 파드) · A7(전체 롤링) · A11(이전 버전 롤링), A12 는 false(파드 안 바뀜 — 기다리면 pause 된 롤아웃을 timeout 까지 기다림), 이유는 주석. `ActionCandidate.rollout_wait`. `actuator.rollout_status(name, timeout_s)` = `kubectl rollout status deployment/<name> --timeout=<초>s`(subprocess 제한 timeout_s+15) → `{ok True/False/None, command, output, reason, waited_s}`. `pipeline._act`: execute ok 이고 rollout_wait 면 `_wait_rollout`(to_thread, `policy rollout_timeout_s` 600 — 12/01 롤아웃 약 4분의 1.5배) → ok 면 `t0 = 완료 시각`, `started_at = 실행 직전 시각`(execute 부르기 전 `datetime.now`), 아니면 `escalate "롤아웃 미완료 — 시간 초과 (601.2초, 최대 600초): error: timed out waiting for the condition (검증 안 함, 자동 롤백 없음, 사람 확인 필요)"`(시간 초과/실패/확인 불가 구분은 stderr `timed out waiting for the condition`·ok None). 기다리지 않는 조치·dry-run 은 `t0 == started_at == iso(now)`(전과 같음). `actions[0]` 에 `started_at`·`rollout {ok, waited_s, output, command, reason}`(안 기다리면 null). `start_verification` 에 `action_started_at` 추가 — Metric 서버는 아직 안 읽지만 FastMCP(pydantic extra ignore)가 버려 거절되지 않음을 확인, SPEC 3절에 "제안" 으로. 대기 중 status executing(NO_RERUN) — 같은 서비스 카드는 붙기만, 다른 장애는 to_thread 라 진행 |
+| 테스트 | conftest 가 `RCA_KUBE_CONTEXT` 를 지우고, 실제 실행 테스트 21곳에 `RCA_KUBE_CONTEXT=kind-aiops` 를 함께 setenv (명령 기대값에 `--context kind-aiops`). mock 기반 가짜 acall 은 `tests.test_evidence.mock_tool` 로 통일 — fixture 없는 도구(get_baseline)는 실제 clients 처럼 None (전에는 ToolError 가 타이머 태스크를 죽였다). actuator: 컨텍스트가 모든 명령에 붙음·빈 값은 없음 / 컨텍스트 없이 EXECUTE=1 → execute·rollback 거부(ok None, kubectl 호출 0)·dry-run 은 그대로 / settings_line 3가지 / rollout_status ok·timeout·kubectl 없음. pipeline: 컨텍스트 없이 EXECUTE=1 → executed {ok None, reason}·verifying·start_verification t0==action_started_at / 롤아웃 완료 → started_at < 완료 ≤ t0, start_verification 두 값, rollout {ok, waited_s ≥ 0.2, command} / 시간 초과 → escalated "롤아웃 미완료 — 시간 초과 (…, 최대 7초)", start_verification 0건, 롤백 없음, executed ok 그대로 / 실패·확인 불가 → escalated / rollout_wait 아닌 조치(property 를 False 로) → rollout status 안 돎·t0 == started_at / 카탈로그 rollout_wait 목록. 닫기 전 확인(#61) 블록 전부 새로: 회복 뒤(최근 정상, 1h 15.0) → 닫힘 + get_burn_rate 안 부름 / 최근 p99 420 vs p95 80 → 보류 + 본 값·기준 로그 / metric_abnormal 경계(배수만·차이만·p95 0·None) + recheck_settings ValueError / baseline 없음 → Metric 확인 불가(trace 정상 닫힘 · EV-12 보류 · trace 도 없음 "둘 다 확인 불가") / 지표 하나 p95 null → 그 지표만 확인 불가 · get_series 없음 → Metric 전체 확인 불가 / 호출 인자(series 창 300초·metrics·baseline at=opened_at) / recent_signals·last_values·baseline_p95 모양. server: 검증 시점에 컨텍스트가 빠지면 "악화 — 수동 롤백 필요" + 로그, store_evaluation 은 보냄 / 롤아웃 대기(0.6초) 중 같은 서비스 카드 attached·status executing, 다른 서비스 장애는 그 사이 verifying 까지 |
+
+### 결과
+- `pytest` 3번 연속 **350 passed** (335 → +15).
+- mock 4개 + `run_scenario.py --inproc` / `--inproc --approve` exit 0 (dry-run 경로 — CI scenario job 과 같음). get_baseline fixture 가 없어 mock 로그에 `metric.get_baseline 확인 불가` 가 찍히는 것은 예상대로.
+- push 안 함.
+
+### 남은 것 (팀장 확인)
+- Metric: `start_verification` 에 `action_started_at` 을 읽을지 (지금은 버려짐). `common/mocks/metric/get_baseline.json` fixture (agents/rca 밖이라 안 넣음 — 없으면 mock 통합의 닫기 전 확인은 Trace 만 본다).
+- worker01 `env.sh` 에 `RCA_KUBE_CONTEXT=kind-aiops-mins` 추가 — 없으면 `RCA_EXECUTE=1` 이어도 실제 적용이 안 나간다 (시작 로그 둘째 줄로 확인).
+- `rollout_timeout_s` 600 은 12/01 한 번(약 4분) 기준 — 더 큰 Deployment 면 조정.
+## 2026-12-01 (화, 저녁) — #61 닫기 전 확인 비교 방식을 팀장 리뷰(#62 댓글)대로 (브랜치 rca/fix-integ-1201, rebase 없음)
+
+### 시킨 것
+위 12/01 2번(마지막 한 점 vs get_baseline p95 × 1.5 + min_abs)의 두 문제: ① p95 는 평소에도 5% 는 넘는 값이고 한 점은 흔들린다 — 정상인데 보류되거나, 장애 중 마지막 한 점만 잠깐 정상이면 닫힌다.
+② baseline 기준 기간이 at 30분 전부터 앞 6시간(`common/policy.yaml baseline`)이라 그 사이 같은 서비스에 장애가 있었으면 p95 가 같이 올라 아직 이상한데 정상으로 본다.
+
+### 고친 방법
+| # | 방법 |
+|---|---|
+| 최근 값 | `evidence.recent_medians(raw, metrics)` → `{metric: {median, n}}` — get_series 최근 구간의 null 아닌 점들의 **중앙값**(`evidence.median`, 짝수면 가운데 둘 평균)과 점 개수. `last_values` 삭제 |
+| 평소 값 | `evidence.baseline_p50` — get_baseline 의 **p50** (p95 는 안 읽는다). `baseline_p95` 삭제. 과거 장애가 기준 기간의 절반을 넘지 않으면 p50 은 그대로 |
+| 기준 | `policy.yaml escalated_recheck` 에 `min_points: 12` 추가(300초/5초 = 60점이 정상, 점 하나가 60초 창 값이라 1분치 12개는 돼야 한 점짜리 중앙값이 아님), `ratio` 1.5 → **2.0**(p50 기준: p99_ms 는 정상일 때도 점마다 흔들려 상위 5% 가 중앙값의 1.3~1.8배 → 2배면 흔들림 밖. error_rate 는 p50 이 보통 0 이라 min_abs 가 정함), min_abs 그대로. `pipeline.recheck_settings` 가 min_points 까지 읽고(없으면 ValueError), `metric_abnormal(recent, baseline, metrics, ratio, min_abs, min_points)` — 이상 = 중앙값 ≥ p50×ratio 이고 중앙값−p50 ≥ min_abs. 점 < min_points → `확인 불가 (최근 점 3개 < 최소 12개)`, p50 None → `확인 불가 (평소 p50 없음, 최근 중앙값 900 점 12개)` |
+| 로그 | `닫기 전 확인 metric (최근 300초 중앙값, 점 12개 이상, 평소 p50 ×2 이고 +min_abs 이상이면 이상): p99_ms 최근 중앙값 420 (점 60개) / 평소 p50 80 (기준 ≥ 180) 이상 · error_rate …` / 보류 사유 `p99_ms 최근 중앙값 420 (점 60개) ≥ 평소 p50 80 × 2 (+100 이상)` |
+| 테스트 | 닫기 전 확인 블록을 다시: 대부분 정상 + 마지막 한 점만 튐(900) → 닫힘 / 대부분 높음(420) + 마지막 한 점만 정상 → 보류 / baseline p95 500·p50 80 + 최근 중앙값 300 → 보류(p95 기준이면 정상이었을 값, 로그에 p95 없음) / 점 11개 → 그 지표 확인 불가(다른 지표 정상이면 닫힘), 전부 null → 점 0개 확인 불가 / metric_abnormal 경계(배수만·차이만·p50 0·점 부족·p50 None) + recheck_settings 에 min_points 없으면 ValueError / p50 null 이면 p95 가 있어도 그 지표 확인 불가 / median·recent_medians·baseline_p50 모양. 가짜 Metric 은 baseline 을 숫자(p50) 또는 {p50, p95} 로 받는다 |
+
+### 결과
+- `pytest` 3번 연속 **353 passed** (350 → +3).
+- push 안 함.

@@ -9,6 +9,10 @@
 # - rollback_cmd: 검증 outcome −1 때 RCA가 돌리는 롤백 명령 (선택). 실행 때의 target(<current>=실행 전 replicas,
 #   <current_memory>=실행 전 메모리 한도)으로 채운다. 없으면 자동 롤백 없음 → escalated "수동 롤백 필요". rollback 은 사람용 설명.
 # - 모든 kubectl 명령에는 코드가 `-n <RCA_NAMESPACE>` 를 붙인다 (템플릿에 쓰지 않는다).
+# - impact_check: 게이트 2(영향 검토 대체 규칙)가 보는 값 목록 [replicas, cpu_ratio] 중에서 (선택). 없으면 둘 다 본다. 안 보는 값은 없어도(None) 보류하지 않는다.
+# - rollout_wait (12/01, #62): true 면 실제 적용 뒤 `kubectl rollout status deployment/<name> --timeout=<policy rollout_timeout_s>s` 로 롤아웃이 끝나길
+#   기다린 다음 검증을 시작한다 (t0 = 완료 시각, action_started_at = 실행 직전). 파드가 새로 뜨는 조치만 — 12/01 A3 실행 직후 start_verification 을 보내
+#   새 파드가 Ready 되기 전(약 4분)에 +1 이 났다. 기다리지 않는 조치(키 없음·false)와 dry-run 은 t0 = action_started_at.
 # - cost(0~1)·disruption(0~1): 보상 공식의 C_res·I_dis (SPEC 9절, rca/reward.py). 조치 고유 속성이라 여기 둔다.
 #   disruption 에는 검증 카드 side_effect 목록 길이 × policy.yaml reward.side_effect_penalty 를 더한다 (최대 1).
 catalog_version: "2026-10-04"
@@ -25,6 +29,7 @@ actions:
     execute: "kubectl scale deployment/<name> --replicas=<current+2>"
     parameters: {replicas: "<current+2>"}
     rollback_cmd: "kubectl scale deployment/<name> --replicas=<current>"
+    rollout_wait: true          # 늘어난 replica 의 새 파드가 Ready 돼야 효과 — 그 전에 검증하면 조치 전 상태를 잰다
     effect_sec: [20, 60]
     side_effects: ["DB 커넥션 증가로 풀 고갈 가능", "비용 증가"]
     precondition: "병목이 하위 서비스(DB 등)가 아님 - Trace 확인"
@@ -39,6 +44,9 @@ actions:
     execute: "kubectl set resources deployment/<name> --limits=memory=<value>"
     parameters: {memory: "<value>"}
     rollback_cmd: "kubectl set resources deployment/<name> --limits=memory=<current_memory>"
+    impact_check: [replicas]   # (11/30) 게이트 2 영향 검토에서 보는 값. 기본(키 없음)은 [replicas, cpu_ratio]. 메모리 한도 상향은 남은 파드가
+                               #   부하를 떠안는 조치가 아니라 cpu_ratio 를 안 본다 — 11/29 INC-004 에서 OOM 뒤 JVM 재시작으로 CPU 0.99 라 보류됐던 것
+    rollout_wait: true         # limit 변경 = 파드 롤링 교체. 12/01 00:58:55 실행 → 01:03 Ready 전인 00:59:53 에 +1 이 나왔다 (#62)
     effect_sec: [30, 300]      # 롤링 교체 시간
     side_effects: ["누수라면 시간만 벌어줌"]
     rollback: "이전 limit으로 재설정"
@@ -51,6 +59,7 @@ actions:
     disruption: 0.5             # 파드 하나 죽임 — 처리 중 요청 유실
     execute: "kubectl delete pod <pod>"
     parameters: {pod: "<pod>"}
+    rollout_wait: true          # 지운 파드 자리에 새 파드가 뜰 때까지 (rollout status 는 available replicas 가 다시 찰 때까지 기다린다)
     effect_sec: [10, 60]
     side_effects: ["처리 중이던 요청 유실 가능"]
     precondition: "replica 2개 이상, 상태를 저장하지 않는 서비스"
@@ -63,6 +72,7 @@ actions:
     disruption: 0.5             # 전체 롤링 교체 — 일시적 용량 감소
     execute: "kubectl rollout restart deployment/<name>"
     dry_run: "kubectl patch deployment/<name> -p '{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":\"<now>\"}}}}}' --dry-run=server"
+    rollout_wait: true          # 전체 롤링 재시작 — 파드가 전부 교체된 뒤에야 효과
     effect_sec: [30, 300]
     side_effects: ["교체 중 일시적 용량 감소", "원인은 그대로 남음"]
     precondition: "replica 2개 이상, 상태를 저장하지 않는 서비스"
@@ -74,6 +84,7 @@ actions:
     cost: 0.0
     disruption: 0.3             # 이전 버전으로 롤링 교체
     execute: "kubectl rollout undo deployment/<name>"
+    rollout_wait: true          # 이전 버전으로 롤링 교체 — 새 ReplicaSet 파드가 Ready 될 때까지
     effect_sec: [30, 300]
     side_effects: ["DB 스키마가 바뀐 배포였다면 이전 버전이 동작하지 않을 수 있음"]
     precondition: "증상 시작이 배포 시각과 일치(배포 후 10분 이내), 이전 버전 존재"
@@ -87,6 +98,7 @@ actions:
     execute: "kubectl rollout pause deployment/<name>"
     dry_run: "kubectl patch deployment/<name> -p '{\"spec\":{\"paused\":true}}' --dry-run=server"
     rollback_cmd: "kubectl rollout resume deployment/<name>"
+    rollout_wait: false         # 멈추기만 한다 — 파드가 바뀌지 않으니 기다릴 롤아웃이 없다 (기다리면 pause 된 롤아웃을 timeout 까지 기다리게 됨)
     effect_sec: [0, 5]
     side_effects: ["신구 버전이 섞인 채로 멈춤"]
     rollback: "kubectl rollout resume deployment/<name>"

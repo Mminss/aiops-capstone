@@ -11,7 +11,28 @@ verification_timeout_s: 180   # metric.start_verification 뒤 검증 카드를 �
 escalated_close_s: 600        # 파이프라인 escalated(원인 불명 L2+·auto 후보 없음·실행 실패 등) 뒤 "마지막 카드"에서 이만큼 조용하면 closed_at 을 채운다 (note 유지)
                               # 카드가 붙을 때마다 타이머를 다시 건다 (11/26 — 고정 600초라 장애가 쪼개지던 문제). → 그 뒤 같은 서비스 카드는 새 INC.
                               # L1 원인 불명 diagnosing 대기에는 적용 안 함(diagnosing_close_s). null 이면 안 닫음
-rediagnose_s: 120             # 원인이 없는 채 열려 있는 장애(diagnosing, 또는 escalated 인데 cause null)는 이만큼 뒤 pipeline.run 을 다시 돌린다 (반복).
+escalated_recheck_window_s: 300   # (11/30, #51) escalated 닫기 타이머가 끝나면 바로 닫지 않고 최근 이 구간을 본다 — metric.get_series([now−이 값, now), 아래 escalated_recheck
+                              # 의 지표) 와 trace.get_evidence([now−이 값, now)). 아직 이상(ev_code 증거 있음 · 최근 값이 평소보다 높음)이면 닫지 않고 escalated_close_s 뒤 다시.
+                              # 둘 다 확인 불가면 지금처럼 닫는다. null 이면 확인 없이 닫음 (11/29 동작)
+escalated_recheck:            # (12/01, #61 · #62 리뷰) 닫기 전 확인의 Metric 쪽 기준. burn rate 는 안 본다 — 1h 소진율은 지난 1시간 누적이라 회복 뒤에도 최대 1시간 높게 남아
+                              #   12/01 auth·route 가 최대 시간(escalated_max_open_s 3600초)까지 "닫기 보류" 였다.
+                              #   최근 값 = metric.get_series(최근 escalated_recheck_window_s) 의 null 아닌 점들의 **중앙값** — 마지막 한 점은 흔들려서 정상인데 보류되거나
+                              #   장애 중 한 점만 잠깐 정상이면 닫혔다. 평소 값 = metric.get_baseline(at=장애 opened_at) 의 **p50** — p95 는 평소에도 5% 는 넘는 값이고,
+                              #   기준 기간(at 30분 전부터 앞 6시간, common/policy.yaml baseline)에 같은 서비스의 앞 장애가 섞이면 p95 가 같이 올라 아직 이상한데
+                              #   정상으로 봤다. 중앙값끼리 비교하면 앞 장애가 기준 기간의 절반을 넘지 않는 한 p50 은 그대로다.
+                              #   이상 = 최근 중앙값 ≥ p50 × ratio 이고 최근 중앙값 − p50 ≥ min_abs (둘 다). 점이 min_points 보다 적거나 p50 이 null 이면 그 지표는 확인 불가.
+  metrics: [p99_ms, error_rate]   # 검증 카드(before/after)와 같은 두 지표 — 지연과 오류. Metric get_series 가 아는 이름이어야 한다
+  min_points: 12              # 300초 / step 5초 = 점 60개가 정상. 점 하나는 Metric 이 60초 창으로 계산한 값이라 12개(1분치)는 돼야 한 점짜리 중앙값이 아니다.
+                              #   Prometheus 지연·요청 없음(None)으로 일부가 비어도 통과하고, 수집이 거의 안 됐으면(12개 미만) 그 지표는 확인 불가
+  ratio: 2.0                  # p50 기준. p99_ms 는 정상일 때도 점(60초 p99)마다 중앙값 위아래로 흔들려 상위 5% 가 중앙값의 1.3~1.8 배쯤 — 중앙값이 2 배면 흔들림 밖.
+                              #   (앞서 p95 기준 1.5 였을 때와 달리 평소 윗단이 아니라 한가운데가 기준이라 배수를 올렸다.) error_rate 는 p50 이 보통 0 이라 min_abs 가 정한다
+  min_abs:                    # 배수만 보면 평소 값이 작을 때(p50 이 수 ms 거나 0) 사소한 흔들림이 전부 "이상" 이 된다 — 절대 차이도 이만큼은 돼야
+    p99_ms: 100               # 100ms: 사람이 체감하는 지연 변화의 하한 근처. 평소 p99 가 수십 ms 인 서비스에서 수십 ms 흔들림을 거른다
+    error_rate: 0.01          # 1%p: 평소 0 인 서비스에서 요청 몇 건의 5xx(1% 미만)를 이상으로 안 본다. 1% 는 availability SLO 99% 의 오류 예산 전부
+escalated_max_open_s: 3600    # (11/30) escalated 가 열린 뒤(opened_at) 이만큼 지나면 "아직 이상" 이어도 닫는다 — 끝없이 열려 있지 않게. null 이면 상한 없음
+rollout_timeout_s: 600        # (12/01, #62) 파드가 바뀌는 조치(카탈로그 rollout_wait) 를 실제 적용한 뒤 `kubectl rollout status --timeout` 으로 기다리는 최대 초.
+                              #   12/01 A3 롤아웃(00:58:55 실행 → 01:03 새 파드 Ready)이 약 4분 — 그 1.5 배. 넘으면 escalated "롤아웃 미완료" (자동 롤백 없음, 검증 안 함)
+rediagnose_s: 120            # 원인이 없는 채 열려 있는 장애(diagnosing, 또는 escalated 인데 cause null)는 이만큼 뒤 pipeline.run 을 다시 돌린다 (반복).
                               # Metric 예측 카드가 10분에 한 장이라 카드만 기다리면 Log·Trace 가 뒤에 내놓은 증거(타임아웃 로그 등)를 못 본다. null 이면 안 함
 diagnosing_close_s: 1800      # diagnosing 으로 열린 뒤 이 동안 조치 단계로 못 가면 status expired, note "예측 뒤 추가 증거 없음 (N초)" 로 닫는다. null 이면 안 닫음
 relink_s: 600                 # 새 장애가 열릴 때 같은 서비스의 직전 장애가 이 안에 닫혔으면 previous_incident_id 에 기록 (get_incident 에 보임)

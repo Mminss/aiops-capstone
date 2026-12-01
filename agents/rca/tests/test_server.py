@@ -6,6 +6,7 @@ import pytest
 from rca import server
 
 from tests.cards import log_detection, log_prediction, metric_prediction, trace_detection
+from tests.test_evidence import mock_tool
 
 
 @pytest.fixture(autouse=True)
@@ -186,7 +187,7 @@ def _run_cards(monkeypatch, *cards, decision="reject"):
     async def acall(agent, tool, timeout_s=5, **args):
         calls.append((agent, tool))
         await asyncio.sleep(0)
-        return await MockServer(agent, 0).call_tool(tool, args)
+        return await mock_tool(agent, tool, args)
 
     monkeypatch.setattr(clients, "acall", acall)
 
@@ -232,7 +233,7 @@ def test_l1_no_candidate_waits_then_l2_card_reruns_to_verifying(monkeypatch, cap
     async def acall(agent, tool, timeout_s=5, **args):
         calls.append((agent, tool))
         await asyncio.sleep(0)
-        return await MockServer(agent, 0).call_tool(tool, args)
+        return await mock_tool(agent, tool, args)
 
     monkeypatch.setattr(clients, "acall", acall)
     from tests.test_pipeline import no_level_1_actions
@@ -299,7 +300,7 @@ def _flow(monkeypatch, cards, then, decision="reject"):
     async def acall(agent, tool, timeout_s=5, **args):
         calls.append((agent, tool, args))
         await asyncio.sleep(0)
-        return await MockServer(agent, 0).call_tool(tool, args)
+        return await mock_tool(agent, tool, args)
 
     monkeypatch.setattr(clients, "acall", acall)
 
@@ -315,7 +316,13 @@ def _flow(monkeypatch, cards, then, decision="reject"):
 
 
 def test_outcome_plus_one_resolves_and_stores_evaluation(monkeypatch, capsys):
+    """실제 실행된 조치(가짜 kubectl, RCA_EXECUTE=1) + 검증 +1 → resolved, 보상·점수표 갱신, store_evaluation executed true.
+    (11/30) dry-run 까지만인 장애는 +1 이어도 resolved 가 아니다 — 아래 test_dry_run_verification_closes_escalated_without_learning."""
     from rca import planner
+    from tests.test_actuator import fake_deployment
+    fake_deployment(monkeypatch)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         before = planner.default().cell("memory_leak", 2)["A3"]
@@ -326,15 +333,17 @@ def test_outcome_plus_one_resolves_and_stores_evaluation(monkeypatch, capsys):
     inc_id = res[0]["incident_id"]
     inc = server.get_incident(incident_id=inc_id)
     assert ver_res["accepted"] is True and "note" not in ver_res
+    assert inc["actions"][0]["executed"]["ok"] is True                                          # 실제 적용됨
     assert inc["status"] == "resolved" and inc["closed_at"] is not None and inc["note"] is None and inc["outcome"] == 1
     assert server.store.incidents[inc_id].verification_timer is None
 
-    # knowledge.store_evaluation: 필수 7 + symptom (SPEC 3절)
+    # knowledge.store_evaluation: 필수 7 + symptom + executed (SPEC 3절)
     se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
     assert len(se) == 1
     args = se[0]
     required = {"incident_id", "service", "opened_at", "resolved_at", "cause", "action_id", "outcome"}
     assert required <= set(args) and all(args[k] is not None for k in required)
+    assert args["executed"] is True
     assert args["incident_id"] == inc_id and args["cause"] == "memory_leak" and args["action_id"] == "A3"
     assert args["outcome"] == 1 and args["resolved_at"] == inc["closed_at"] and args["opened_at"] == inc["opened_at"]
     query = [a for ag, t, a in calls if (ag, t) == ("knowledge", "search_cases")][-1]["query"]
@@ -358,9 +367,16 @@ def test_outcome_plus_one_resolves_and_stores_evaluation(monkeypatch, capsys):
     assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * expect, 4)
     out = capsys.readouterr().out
     assert "점수표 memory_leak/L2/A3 outcome=+1 reward=+0.32 (slo +0.00 lat +0.74 res -0.20 dis -0.50 rec -0.79 pro +1)" in out
+    assert "store_evaluation 보냄 status=resolved executed=true" in out and "Knowledge 저장 됨" in out
 
 
 def test_next_card_after_close_opens_new_incident(monkeypatch, capsys):
+    """실제 실행된 조치가 +1 로 resolved 닫힌 뒤 같은 서비스 카드는 새 INC. (dry-run 은 닫히지 않아 붙는다 — 아래 dry-run 테스트)"""
+    from tests.test_actuator import fake_deployment
+    fake_deployment(monkeypatch)
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
+
     async def then(inc_id):
         server.report_verification(verification_card(inc_id, 1))
         return server.report_evidence(metric_prediction(msg_id="met-second-wave"))
@@ -374,19 +390,16 @@ def test_next_card_after_close_opens_new_incident(monkeypatch, capsys):
 
 @pytest.mark.parametrize("outcome,note", [(0, "조치 효과 없음 — 사람 확인"), (-1, "악화 — 수동 롤백 필요")])
 def test_outcome_zero_or_minus_one_escalates_and_closes(monkeypatch, capsys, outcome, note):
+    """실제 실행된 조치(검증 시점엔 RCA_EXECUTE 꺼짐 → −1 도 롤백 없이): 0·−1 은 escalated + 보상·점수표 갱신 + store_evaluation executed true."""
     from rca import planner
-
-    async def then(inc_id):
-        return server.report_verification(verification_card(inc_id, outcome, side_effect=None))
-
-    res, ver_res, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
-    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    inc_id, ver_res, calls, _ = _executed_flow(monkeypatch, outcome, env="")
+    inc = server.get_incident(incident_id=inc_id)
     assert ver_res["accepted"] is True
     assert inc["status"] == "escalated" and inc["note"] == note and inc["closed_at"] is not None
     assert inc["outcome"] == outcome
     se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
-    assert len(se) == 1 and se[0]["outcome"] == outcome and se[0]["actions"][0]["side_effect"] is None
-    assert se[0]["status"] == "escalated"
+    assert len(se) == 1 and se[0]["outcome"] == outcome and se[0]["actions"][0]["side_effect"] is False
+    assert se[0]["status"] == "escalated" and se[0]["executed"] is True
     # 보상: 0 → 비용 항만 (음수) · −1 → −1 고정 (SPEC 9절)
     w = planner.load_policy()["reward"]
     expect = -1.0 if outcome == -1 else round(-w["w_res"] * 0.2 - w["w_dis"] * 0.3 - w["w_rec"] * 95 / 120, 4)
@@ -395,8 +408,156 @@ def test_outcome_zero_or_minus_one_escalates_and_closes(monkeypatch, capsys, out
     assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * expect, 4)
 
 
+# ---- (11/30, #51 · PR #58 리뷰) 실제 실행이 아니면(dry-run 까지) 검증 카드로 닫지 않는다 — outcome 과 무관하게 열린 escalated(닫기 타이머·닫기 전 확인), 점수표·store_evaluation 없음 ----
+def _score_files():
+    from rca import planner
+    return (planner.default().cell("memory_leak", 2)["A3"], (planner.DATA_DIR / "score_history.jsonl").exists())
+
+
+def _store_calls(calls):
+    return [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
+
+
+def _mock_agents(monkeypatch):
+    """에이전트 4개를 mock fixture 로 (_flow 와 같게). 호출 목록을 돌려준다."""
+    from common.mocks.mock_server import MockServer
+    from rca import clients
+    calls = []
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        calls.append((agent, tool, args))
+        await asyncio.sleep(0)
+        return await mock_tool(agent, tool, args)
+
+    monkeypatch.setattr(clients, "acall", acall)
+    return calls
+
+
+@pytest.mark.parametrize("outcome", [1, 0, -1])
+def test_dry_run_verification_keeps_open_escalated_without_learning(monkeypatch, capsys, outcome):
+    """11/29 서버(RCA_EXECUTE 없음): A3 dry-run 인데 +1 로 resolved·점수표 갱신·Knowledge validated 저장 → 틀린 기록.
+    이제 outcome 과 무관하게 **열린** escalated(참고) — closed_at 없음, 점수표·score_history 그대로, store_evaluation 안 보냄(evaluation null).
+    닫는 것은 escalated_close_s 타이머(+ 닫기 전 확인) — 닫힌 뒤에도 store_evaluation 없음. 그 사이 같은 서비스 카드는 붙는다 (새 INC 아님)."""
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.3, **NO_RECHECK})
+    calls = _mock_agents(monkeypatch)
+
+    async def main():
+        res = [server.report_evidence(c) for c in (log_prediction(), metric_prediction())]
+        await drain()
+        inc_id = res[0]["incident_id"]
+        before = _score_files()
+        inc = server.store.incidents[inc_id]
+        assert inc.actions[0]["executed"] is None and inc.verification_timer is not None        # dry-run 까지, 검증 대기 중
+        ver = server.report_verification(verification_card(inc_id, outcome))
+        await drain()
+        open_view = server.get_incident(incident_id=inc_id)
+        assert inc.verification_timer is None and inc.escalate_timer is not None                 # 검증 타이머 취소, 닫기 타이머 걸림
+        attached = server.report_evidence(trace_detection())                                     # 열려 있어 붙는다 (닫기 타이머 다시)
+        await drain()
+        await asyncio.sleep(0.5)
+        return inc_id, before, ver, open_view, attached
+
+    inc_id, (score_before, history_before), ver, open_view, attached = asyncio.run(main())
+    inc = server.get_incident(incident_id=inc_id)
+    assert ver["accepted"] is True and "note" not in ver
+    assert open_view["status"] == "escalated" and open_view["closed_at"] is None and open_view["outcome"] == outcome
+    assert open_view["note"] == f"dry-run 까지만 — 실제 적용 안 됨. 검증 결과({outcome:+d})는 참고. 조치 A3 확인 필요"
+    assert attached["attached"] is True and attached["incident_id"] == inc_id
+    assert inc["status"] == "escalated" and inc["closed_at"] is not None and inc["note"] == open_view["note"]   # 타이머로 닫힘, note 그대로
+    assert "reward" not in inc["actions"][0] and inc["actions"][0]["rolled_back"] is None and inc["evaluation"] is None
+    assert _score_files() == (score_before, history_before) == (0.6, False)                     # 점수표·score_history 그대로
+    assert _store_calls(calls) == []
+    out = capsys.readouterr().out
+    assert f"{inc_id} escalated: dry-run 까지만" in out and f"{inc_id} 검증 outcome {outcome:+d} 는 참고 — 실제 실행 아님, 열린 escalated" in out
+    assert f"{inc_id} store_evaluation 안 보냄 — 실제 실행 아님" in out and "store_evaluation 보냄" not in out
+    assert "점수표 memory_leak" not in out and f"{inc_id} escalated 닫음 (마지막 카드 뒤 0.3초 경과" in out
+
+
+def test_dry_run_escalated_goes_through_close_recheck(monkeypatch, capsys):
+    """dry-run 검증 뒤의 열린 escalated 도 닫기 전 확인을 탄다 — mock Trace 가 EV-12 를 주면 "닫기 보류"."""
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.1})
+
+    async def then(inc_id):
+        server.report_verification(verification_card(inc_id, 1))
+        await asyncio.sleep(0.25)
+        return server.get_incident(incident_id=inc_id)
+
+    res, view, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    assert view["status"] == "escalated" and view["closed_at"] is None
+    out = capsys.readouterr().out
+    assert "닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12" in out and "escalated 닫음" not in out
+
+
+def test_dry_run_with_assumed_values_note_shows_reason(monkeypatch, capsys):
+    """RCA_EXECUTE=1 인데 가정값 때문에 안 돌린 경우(executed {ok: null, reason}) 도 실제 실행이 아니다 — note 에 그 이유, 열린 채."""
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
+
+    async def then(inc_id):
+        return server.report_verification(verification_card(inc_id, 1))
+
+    res, _, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
+    inc = server.get_incident(incident_id=res[0]["incident_id"])
+    assert inc["status"] == "escalated" and inc["closed_at"] is None and inc["actions"][0]["executed"]["ok"] is None
+    assert inc["note"] == ("dry-run 까지만 — 실제 적용 안 됨(가정값 있음 — 실행 안 함: replicas, cpu_limit_cores, memory_limit). "
+                           "검증 결과(+1)는 참고. 조치 A3 확인 필요")
+    assert _store_calls(calls) == []
+
+
+def test_revised_card_on_dry_run_incident_only_updates_outcome_and_note(monkeypatch, capsys):
+    """dry-run 장애의 정정 카드: 열려 있으면(타이머 대기) 닫지 않고 outcome·note 만, 타이머로 닫힌 뒤면 닫힌 채로 outcome·note 만.
+    점수표·store_evaluation 은 끝까지 없다. (CI 3.11 에서 깨졌던 '두 closed_at 이 다르다' 단정은 쓰지 않는다 — 닫힌 시각은 그대로여야 한다)"""
+    from rca import pipeline
+    real = pipeline.load_policy
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.2, **NO_RECHECK})
+    calls = _mock_agents(monkeypatch)
+
+    async def main():
+        res = [server.report_evidence(c) for c in (log_prediction(), metric_prediction())]
+        await drain()
+        inc_id = res[0]["incident_id"]
+        inc = server.store.incidents[inc_id]
+        server.report_verification(verification_card(inc_id, 0))
+        await drain()
+        timer = inc.escalate_timer
+        r_plus = server.report_verification(verification_card(inc_id, 1, msg_id="met-ver-2", revised=True))     # 열린 채
+        await drain()
+        open_view = server.get_incident(incident_id=inc_id)
+        assert inc.escalate_timer is timer and inc.is_open                                       # 타이머 그대로, 닫지 않음
+        plain = server.report_verification(verification_card(inc_id, 0, msg_id="met-ver-2b"))        # 정정 아닌 두 번째 카드 — 기록만
+        await asyncio.sleep(0.4)                                                                 # 타이머로 닫힘
+        closed_at = inc.closed_at
+        r_minus = server.report_verification(verification_card(inc_id, -1, msg_id="met-ver-3", revised=True))   # 닫힌 뒤
+        await drain()
+        late = server.report_verification(verification_card(inc_id, 1, msg_id="met-ver-4"))
+        return inc_id, open_view, plain, r_plus, r_minus, late, closed_at
+
+    inc_id, open_view, plain, r_plus, r_minus, late, closed_at = asyncio.run(main())
+    inc = server.get_incident(incident_id=inc_id)
+    assert r_plus["note"] == "revised (dry-run 참고 — outcome +1, 열림 그대로)"
+    assert open_view["status"] == "escalated" and open_view["closed_at"] is None and open_view["outcome"] == 1
+    assert open_view["note"] == "정정 — dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 조치 A3 확인 필요"
+    assert plain["note"] == "already_escalated (escalated, dry-run 참고)"
+    assert r_minus["note"] == "revised (dry-run 참고 — outcome -1, 닫힘 그대로)"
+    assert late["note"] == "already_closed (escalated, dry-run 참고)"
+    assert inc["status"] == "escalated" and inc["outcome"] == -1 and server.store.incidents[inc_id].closed_at == closed_at
+    assert inc["note"] == "정정 — dry-run 까지만 — 실제 적용 안 됨. 검증 결과(-1)는 참고. 조치 A3 확인 필요"
+    assert inc["actions"][0]["rolled_back"] is None and "reward" not in inc["actions"][0] and inc["evaluation"] is None
+    assert _score_files() == (0.6, False) and len(server.store.incidents[inc_id].verifications) == 5 and _store_calls(calls) == []
+    out = capsys.readouterr().out
+    assert "store_evaluation 보냄" not in out and out.count("정정 카드 (revised") == 2 and "outcome·note 만 고친다" in out
+
+
 def test_store_evaluation_failure_keeps_incident_closed(monkeypatch, capsys):
     from rca import clients
+    from tests.test_actuator import fake_deployment
+    fake_deployment(monkeypatch)                                                   # 실제 실행 경로 — dry-run 은 store_evaluation 자체를 안 보낸다
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         real = clients.acall
@@ -448,12 +609,14 @@ def test_verification_card_cancels_timeout(monkeypatch, capsys):
 
     res, _, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
-    assert inc["status"] == "resolved" and inc["note"] is None
+    assert inc["status"] == "escalated" and inc["note"].startswith("dry-run 까지만")          # 타이머가 살아 있었다면 "검증 응답 없음" 으로 덮였을 것
+    assert inc["closed_at"] is None and server.store.incidents[res[0]["incident_id"]].verification_timer is None   # 열린 escalated, 검증 타이머 취소
 
 
 # ---- outcome −1 + RCA_EXECUTE=1: 롤백 실행 → rolled_back ----
-def _executed_flow(monkeypatch, outcome, rollback_rc=0, env="1"):
-    """실제 적용된 조치(가짜 kubectl, RCA_EXECUTE=1)에 검증 카드를 보낸다. rollback_rc 는 롤백 명령의 반환코드."""
+def _executed_flow(monkeypatch, outcome, rollback_rc=0, env="1", drop_context=False):
+    """실제 적용된 조치(가짜 kubectl, RCA_EXECUTE=1 + RCA_KUBE_CONTEXT)에 검증 카드를 보낸다. rollback_rc 는 롤백 명령의 반환코드.
+    env != "1" 이면 검증 전에 RCA_EXECUTE 를, drop_context 면 RCA_KUBE_CONTEXT 를 지운다 (#59 — 롤백도 거부)."""
     from tests.test_actuator import fake_deployment
     ran = fake_deployment(monkeypatch)                                             # get -o json → 2Gi, 나머지 returncode 0
     real_run = server.actuator.subprocess.run
@@ -466,12 +629,15 @@ def _executed_flow(monkeypatch, outcome, rollback_rc=0, env="1"):
 
     monkeypatch.setattr(server.actuator.subprocess, "run", run_)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         inc = server.store.incidents[inc_id]
         assert inc.actions[0]["executed"]["ok"] is True                           # 실제 적용됨
         if env != "1":
             monkeypatch.delenv("RCA_EXECUTE")
+        if drop_context:
+            monkeypatch.delenv("RCA_KUBE_CONTEXT")
         return server.report_verification(verification_card(inc_id, outcome))
 
     res, ver_res, calls = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
@@ -485,7 +651,7 @@ def test_outcome_minus_one_rolls_back_and_closes_rolled_back(monkeypatch, capsys
     assert inc["status"] == "rolled_back" and inc["note"] is None and inc["closed_at"] is not None and inc["outcome"] == -1
     a = inc["actions"][0]
     assert a["rolled_back"]["ok"] is True and a["rolled_back"]["at"]
-    assert a["rolled_back"]["command"] == "kubectl set resources deployment/ts-order-service --limits=memory=2Gi -n default"
+    assert a["rolled_back"]["command"] == "kubectl set resources deployment/ts-order-service --limits=memory=2Gi -n default --context kind-aiops"
     assert " ".join(ran[-1]) == a["rolled_back"]["command"]                       # 롤백이 마지막 kubectl
     se = [a for ag, t, a in calls if (ag, t) == ("knowledge", "store_evaluation")]
     assert len(se) == 1 and se[0]["outcome"] == -1 and se[0]["resolved_at"] == inc["closed_at"]
@@ -509,6 +675,66 @@ def test_outcome_minus_one_without_execute_env_is_manual_rollback(monkeypatch, c
     assert not any("--limits=memory=2Gi" in a for a in ran)
 
 
+def test_outcome_minus_one_without_kube_context_is_manual_rollback(monkeypatch, capsys):
+    """(#59) 조치는 적용됐지만 검증 시점에 RCA_KUBE_CONTEXT 가 없으면(어느 클러스터인지 못 박지 못함) 롤백을 돌리지 않는다 — 수동 롤백 escalated + 로그."""
+    inc_id, _, calls, ran = _executed_flow(monkeypatch, -1, drop_context=True)
+    inc = server.get_incident(incident_id=inc_id)
+    assert inc["status"] == "escalated" and inc["note"] == "악화 — 수동 롤백 필요" and inc["actions"][0]["rolled_back"] is None
+    assert inc["closed_at"] is not None and not any("--limits=memory=2Gi" in a for a in ran)
+    assert any((ag, t) == ("knowledge", "store_evaluation") for ag, t, _ in calls)                # 실제 실행된 장애라 평가는 보낸다
+    assert f"{inc_id} 롤백 거부 (RCA_KUBE_CONTEXT 없음 — 실제 실행 거부) — 수동 롤백 필요: kubectl set resources" in capsys.readouterr().out
+
+
+# ---- (12/01, #62) 롤아웃 대기 중: status executing, 같은 서비스 카드는 붙기만, 다른 장애는 막히지 않는다 ----
+def test_rollout_wait_keeps_executing_and_does_not_block_other_incidents(monkeypatch, capsys):
+    from tests.test_pipeline import fake_rollout
+    ran, done_at = fake_rollout(monkeypatch, delay=0.6)                                          # order 의 rollout status 만 0.6초 걸린다
+    monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
+    auth = dict(service="ts-auth-service")
+    auth_cards = [log_prediction(msg_id="log-auth", **auth), metric_prediction(msg_id="met-auth", **auth)]
+
+    calls = _mock_agents(monkeypatch)
+
+    async def wait_until(pred, n=200):
+        for _ in range(n):
+            if pred():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async def main():
+        res = [server.report_evidence(c) for c in (log_prediction(), metric_prediction())]
+        order_id = res[0]["incident_id"]
+        order = server.store.incidents[order_id]
+        # recommend 모드: A11 은 추천만, A3(auto) 가 바로 실행 → order 가 rollout 대기(executing, executed 찍힘)에 들어갈 때까지
+        assert await wait_until(lambda: order.status == "executing" and order.actions and order.actions[0]["executed"])
+        assert order.actions[0]["executed"]["ok"] is True and order.actions[0]["rollout"] is None
+        attached = server.report_evidence(trace_detection(msg_id="tr-during-rollout"))              # 같은 서비스 카드 → 붙기만
+        assert attached["attached"] is True and attached["incident_id"] == order_id and order.status == "executing"
+        for c in auth_cards:                                                                      # 다른 서비스 장애는 그동안 진행한다
+            server.report_evidence(c)
+            await asyncio.sleep(0)
+        auth_id = server.store.open_for("ts-auth-service").incident_id
+        assert await wait_until(lambda: server.store.incidents[auth_id].status == "verifying")       # auth 의 rollout status 는 바로 끝난다
+        auth_status, order_status = server.store.incidents[auth_id].status, order.status
+        await drain()                                                                             # order 의 rollout 끝
+        return res, attached, auth_id, auth_status, order_status
+
+    res, attached, auth_id, auth_status, order_status = asyncio.run(main())
+    order_id = res[0]["incident_id"]
+    order, auth = server.get_incident(incident_id=order_id), server.get_incident(incident_id=auth_id)
+    assert order_status == "executing" and auth_status == "verifying"                            # order 가 기다리는 동안 auth 는 끝까지 갔다
+    assert order["status"] == "verifying" and order["actions"][0]["rollout"]["ok"] is True and order["actions"][0]["rollout"]["waited_s"] >= 0.6
+    assert auth["status"] == "verifying" and auth["actions"][0]["action_id"] == "A3"
+    assert len(order["actions"]) == 1 and [c.msg_id for c in server.store.incidents[order_id].cards][-1] == "tr-during-rollout"
+    sv = [a for ag, t, a in calls if (ag, t) == ("metric", "start_verification")]
+    assert {a["service"] for a in sv} == {"ts-order-service", "ts-auth-service"} and len(sv) == 2
+    out = capsys.readouterr().out
+    assert f"{order_id} 카드 수신 trace detection ts-order-service msg_id=tr-during-rollout level=2 status=executing attached" in out
+    assert f"{order_id} rollout status 대기 A3 deployment/ts-order-service (최대 600초)" in out and f"{order_id} rollout 완료 A3" in out
+
+
 def test_outcome_plus_one_after_execute_resolves_without_rollback(monkeypatch, capsys):
     inc_id, _, _, ran = _executed_flow(monkeypatch, 1)
     inc = server.get_incident(incident_id=inc_id)
@@ -522,6 +748,7 @@ def _revised_flow(monkeypatch, first, revised, env="1"):
     from tests.test_actuator import fake_deployment
     ran = fake_deployment(monkeypatch)
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         inc = server.store.incidents[inc_id]
@@ -559,7 +786,7 @@ def test_revised_minus_one_after_resolved_rolls_back_and_corrects(monkeypatch, c
     assert r1["accepted"] is True and "note" not in r1
     assert r2["accepted"] is True and r2["note"] == "revised (resolved → rolling back)"
     assert inc["status"] == "rolled_back" and inc["outcome"] == -1 and inc["note"] is None
-    assert inc["closed_at"] is not None and inc["closed_at"] != closed_at                  # 다시 닫힘
+    assert inc["closed_at"] is not None and inc["closed_at"] >= closed_at                  # 다시 닫힘 (같은 밀리초일 수 있어 != 는 안 쓴다)
     a = inc["actions"][0]
     assert a["rolled_back"]["ok"] is True and " ".join(ran[-1]) == a["rolled_back"]["command"]
     assert [s["incident_id"] for s in se] == [inc_id, inc_id]                             # 같은 incident_id 로 두 번 (upsert)
@@ -579,7 +806,7 @@ def test_revised_zero_after_resolved_escalates_with_correction_note(monkeypatch,
     inc = server.get_incident(incident_id=inc_id)
     assert r2["note"] == "revised (resolved → escalated)"
     assert inc["status"] == "escalated" and inc["note"] == "정정 — 조치 효과 없음" and inc["outcome"] == 0
-    assert inc["closed_at"] is not None and inc["closed_at"] != closed_at
+    assert inc["closed_at"] is not None and inc["closed_at"] >= closed_at                  # 같은 밀리초일 수 있어 != 는 안 쓴다
     assert inc["actions"][0]["rolled_back"] is None and not any("--limits=memory=2Gi" in a for a in ran)   # 롤백 없음
     assert [s["outcome"] for s in se] == [1, 0] and se[1]["status"] == "escalated" and se[1]["incident_id"] == inc_id
     # 정정 0 의 reward 는 공식대로 비용 항만 (음수) — outcome 0 을 그대로 넣지 않는다
@@ -616,14 +843,18 @@ def test_revised_card_on_open_incident_is_normal_verification(monkeypatch, capsy
 
     res, r, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
-    assert "note" not in r and inc["status"] == "resolved"
+    assert "note" not in r and inc["status"] == "escalated" and inc["note"].startswith("dry-run 까지만")   # dry-run → 열린 escalated(참고)
+    assert inc["closed_at"] is None and inc["outcome"] == 1
 
 
 # ---- 파이프라인 escalated 는 policy escalated_close_s 뒤 닫힘 → 같은 서비스 다음 카드는 새 INC ----
+NO_RECHECK = {"escalated_recheck_window_s": None}     # mock Trace 는 늘 EV-12 를 돌려줘 닫기 전 확인이 "아직 이상" 으로 보류한다 — 확인은 test_pipeline 에서 따로
+
+
 def test_pipeline_escalated_closes_after_timeout_then_new_incident(monkeypatch, capsys):
     from rca import pipeline
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.1})
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.1, **NO_RECHECK})
     ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]      # L2 인데 EV-05 없음 → 원인 없음
 
     async def then(inc_id):
@@ -660,6 +891,7 @@ def test_level_1_unknown_cause_does_not_close_after_timeout(monkeypatch, capsys)
 def test_outcome_minus_one_dry_run_only_is_manual_rollback(monkeypatch, capsys):
     """kubectl 없음(전부 가정값 → dry-run 까지) 이면 RCA_EXECUTE=1 이어도 적용된 게 없으니 롤백 없이 escalated."""
     monkeypatch.setenv("RCA_EXECUTE", "1")
+    monkeypatch.setenv("RCA_KUBE_CONTEXT", "kind-aiops")
 
     async def then(inc_id):
         a = server.store.incidents[inc_id].actions[0]
@@ -668,7 +900,9 @@ def test_outcome_minus_one_dry_run_only_is_manual_rollback(monkeypatch, capsys):
 
     res, _, _ = _flow(monkeypatch, [log_prediction(), metric_prediction()], then)
     inc = server.get_incident(incident_id=res[0]["incident_id"])
-    assert inc["status"] == "escalated" and inc["note"] == "악화 — 수동 롤백 필요"
+    assert inc["status"] == "escalated" and inc["closed_at"] is None                 # (11/30) 실제 실행이 아니므로 dry-run note, 열린 채
+    assert inc["note"] == ("dry-run 까지만 — 실제 적용 안 됨(가정값 있음 — 실행 안 함: replicas, cpu_limit_cores, memory_limit). "
+                           "검증 결과(-1)는 참고. 조치 A3 확인 필요")
 
 
 # ---- 바인드 주소: RCA_HOST·RCA_PORT 환경변수, 없으면 127.0.0.1:8105 ----
@@ -756,7 +990,8 @@ def test_approve_action_approve_runs_a11_then_verification_closes(wait_mode, mon
     inc_id = res[0]["incident_id"]
     inc = server.get_incident(incident_id=inc_id)
     assert again["accepted"] is False and again["error"]["code"] == "invalid_envelope" and again["error"]["field"] == "action_id"
-    assert ver["accepted"] is True and inc["status"] == "resolved" and inc["closed_at"] is not None
+    assert ver["accepted"] is True and inc["status"] == "escalated" and inc["closed_at"] is None         # dry-run 까지 → +1 은 참고, 열린 채
+    assert inc["note"] == "dry-run 까지만 — 실제 적용 안 됨. 검증 결과(+1)는 참고. 조치 A11 확인 필요"
     a = inc["actions"][0]
     assert a["action_id"] == "A11" and a["gate"] == "require_approval" and a["executed"] is None       # RCA_EXECUTE 없음 → dry-run 까지
     assert inc["pending_approval"] is None
@@ -764,8 +999,7 @@ def test_approve_action_approve_runs_a11_then_verification_closes(wait_mode, mon
     assert d["action_id"] == "A11" and d["approved_by"] == "minhyuk" and d["approved_at"]
     assert d["rechecked_at"] and d["recheck_dry_run"]["ok"] is True
     assert [args["action_id"] for ag, t, args in calls if (ag, t) == ("metric", "start_verification")] == ["A11"]
-    se = [args for ag, t, args in calls if (ag, t) == ("knowledge", "store_evaluation")]
-    assert len(se) == 1 and se[0]["action_id"] == "A11" and se[0]["status"] == "resolved"
+    assert not any((ag, t) == ("knowledge", "store_evaluation") for ag, t, _ in calls)            # 실제 실행 아님 → 안 보냄
     assert [(l["event"], l["approver"], l["note"]) for l in _approvals()] == [("requested", None, None), ("approve", "minhyuk", "배포 직후")]
     out = capsys.readouterr().out
     assert "[approve]" in out and "A11 approve approver=minhyuk → executing" in out
@@ -934,7 +1168,7 @@ def _quiet_agents(monkeypatch, log_evidence=None):
         calls.append((agent, tool, args))
         await asyncio.sleep(0)
         if agent == "metric":
-            return await MockServer(agent, 0).call_tool(tool, args)
+            return await mock_tool(agent, tool, args)
         evidence = []
         if (agent, tool) == ("log", "get_evidence") and log_evidence is not None:
             evidence = log_evidence(sum(1 for a, t, _ in calls if (a, t) == ("log", "get_evidence")))
@@ -1024,7 +1258,7 @@ def test_escalated_without_cause_rediagnoses_but_still_closes_from_last_card(mon
     """L2 원인 없음 escalated 도 rediagnose_s 마다 다시 진단한다. 매번 원인이 없어도 닫히는 시점은 마지막 카드 + escalated_close_s 그대로."""
     from rca import pipeline
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "rediagnose_s": 0.1, "escalated_close_s": 0.35})
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "rediagnose_s": 0.1, "escalated_close_s": 0.35, **NO_RECHECK})
     calls = _quiet_agents(monkeypatch)
     ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
 
@@ -1043,14 +1277,14 @@ def test_escalated_without_cause_rediagnoses_but_still_closes_from_last_card(mon
     assert 2 <= _count(calls, "knowledge", "search_cases") <= 5                          # 0.1초마다 재진단, 0.35초에 닫힘
     out = capsys.readouterr().out
     assert f"{first['incident_id']} 재진단 (0.1초 경과, 원인 없는 escalated)" in out
-    assert "escalated 닫음 (마지막 카드 뒤 0.35초 경과)" in out
+    assert "escalated 닫음 (마지막 카드 뒤 0.35초 경과" in out
 
 
 def test_card_on_escalated_rearms_close_and_next_incident_links_previous(monkeypatch, capsys):
     """escalated 에 카드가 붙으면 닫기 타이머가 마지막 카드 기준으로 다시 간다. 닫힌 뒤 relink_s 안에 열린 새 장애는 previous_incident_id."""
     from rca import pipeline
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.3})
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.3, **NO_RECHECK})
     ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
 
     async def then(inc_id):

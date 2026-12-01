@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -175,6 +176,55 @@ async def test_verification_after_prediction_uses_forecast_not_slo(agent, prob_a
     assert (ctx["outcome"], ctx["decided_at_s"], ctx["method"]) == (outcome, decided_at, "forecast")
 
 
+@pytest.mark.parametrize("prob_after, outcomes", [
+    (lambda off: 1.0, [(0, False)]),                              # 위험 그대로 → 120초에 0
+    (lambda off: 0.1 if off < 90 else 1.0, [(1, False), (0, True)]),  # 60초엔 사라졌다 120초에 다시 → 정정 0
+])
+async def test_verification_forecast_even_if_latency_was_bad_before(agent, source, prob_after, outcomes):
+    """12/01 INC-002: 조치 직전 p99 가 높으면 forecast 를 건너뛰고 sprt(에러율·p99만)로 10초 만에 +1.
+    예측 카드가 있으면 조치 전 상태와 상관없이 forecast — 메모리 위험이 남아 있으면 +1 이 아니다."""
+    source.inject(SVC, "latency_spike", T0 - timedelta(minutes=5))
+    source.value = (lambda orig: lambda svc, m, at: orig(svc, m, at) if at < T0 + timedelta(seconds=5)
+                    else FakeMetricSource().value(svc, m, at))(source.value)
+    agent.predictor = MemRisk(lambda at: 1.0 if at < T0 else prob_after((at - T0).total_seconds()))
+    agent._last_pred[(SVC, "mem_mib")] = (T0 - timedelta(minutes=1), 1.0)
+    cards = await agent.verify("INC-20261130-002", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 1)
+    assert [(c["context"]["outcome"], c["context"]["revised"]) for c in cards] == outcomes
+    assert {c["context"]["method"] for c in cards} == {"forecast"}
+
+
+async def test_verification_before_is_taken_at_action_start_not_after_rollout(agent, source):
+    """#62: 롤아웃(4분) 중 p99 가 튀었다가 t0 뒤에도 안 내려옴. 조치 전 값을 실행 직전에서 읽어야 악화(-1)를 본다."""
+    started = T0 - timedelta(minutes=4)
+    source.inject(SVC, "latency_spike", started + timedelta(seconds=30))
+    run = lambda **kw: agent.verify("INC-20261201-001", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 1, **kw)  # noqa: E731
+    assert (await run(action_started_at=to_iso(started)))[-1]["context"]["outcome"] == -1
+    assert (await run())[-1]["context"]["outcome"] == 0                 # 안 주면 지금처럼 t0 직전이 조치 전
+
+
+async def test_verification_prediction_window_counts_from_action_start(agent):
+    """예측 카드 30분 기준도 실행 직전: 카드 28분 뒤 실행 + 롤아웃 4분이면 t0 기준으로는 32분이지만 forecast 로 본다."""
+    agent.predictor = MemRisk(lambda at: 1.0)
+    agent._last_pred[(SVC, "mem_mib")] = (T0 - timedelta(minutes=32), 1.0)
+    cards = await agent.verify("INC-20261201-001", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 1,
+                               action_started_at=to_iso(T0 - timedelta(minutes=4)))
+    assert (cards[-1]["context"]["method"], cards[-1]["context"]["outcome"]) == ("forecast", 0)
+
+
+async def test_start_verification_rejects_bad_action_started_at(agent):
+    with pytest.raises(ValueError):
+        agent.start_verification("INC-20261201-001", SVC, "A3", "deployment/x", {}, to_iso(T0), [SVC], 1, "not-a-time")
+
+
+def test_memory_queries_use_largest_pod_not_service_sum():
+    """12/01 order: 롤아웃 중 파드 3개의 합(2189MiB)을 한 파드 값처럼 봐서 INC-002·003. 사용량과 limit 은 같은 방식이어야 한다."""
+    import yaml
+    from metric_agent import source
+    q = yaml.safe_load((Path(source.__file__).parent / "promql.yaml").read_text(encoding="utf-8"))
+    for name in ("mem_mib", "mem_limit_mib"):
+        assert q[name].startswith("max(sum by (pod) ("), name
+
+
 def test_recovering_ignores_small_wobble_far_below_threshold():
     """11/29 route: 장애(p99 900ms) 뒤 평소값 45→55ms 흔들림(10% 넘음)에 회복 판정이 꺼져 INC-009 가 열림."""
     after_fault = [900.0] * 5 + [45.0] * 15 + [55.0] * 10
@@ -205,6 +255,7 @@ async def test_mcp_tools_registered_without_dots(agent):
         r = await c.call_tool("start_verification", {
             "incident_id": "INC-20261109-001", "service": SVC, "action_id": "A3", "target": "deployment/x", "t0": to_iso(T0),
             "parameters": {"memory_limit": "2Gi -> 3Gi"}, "affected_services": [SVC], "level": 2,
+            "action_started_at": to_iso(T0 - timedelta(minutes=4)),
         })
         assert '"max_wait_s": 120' in r.content[0].text
 

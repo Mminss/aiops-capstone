@@ -15,7 +15,11 @@
 
 칸 읽는 법 (get_incident 의 칸은 이렇게 읽는다 — 다르게 해석하지 않는다):
 - actions[].executed 가 null → 실제 적용 안 됨(dry-run 까지). "실행됐다·적용됐다" 라고 쓰지 않고 "dry-run 까지, 실제 적용은 안 됨" 으로 쓴다.
-  executed.ok 가 true 일 때만 "적용됐다". executed.ok 가 false 면 "적용 실패".
+  executed.ok 가 true 일 때만 "적용됐다". executed.ok 가 false 면 "적용 실패". executed 가 {ok: null, reason} 이면 reason 때문에 실행하지 않은 것
+  (가정값 있음 · "RCA_KUBE_CONTEXT 없음 — 실제 실행 거부" = 어느 클러스터인지 지정되지 않아 거부) — 역시 "실제 적용 안 됨".
+- actions[].started_at = 실행 직전 시각, actions[].t0 = 검증 기준 시각. 둘이 다르면 그 조치는 파드가 바뀌는 조치라 롤아웃이 끝난 뒤(t0) 검증을 시작한 것 — 차이가 롤아웃 시간.
+  actions[].rollout: null = 롤아웃을 기다리지 않음(파드가 안 바뀌는 조치·dry-run) · {ok: true, waited_s} = 롤아웃 완료 뒤 검증 ·
+  ok false/null = 시간 안에 안 끝나거나 확인 못 함 → escalated "롤아웃 미완료" (검증 안 함, 자동 롤백 없음 — 적용은 된 상태라 사람이 확인).
 - actions[].dry_run.ok: true = dry-run 통과, false = dry-run 실패, null = 확인 못 함(클러스터·kubectl 없음, 경고로 통과).
 - pending_approval.kind: "recommendation" = 승인이 필요한 조치를 추천으로만 기록하고 기다리지 않고 다음 후보로 진행한 것 → "추천만 기록" 으로 쓴다.
   "waiting" = 실제로 승인을 기다리는 중. recommendation 을 "승인 대기" 라고 쓰지 않는다.
@@ -23,6 +27,10 @@
   block = 이 조치는 막힘(단계 불일치·dry-run 실패) · hold = 보류(영향 검토 자료 부족·기준 미달). checks[].result 의 pass 는 그 게이트 통과.
   reason 의 "(가정값)" 은 실제 값(replicas·cpu_limit·memory_limit)을 못 읽어 policy 가정값을 쓴 것.
 - status: verifying = 조치 뒤 검증 대기 · resolved = 검증 +1 로 해결 · escalated = 사람에게 넘김 · rolled_back = 악화(−1)로 롤백 · expired = 예측 뒤 증거 없이 만료.
+- status 가 escalated 이고 note 가 "dry-run 까지만 — …" 이면: 조치가 실제 적용되지 않은 채 검증 카드가 온 것. outcome(+1 포함)은 **참고값**이라
+  "해결됐다·효과가 있었다" 라고 쓰지 않는다 — "dry-run 까지라 검증 결과는 참고, 사람이 조치 확인 필요" 로 쓴다. 이때 actions[].reward 가 없고(점수표 갱신 없음)
+  evaluation 은 null(Knowledge 에 보내지 않음). closed_at 이 null 이면 아직 열린 채 닫기 전 확인(최근 구간이 정상인지)을 기다리는 것이다.
+- inherited_evidence: 직전 장애(previous_incident_id)의 카드에서 이어받은 증거 목록. 비어 있지 않으면 "앞 장애 증거를 이어받아 판정" 이라고 쓴다.
 
 $glossary
 

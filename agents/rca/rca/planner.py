@@ -23,6 +23,7 @@ CATALOG_PATH = ROOT / "rules" / "action_catalog.yaml"
 POLICY_PATH = ROOT / "rules" / "policy.yaml"
 DATA_DIR = ROOT / "data"
 LEVELS = range(5)                       # 0~4
+IMPACT_CHECK_DEFAULT = ("replicas", "cpu_ratio")    # 게이트 2 가 보는 값의 기본 (gate.IMPACT_CHECKS 와 같음 — gate 가 planner 를 import 하므로 여기 둔다)
 
 DEFAULT_POLICY = {"alpha": 0.3, "cooldown_s": 300, "approval": {"mode": "recommend", "wait_s": 600},
                   "verification_timeout_s": 180, "scoreboard_init": {"top": 1.0, "step": 0.2}}
@@ -86,6 +87,22 @@ class ActionCandidate:
     def parameters(self) -> dict:
         """start_verification 에 보낼 {이름: "<자리>"} 템플릿 (카탈로그 parameters). 없으면 {}."""
         return dict(self.spec.get("parameters") or {})
+
+    @property
+    def rollout_wait(self) -> bool:
+        """(12/01, #62) 실제 적용 뒤 `kubectl rollout status` 로 롤아웃 완료를 기다린 다음 검증을 시작하는 조치 — 카탈로그 rollout_wait. 없으면 False."""
+        return bool(self.spec.get("rollout_wait"))
+
+    @property
+    def impact_check(self) -> list[str]:
+        """(11/30) 게이트 2 영향 검토가 볼 값 — 카탈로그 impact_check, 없으면 IMPACT_CHECK_DEFAULT(replicas·cpu_ratio 둘 다).
+        모르는 이름이 있으면 ValueError (추측하지 않는다)."""
+        raw = self.spec.get("impact_check")
+        wanted = list(IMPACT_CHECK_DEFAULT) if raw is None else list(raw)
+        unknown = [k for k in wanted if k not in IMPACT_CHECK_DEFAULT]
+        if unknown:
+            raise ValueError(f"action_catalog.yaml actions.{self.action_id}.impact_check 모르는 값 {unknown} (가능: {list(IMPACT_CHECK_DEFAULT)})")
+        return wanted
 
     def view(self) -> dict:
         return {"action_id": self.action_id, "name": self.name, "score": self.score}
