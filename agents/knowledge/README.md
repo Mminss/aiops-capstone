@@ -256,9 +256,18 @@ PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.server
 요청마다 로그 한 줄을 남긴다 (통합 테스트 기록용). 받은·보낸 시각은 UTC, 앞머리 시각은 서버 시계다.
 
 ```
-[knowledge] search_cases 받음=2026-11-25T10:00:01.174Z 보냄=2026-11-25T10:00:01.177Z (3ms) ts-auth-service INC-20261125-001 msg_id=rca-req-1 → kn-… 사례 3건 INC-…,INC-…
+[knowledge] search_cases 받음=2026-11-25T10:00:01.174Z 보냄=2026-11-25T10:00:01.177Z (3ms) ts-auth-service INC-20261125-001 msg_id=rca-req-1 → kn-… structured 사례 3건 INC-…,INC-…
 [knowledge] store_evaluation 받음=… 보냄=… (2ms) ts-auth-service INC-20261125-001 msg_id=rca-req-2 → - 저장 KN-0012
 ```
+
+사례 앞의 `structured` · `hybrid`는 그 요청을 어느 검색으로 답했는지다. 하이브리드로 답하면 같은 요청을 정형 검색으로만 매긴 상위 3건을 뒤에 붙인다(#70, 응답에는 넣지 않음).
+`같음`(순서까지 같음) · `순서만 다름`(같은 3건) · `다름`(다른 사례가 들어옴) 중 하나다. 걸린 시간 `(…ms)`에는 이 비교 계산도 들어간다.
+
+```
+… → kn-… hybrid 사례 3건 INC-a,INC-b,INC-c | 정형 INC-a,INC-x,INC-b 다름
+```
+
+비교 집계: `grep "search_cases" <로그 파일> | grep -o "| 정형 .*" | awk '{print $NF}' | sort | uniq -c`
 
 거절은 WARNING `거절 <칸>: <이유>`로 남는다. 필수 인자 누락처럼 MCP 인자 검증에서 막힌 요청은 우리 코드까지 오지 않아 로그가 없다.
 뽑을 때: `grep "\[knowledge\] \(search_cases\|store_evaluation\)" <로그 파일>`
