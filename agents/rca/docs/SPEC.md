@@ -44,6 +44,8 @@ Level 0: `"incident_id": null, "level": 0, "attached": false, "note": "kept_as_s
 (`actions[0].executed.ok` true — 롤아웃 미완료 · `start_verification` 확인 불가 · 검증 응답 없음으로 열린 `escalated`)는 단계가 올라도 다시 돌리지 않는다 — 다시 돌면 A3가 한 번 더 자동 실행되고(한도가 또 1.5배,
 롤아웃 대기 600초면 게이트 4의 10분 반복 창에서도 빠질 수 있다) `actions`가 새 조치로 바뀌어 처음 값의 `rollback_command`가 사라진다. 카드는 붙고 닫기 타이머만 다시 건다,
 로그 `재실행 안 함 — 이미 적용된 조치 A3 있음, 사람 확인 필요`. dry-run까지만인 장애(적용 없음 — `executed` null·`ok` null)와 "실행 실패"(`ok` false)는 지금처럼 다시 돈다.
+**조치 기록은 덮어쓰지 않는다 (12/02, #68)**: 다시 돌아 `actions`가 새로 정해질 때 앞 바퀴의 `actions`는 버리지 않고 `action_history`에 `{…조치 그대로(rollback_command 포함), superseded_at}`으로 쌓는다
+(`get_incident.action_history`, 로그 `앞 조치 A3 를 action_history 에 보존 (누적 1개) — 다시 진단`). 이번 바퀴가 조치 없이 끝나도(승인 거절·후보 없음) 앞 기록은 남는다.
 
 ### report_verification(card: 봉투) — Metric이 부름, type = verification
 `context`에 `action_id, t0, outcome(+1/0/−1), decided_at_s, confidence, method, revised, before, after, side_effect`.
@@ -126,6 +128,23 @@ L1 `diagnosing`("원인 불명 — 추가 증거 대기" · "조치 가능 단�
 **RCA가 만드는 증거 EV-13 (11/29)**: Trace는 EV-13(장애 전파 경로)을 보내지 않는다. 수집이 끝난 뒤 EV-12들의 `data.caller`/`data.callee`를 보고 **같은 callee로 향하는 서로 다른 caller가 2개 이상**이면 RCA가 EV-13 하나를 만든다 —
 `source: "rca"`, `id: rca-ev13-<callee>`, detail `ts-route-service 로 향하는 2개 호출자(ts-gateway-service, ts-basic-service)에서 구간 지연 — 전파`, data `{callee, callers, derived_from: "EV-12"}`. caller/callee 없는 EV-12는 세지 않고, 같은 caller가 여러 번이면 하나로 본다.
 `evidence_refs`(store_evaluation)에 `{source: "rca", evidence_id: "rca-ev13-…"}`로 들어간다. `cause_rules.yaml downstream_dependency.supporting`은 `[EV-13, EV-01]` — EV-12 두 장(두 caller) + EV-10 + EV-01이면 0.8(min_to_act), EV-12 한 장이면 0.7.
+(12/02) RCA가 만드는 EV-13의 `data.basis`로 근거를 구분한다 — 위의 것은 `fan_in`. RCA가 만든 증거는 `get_incident.derived_evidence` `[{evidence_id, ev_code, basis, detail, data}]`에 보인다.
+
+**호출자가 하나뿐인 서비스의 network_delay (12/02, #67)**: 12/02 INC-20261201-002(auth)는 gateway→auth p95 1519ms(평소 183ms, 8.3배)·p99 248→2485ms로 증상이 분명했지만 caller가 gateway 하나라 EV-13이 없어 0.7에서 멈췄다.
+EV-13이 확인해 주는 것은 "한 caller만의 문제가 아니다"이므로, 자기 구간 EV-12의 서로 다른 caller가 **정확히 1곳**이면 그 caller의 **다른 하위 구간**(caller가 같고 callee가 다른 EV-12)이 느린지 세 곳에서 본다(`evidence.check_single_caller`):
+① 이미 모은 증거 ② `trace.get_evidence(service=<caller>)`를 같은 조회 구간으로 한 번 더(캐시는 `(trace, get_evidence, <caller>)`로 따로, 실패해도 `silent_agents`에 넣지 않는다) ③ 같은 구간에 RCA가 **다른 서비스**로 받은 Trace 카드(열린·닫힌 장애의 카드 + Level 0 보관함, `IncidentStore.trace_ev12_received`).
+③이 있는 이유 — **Trace가 실제로 주는 모양** (`agents/trace` 코드로 확인): 실환경(`tempo_live`, `trace_agent/live.py`)은 카드 `service`를 **callee**로 보내고(`service_scope: "callee"`, `live_state`가 `service == data.callee`를 강제) `get_evidence`의 service 필터도 그 열이라,
+②는 "<caller>로 들어오는 구간"만 돌려주고 caller의 하위 구간은 안 보인다(gateway는 들어오는 구간이 없어 늘 빈 응답). 데모 모드(`trace_agent/evidence.py`, README "service는 호출하는 쪽")는 `service = caller`라 ②가 본다. 양쪽을 다 주는 모드는 없다.
+실환경에서 gateway→route도 느리면 그 EV-12는 `service=route` 카드로 RCA에 와 있으므로 ③에서 잡힌다.
+- 다른 하위 구간 EV-12가 하나라도 있으면 **caller 자체가 느림** → 보강 없음(0.7). `single_caller_check.result: "caller_slow"`, reason `caller ts-gateway-service 자체가 느림 — ts-gateway-service → ts-route-service 도 EV-12 (ts-route-service 카드 tr-ev-… (Level 0 보관)), 보강 없음`.
+- ②가 None(확인 불가, 캐시도 없음)이면 보강 없음(0.7) — `result: "unavailable"`, 감점은 없다.
+- 둘 다 아니면 "caller의 다른 구간은 정상 — 지연이 이 구간에 한정"으로 EV-13 하나를 만든다 — 같은 `id: rca-ev13-<callee>`, `source: "rca"`, `data.basis: "single_caller"`, `data.callers: [<caller>]`, `data.checked: {trace_query: {status, ev12, ev12_as_caller}, received_cards}`,
+  detail `ts-auth-service 로 향하는 호출자 1곳(ts-gateway-service) — caller 의 다른 구간은 정상, 지연이 이 구간에 한정`. 코드가 같으니 `network_delay.supporting`의 EV-13 자리(+0.1)에 들어가고 EV-13이 이미 있으면 한 번만 센다 → auth 모양 0.6 + 0.1(EV-13) + 0.1(EV-01) = 0.8. `result: "isolated"`.
+- 장애 서비스가 caller인 하위 구간 EV-12가 있으면 확인 자체를 건너뛴다(`result: "skipped"`) — 아래 반증 대상이라서.
+결과는 `get_incident.single_caller_check` `{caller, result, reason, trace_query, received_cards, other_segments: [{caller, callee, from}]}`(확인하지 않았으면 null)와 로그 `단일 호출자 확인 (isolated): caller ts-gateway-service 의 다른 구간은 정상 — 지연이 ts-gateway-service → ts-auth-service 구간에 한정 (EV-13 자리 보강) · trace_query={…} 받은 Trace 카드 0장`에 — 어떤 근거로 0.8이 됐는지(또는 0.7에 머물렀는지) 여기서 본다.
+**반증 추가**: 장애 서비스가 caller인 하위 구간 EV-12(callee가 다른 서비스)가 있으면 `network_delay`에서 제외 — 이 서비스가 부르는 쪽이 느려 자기 구간이 느려진 것(전파)이라 들어오는 길의 네트워크 지연이 아니다. `cause_rules.yaml network_delay.refuting_ev12_segment: downstream`,
+이유 `하위 구간 EV-12 있음 (ts-auth-service → ts-auth-mysql) — 자기 구간 지연은 하위 지연의 전파 (downstream_dependency 쪽)`.
+오탐 확인(이슈 요청, `tests/test_pipeline.py`): 정상 구간(EV-12 없음) → 후보 아님 / gateway 자체가 느림(gateway→auth·gateway→route 모두 EV-12, 조회로 보든 받은 카드로 보든) → auth 0.7 / route 지연 중인데 auth 자기 구간 EV-12 없음 → auth 후보 아님(다른 서비스 카드가 새지 않음) / order 메모리 누수 → memory_leak 그대로(caller 쪽 조회 없음) / route 모양(caller 2곳) → 0.8 그대로(`fan_in`) / auth 모양 → 0.8(`single_caller`).
 
 **EV-12 구간 구분과 network_delay (11/29, #44 리뷰 합의)**: EV-12(구간 지연)는 `data.callee`로 둘로 나눠 본다 — callee가 장애 서비스 자신이면 **자기 구간**(이 서비스로 들어오는 길이 느림), 다른 서비스거나 callee가 없으면 **하위 구간**. Knowledge(#41)의 EV-12s/EV-12d와 같은 기준.
 `cause_rules.yaml`의 `ev12_segment: self | downstream`이 있는 원인은 그 구간의 EV-12·EV-13만 센다. `downstream_dependency`는 downstream(EV-12가 전부 자기 구간이면 제외, 이유 `EV-12 가 전부 자기 구간 (callee=…)`), 9번째 원인 **`network_delay`(네트워크 지연)**는 self —
@@ -185,6 +204,8 @@ recommend 모드에서 추천만 남았으면 `{kind: "recommendation", …(expi
 `gate_decisions[].approved_by`·`approved_at`(승인된 판정에만) · `actions[].gate`가 `require_approval`이면 사람이 승인해 실행된 조치.
 11/29 추가: `action_plan[]` 제외 항목(`excluded: true`)에 `kind` — `level`(카탈로그 levels에 현재 단계가 없음) · `unimplemented`(implemented_first 밖·상세 없음). 후보 항목(`score`)에는 없다.
 11/30 추가: `inherited_evidence`(직전 장애 카드에서 이어받은 증거 목록, 없으면 `[]`) · 실제 실행이 아닌 장애는 검증 카드 뒤에도 열린 `escalated`(note `dry-run 까지만 …`, `outcome`은 참고값, `actions[].reward` 없음, `evaluation` null, `closed_at`은 닫기 타이머가 채움).
+12/02 추가: `action_history`(파이프라인이 다시 돌아 `actions`가 바뀔 때 앞 조치들 `{…, superseded_at}`, 없으면 `[]` — #68) · `derived_evidence`(RCA가 EV-12를 모아 만든 EV-13 `[{evidence_id, ev_code, basis: fan_in|single_caller, detail, data}]`, 없으면 `[]`)
+· `single_caller_check`(자기 구간 호출자가 1곳일 때의 확인 `{caller, result: isolated|caller_slow|unavailable|skipped, reason, trace_query, received_cards, other_segments}`, 확인하지 않았으면 null — #67).
 `incident_id`의 번호는 `data/incident_seq.json`(`{day, seq}`)에 남겨 RCA를 다시 띄워도 그날 안에서 이어 간다 (11/30 — 재시작 뒤 001부터 다시 시작해 결과 파일이 덮어써지던 문제. 파일이 없거나 깨졌으면 001부터, 날짜가 바뀌면 001).
 11/17 추가 필드: `symptom`(진단 때 search_cases에 보낸 query 문장) · `outcome`(검증 카드 값) · `evaluation`(store_evaluation 응답, 확인 불가면 null)
 · `actions[].target`(dry-run에 채운 값. A3면 `{value, current_memory, assumed}`) · `actions[].parameters`(start_verification에 보낸 것).

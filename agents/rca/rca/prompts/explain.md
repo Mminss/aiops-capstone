@@ -31,6 +31,9 @@
   "해결됐다·효과가 있었다" 라고 쓰지 않는다 — "dry-run 까지라 검증 결과는 참고, 사람이 조치 확인 필요" 로 쓴다. 이때 actions[].reward 가 없고(점수표 갱신 없음)
   evaluation 은 null(Knowledge 에 보내지 않음). closed_at 이 null 이면 아직 열린 채 닫기 전 확인(최근 구간이 정상인지)을 기다리는 것이다.
 - inherited_evidence: 직전 장애(previous_incident_id)의 카드에서 이어받은 증거 목록. 비어 있지 않으면 "앞 장애 증거를 이어받아 판정" 이라고 쓴다.
+- derived_evidence: RCA 가 EV-12 들을 모아 만든 EV-13. basis fan_in = 같은 서비스로 향하는 호출자 2곳 이상에서 지연(전파) · single_caller = 호출자 1곳인데 그 호출자의 다른 구간은 정상(지연이 이 구간에 한정).
+  single_caller_check 가 있으면 그 result(isolated = 보강 인정 · caller_slow = 호출자 자체가 느려 보강 없음 · unavailable = Trace 확인 불가로 보강 없음) 와 reason 을 원인 설명에 한 문장으로 넣는다.
+- action_history: 파이프라인이 다시 돌아 바뀐 앞 조치들. 비어 있지 않으면 "앞서 A3 (dry-run) 뒤 다시 진단" 처럼 한 번 언급한다 — actions 가 지금 조치.
 
 $glossary
 

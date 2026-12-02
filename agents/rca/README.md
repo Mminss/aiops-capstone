@@ -81,6 +81,10 @@ outcome 0·−1이면 `escalated`(note "조치 효과 없음" / "악화 — 수�
 실제로 적용된 조치가 있는 열린 장애(롤아웃 미완료·`start_verification` 확인 불가·검증 응답 없음)는 단계가 올라도 파이프라인을 다시 돌리지 않는다 — 카드만 붙고 로그 "재실행 안 함 — 이미 적용된 조치 A3 있음, 사람 확인 필요" (12/01). dry-run 장애는 다시 돈다.
 파이프라인이 `escalated`로 끝난 장애(원인 불명 L2+·auto 후보 없음·실행 실패 등)는 **마지막 카드**에서 `policy.yaml escalated_close_s`(600초) 조용하면 닫힌다(note 유지) — 그 뒤 같은 서비스 카드는 새 INC
 (직전 장애가 `relink_s` 안에 닫혔으면 `previous_incident_id`로 연결하고, 앞 장애의 마지막 카드부터 `evidence_reuse_s` 안에 받은 카드의 증거를 이어받는다 → `get_incident.inherited_evidence`).
+파이프라인이 다시 돌아 조치가 새로 정해지면 앞 조치는 `get_incident.action_history`에 남는다(`rollback_command` 포함, 12/02 #68).
+Trace는 EV-13(전파)을 보내지 않으므로 RCA가 EV-12를 모아 만든다 → `get_incident.derived_evidence` (`basis` `fan_in` = 같은 callee로 호출자 2곳 이상 · `single_caller` = 호출자 1곳인데 그 caller의 다른 구간이 정상, 12/02 #67).
+호출자가 1곳이면 `trace.get_evidence(service=<caller>)`를 한 번 더 부르고 RCA가 다른 서비스로 받은 Trace 카드도 본다 — 결과는 `get_incident.single_caller_check`와 로그 `단일 호출자 확인 (isolated|caller_slow|unavailable|skipped): …`에.
+(실환경 Trace는 카드 `service`가 callee라 caller 쪽 조회만으론 caller의 하위 구간이 안 보인다 — SPEC 2절.) 장애 서비스가 caller인 하위 구간 EV-12가 있으면 `network_delay`는 반증된다.
 닫기 직전에는 최근 `escalated_recheck_window_s`(300초)를 한 번 더 본다 — `trace.get_evidence`에 증거가 있거나, `metric.get_series`의 최근 구간 중앙값(p99_ms·error_rate, 점 12개 이상)이 `metric.get_baseline`(장애 열린 시각 기준)의 평소 p50보다
 `policy.yaml escalated_recheck`의 배수(2.0)·최소 차이(100ms·0.01) 이상 높으면 "닫기 보류"로 두고 600초 뒤 다시 (12/01 #61·#62 리뷰 — burn rate 1h는 누적이라 회복 뒤에도 최대 1시간 높아 안 쓰고, 마지막 한 점·p95는 흔들려 중앙값끼리. baseline이 없거나 점이 부족하면 확인 불가 → Trace만으로),
 둘 다 확인 불가면 닫고, 열린 뒤 `escalated_max_open_s`(3600초)를 넘으면 확인 없이 닫는다 (11/30). 원인이 없는 채 열려 있는 장애는 `rediagnose_s`(120초)마다 다시 진단하고,

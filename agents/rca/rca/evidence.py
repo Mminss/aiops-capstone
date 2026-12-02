@@ -15,7 +15,21 @@ trace.get_evidence → metric.get_series → knowledge.search_cases. 실패(None
     evidence_reuse_s 안인 것의 증거도 넣는다 (11/30 — 전에는 "지금부터" 라 escalated_close_s 뒤 닫힌 앞 장애의 카드가 전부 범위 밖이었다).
     실제로 들어간 것은 incident.inherited_evidence [{source, evidence_id, ev_code, msg_id, from_incident}] 에 (get_incident 에 보임).
   · Trace 는 EV-13(장애 전파 경로)을 보내지 않으므로 수집이 끝난 뒤 EV-12 들의 data.caller/callee 를 보고, 같은 callee 로 향하는
-    서로 다른 caller 가 2개 이상이면 RCA 가 EV-13 하나를 만든다 (source "rca", id rca-ev13-<callee>). caller/callee 없는 EV-12 는 세지 않는다.
+    서로 다른 caller 가 2개 이상이면 RCA 가 EV-13 하나를 만든다 (source "rca", id rca-ev13-<callee>, data.basis "fan_in"). caller/callee 없는 EV-12 는 세지 않는다.
+(12/02 #67) 호출자가 하나뿐인 서비스(gateway → auth 처럼)는 EV-13 이 안 만들어져 network_delay 가 0.7 에서 멈췄다. EV-13 이 확인해 주는 것은
+    "한 caller 만의 문제가 아니다" 이므로, 자기 구간(callee = 장애 서비스) EV-12 의 서로 다른 caller 가 **정확히 1곳**이면 check_single_caller 가
+    그 caller 의 **다른 하위 구간**(caller 가 같고 callee 가 다른 EV-12)이 느린지 세 곳에서 본다 —
+      ① 이미 모은 증거(카드·Trace 응답·이어받은 것) ② trace.get_evidence(service=<caller>, 같은 조회 구간) 한 번 더
+      ③ 같은 구간에 RCA 가 **다른 서비스**로 받은 Trace 카드(IncidentStore.trace_ev12_received — 열린·닫힌 장애의 카드 + Level 0 보관함).
+    ③ 이 있는 이유: 실환경 Trace(tempo_live, agents/trace/trace_agent/live.py) 는 카드 service 를 **callee** 로 보내고 get_evidence 의 service 필터도
+    그 열이라, ② 는 "<caller> 로 들어오는 구간" 만 돌려주고 caller 의 하위 구간은 안 보인다 (데모 모드 trace_agent/evidence.py 는 service = caller 라 ② 가 본다).
+    gateway → route 도 느리면 그 EV-12 는 service=route 카드로 RCA 에 와 있으니 ③ 에서 잡힌다.
+    · 다른 하위 구간 EV-12 가 하나라도 있으면 "caller 자체가 느림" → 보강 없음 (result caller_slow, 이유에 구간)
+    · ② 가 None(확인 불가, 캐시도 없음)이면 보강 없음 (result unavailable) — silent 로 세지 않는다 (0.7 유지, −0.1 아님)
+    · 둘 다 아니면 "caller 의 다른 구간은 정상 — 지연이 이 구간에 한정" 으로 EV-13 하나 (같은 id rca-ev13-<callee>, data.basis "single_caller",
+      data.checked 에 ②·③ 결과) → cause_rules supporting 의 EV-13 자리(+0.1). 코드가 같으니 EV-13 이 이미 있으면 자동으로 한 번만 센다.
+    · 장애 서비스가 caller 인 하위 구간 EV-12 가 있으면(cause.py 가 network_delay 를 반증) 확인 자체를 건너뛴다 (result skipped).
+    결과는 incident.single_caller_check, 만든 EV-13 은 incident.derived_evidence 에 — 둘 다 get_incident 에 보인다. 로그 "단일 호출자 확인: …".
 (11/30 · 12/01 #61) recent_signals(incident, window_s, now, metrics): escalated 닫기 직전 확인 재료 — 캐시 없이 지금 값만. 판단은 pipeline.still_abnormal.
     · metric.get_series(service, metrics, [now−window_s, now)) 의 지표별 null 아닌 점들의 **중앙값**과 점 개수 → recent {metric: {median, n}}
     · metric.get_baseline(service, at=장애 opened_at) 의 지표별 평소 **p50** → baseline {metric: p50 | None}
@@ -36,6 +50,8 @@ from rca.planner import load_policy
 WINDOW_BEFORE = timedelta(minutes=20)    # 조회 구간: 장애 열린 시각 20분 전 ~ 지금
 DERIVED_SOURCE = "rca"                   # RCA 가 다른 증거를 모아 만든 증거의 source
 EV13_MIN_CALLERS = 2                     # 같은 callee 로 향하는 서로 다른 caller 가 이만큼 이상이면 EV-13(전파)
+BASIS_FAN_IN = "fan_in"                  # RCA 가 만든 EV-13 의 근거: 호출자 2곳 이상에서 같은 callee 로 지연 (derive_ev13)
+BASIS_SINGLE_CALLER = "single_caller"    # (12/02 #67) 호출자 1곳인데 그 caller 의 다른 구간은 정상 — 지연이 이 구간에 한정 (check_single_caller)
 SERIES_METRICS = ["cpu_cores", "mem_mib"]
 SERIES_STEP_S = 5
 # log.get_k8s_reasons 응답 context.reasons[].reason → 증거 코드 (Log 에이전트 K8S_EV_CODES와 같게). 여기 없는 reason은 세지 않는다
@@ -81,20 +97,25 @@ class EvidenceSet:
         return [i for i in self.items if i.ev_code == code]
 
 
-async def _ask(es: EvidenceSet, inc: Incident, agent: str, tool: str, now: datetime, reuse_s: float | None, **args):
-    """도구 호출 → Response. 성공하면 incident.evidence_cache 에 (지금, 원본 응답)을 남긴다.
-    None(확인 불가)이면 그 도구의 캐시가 reuse_s 안이면 그 응답을 대신 쓰고(silent 아님), 없거나 오래됐으면 silent_agents 에 이름을 남긴다."""
+async def _ask(es: EvidenceSet, inc: Incident, agent: str, tool: str, now: datetime, reuse_s: float | None,
+               key: tuple | None = None, silent: bool = True, **args):
+    """도구 호출 → Response. 성공하면 incident.evidence_cache[key] 에 (지금, 원본 응답)을 남긴다 (key 기본 (agent, tool)).
+    None(확인 불가)이면 그 캐시가 reuse_s 안이면 그 응답을 대신 쓰고(silent 아님), 없거나 오래됐으면 silent 면 silent_agents 에 이름을 남긴다.
+    silent=False 는 보조 조회(단일 호출자 확인의 trace.get_evidence(service=<caller>)) — 실패해도 신뢰도 감점 없이 "보강 없음" 으로만."""
+    key = key or (agent, tool)
     raw = await clients.acall(agent, tool, **args)
     if raw is not None:
-        inc.evidence_cache[(agent, tool)] = {"at": now, "response": raw}
+        inc.evidence_cache[key] = {"at": now, "response": raw}
         return parse_response(raw)
-    cached = inc.evidence_cache.get((agent, tool))
+    cached = inc.evidence_cache.get(key)
     if cached is not None and reuse_s is not None:
         age = (now - cached["at"]).total_seconds()
         if 0 <= age <= reuse_s:
-            say(f"{inc.incident_id} {agent}.{tool} 확인 불가 — 직전 응답({age:.0f}초 전) 사용")
+            label = f"{agent}.{tool}" if key == (agent, tool) else f"{agent}.{tool}(service={key[-1]})"
+            say(f"{inc.incident_id} {label} 확인 불가 — 직전 응답({age:.0f}초 전) 사용")
             return parse_response(cached["response"])
-    es.silent(agent)
+    if silent:
+        es.silent(agent)
     return None
 
 
@@ -174,10 +195,84 @@ def derive_ev13(es: EvidenceSet) -> list[Item]:
         before = len(es.items)
         es.add(DERIVED_SOURCE, ev_id, "EV-13",
                f"{callee} 로 향하는 {len(names)}개 호출자({', '.join(names)})에서 구간 지연 — 전파",
-               {"callee": callee, "callers": list(names), "derived_from": "EV-12"})
+               {"callee": callee, "callers": list(names), "derived_from": "EV-12", "basis": BASIS_FAN_IN})
         if len(es.items) > before:
             made.append(es.items[-1])
     return made
+
+
+def _ev12_edge(data: dict) -> tuple[str, str] | None:
+    """EV-12 data 의 (caller, callee) — 둘 다 문자열일 때만."""
+    caller, callee = data.get("caller"), data.get("callee")
+    return (caller, callee) if isinstance(caller, str) and isinstance(callee, str) else None
+
+
+def _other_segments(caller: str, service: str, rows) -> list[dict]:
+    """rows [{data, from}] 중 caller 가 같고 callee 가 장애 서비스가 아닌 EV-12 → [{caller, callee, from}] (caller 의 다른 하위 구간)."""
+    out = []
+    for r in rows:
+        edge = _ev12_edge(r["data"])
+        if edge and edge[0] == caller and edge[1] != service:
+            out.append({"caller": edge[0], "callee": edge[1], "from": r["from"]})
+    return out
+
+
+async def check_single_caller(es: EvidenceSet, incident: Incident, now: datetime, reuse_s: float | None, window: dict) -> dict | None:
+    """(12/02 #67) 자기 구간 EV-12 의 서로 다른 caller 가 정확히 1곳이면 그 caller 의 다른 하위 구간이 느린지 보고, 정상이면 EV-13(basis single_caller) 을 es 에 넣는다.
+    돌려주는 값(incident.single_caller_check 에 남는다): {caller, result, reason, trace_query, received_cards, other_segments}
+    또는 None(해당 없음 — 자기 구간 EV-12 가 없거나 caller 2곳 이상, 또는 그 callee 의 EV-13 이 이미 있음).
+    result: isolated(EV-13 만듦) · caller_slow(다른 구간도 느림, 보강 없음) · unavailable(보조 조회 확인 불가, 보강 없음)
+            · skipped(장애 서비스가 caller 인 하위 구간 EV-12 가 있어 network_delay 가 반증됨 — 조회 안 함). 모양은 모듈 머리 주석 (12/02 #67)."""
+    svc = incident.service
+    edges = [(i, e) for i in es.by_code("EV-12") if (e := _ev12_edge(i.data))]
+    callers = sorted({e[0] for _, e in edges if e[1] == svc})
+    if len(callers) != 1:
+        return None
+    caller = callers[0]
+    if any(i.data.get("callee") == svc for i in es.by_code("EV-13")):      # 이미 EV-13 이 있으면 한 번만 센다 — 확인 안 함
+        return None
+    rec = {"caller": caller, "result": None, "reason": None, "trace_query": None, "received_cards": 0, "other_segments": []}
+    down = [e for _, e in edges if e[0] == svc]
+    if down:
+        rec.update(result="skipped", reason=f"하위 구간 EV-12 있음 ({svc} → {down[0][1]}) — network_delay 반증 대상, 조회 안 함")
+        return rec
+    rows = [{"data": i.data, "from": f"증거 {i.source} {i.id}"} for i in es.by_code("EV-12")]              # ① 이미 모은 증거
+    res = await _ask(es, incident, "trace", "get_evidence", now, reuse_s, key=("trace", "get_evidence", caller), silent=False,
+                     service=caller, incident_id=incident.incident_id, **window)                             # ② caller 쪽 조회
+    if res is not None:
+        q = [ev for ev in res.evidence if ev.ev_code == "EV-12"]
+        as_caller = [ev for ev in q if (e := _ev12_edge(evidence_data(ev))) and e[0] == caller]
+        rec["trace_query"] = {"status": "ok", "ev12": len(q), "ev12_as_caller": len(as_caller)}
+        rows += [{"data": evidence_data(ev), "from": f"trace.get_evidence(service={caller}) {ev.id}"} for ev in q]
+    else:
+        rec["trace_query"] = {"status": "unavailable"}
+    if incident.store is not None:                                                                            # ③ 다른 서비스로 온 Trace 카드
+        received = incident.store.trace_ev12_received(incident.opened_at - WINDOW_BEFORE, exclude=incident)
+        rec["received_cards"] = len(received)
+        for r in received:
+            where = f" ({r['incident_id']})" if r["incident_id"] else " (Level 0 보관)"
+            rows.append({"data": r["evidence"].data, "from": f"{r['service']} 카드 {r['evidence'].id}{where}"})
+    rec["other_segments"] = _other_segments(caller, svc, rows)
+    if rec["other_segments"]:
+        seg = rec["other_segments"][0]
+        rec.update(result="caller_slow",
+                   reason=f"caller {caller} 자체가 느림 — {seg['caller']} → {seg['callee']} 도 EV-12 ({seg['from']}), 보강 없음")
+        return rec
+    if res is None:
+        rec.update(result="unavailable", reason=f"trace.get_evidence(service={caller}) 확인 불가 — caller 의 다른 구간을 못 봐 보강 없음 (0.7 유지)")
+        return rec
+    rec.update(result="isolated", reason=f"caller {caller} 의 다른 구간은 정상 — 지연이 {caller} → {svc} 구간에 한정 (EV-13 자리 보강)")
+    es.add(DERIVED_SOURCE, f"rca-ev13-{svc}", "EV-13",
+           f"{svc} 로 향하는 호출자 1곳({caller}) — caller 의 다른 구간은 정상, 지연이 이 구간에 한정",
+           {"callee": svc, "callers": [caller], "derived_from": "EV-12", "basis": BASIS_SINGLE_CALLER,
+            "checked": {"trace_query": rec["trace_query"], "received_cards": rec["received_cards"]}})
+    return rec
+
+
+def derived_view(es: EvidenceSet) -> list[dict]:
+    """RCA 가 만든 증거(source rca) → incident.derived_evidence [{evidence_id, ev_code, basis, detail, data}] (get_incident 에 보임)."""
+    return [{"evidence_id": i.id, "ev_code": i.ev_code, "basis": i.data.get("basis"), "detail": i.detail, "data": i.data}
+            for i in es.items if i.source == DERIVED_SOURCE]
 
 
 async def collect(incident: Incident, now=None, reuse_s: float | None = None) -> EvidenceSet:
@@ -218,6 +313,14 @@ async def collect(incident: Incident, now=None, reuse_s: float | None = None) ->
 
     for item in derive_ev13(es):              # 수집이 끝난 뒤 — 카드·Trace 응답의 EV-12 를 모두 본 다음
         say(f"{incident.incident_id} EV-13 생성: {item.detail}")
+    check = await check_single_caller(es, incident, now, reuse_s, window)       # (12/02 #67) 호출자 1곳이면 그 caller 의 다른 구간을 본다
+    incident.single_caller_check = check
+    if check is not None:
+        extra = "" if check["result"] == "skipped" else f" · trace_query={check['trace_query']} 받은 Trace 카드 {check['received_cards']}장"
+        say(f"{incident.incident_id} 단일 호출자 확인 ({check['result']}): {check['reason']}{extra}")
+        if check["result"] == "isolated":
+            say(f"{incident.incident_id} EV-13 생성 (single_caller): {es.by_code('EV-13')[-1].detail}")
+    incident.derived_evidence = derived_view(es)
     return es
 
 

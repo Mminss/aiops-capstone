@@ -1092,3 +1092,50 @@ A3 를 실제로 적용했는데 rollout status 가 실패해 escalated "롤아�
 ### 결과
 - `pytest` 3번 연속 **357 passed** (353 → +4). push 안 함.
 - 팀장 확인: "검증 응답 없음" 을 적용된 조치가 있을 때만 열어 두는 것은 리뷰의 "타임아웃도 같다" 를 맞추기 위한 판단 — 전에는 닫혀서 재실행 금지가 걸릴 자리가 없었다. SPEC 2절에 적음.
+
+## 2026-12-02 (수) — #67 호출자가 하나뿐인 서비스의 network_delay · #68 조치 기록 누적 (브랜치 rca/fix-integ-1201, a13a5f0 위, rebase 없음)
+
+### 시킨 것 (agents/rca 안만, agents/trace 는 읽기만)
+- A (#68 보완) 재실행 방지(a13a5f0)에 더해, `pipeline.run` 이 다시 돌아 `inc.actions` 가 새로 정해질 때 앞 actions 를 버리지 말고 `action_history` 에 보존 → `get_incident` (rollback_command 포함). 테스트 1개.
+- B (#67) 12/02 INC-20261201-002(auth): gateway → auth p95 1519ms(평소 183ms, 8.3배)·p99 248→2485ms 인데 caller 가 gateway 하나라 EV-13 이 없어 0.7 에서 멈춤.
+  자기 구간 EV-12 의 caller 가 정확히 1곳이면 `trace.get_evidence(service=<caller>)` 를 한 번 더 조회해 그 caller 의 다른 구간에 EV-12 가 없으면 EV-13 자리의 보강(+0.1)으로 인정.
+  조회 실패·caller 의 다른 구간도 느림 → 보강 없음 + 이유. 반증 추가(장애 서비스가 caller 인 하위 구간 EV-12). Trace 가 실제로 주는 모양은 trace 코드로 확인. 오탐 확인 테스트 6가지.
+
+### Trace 가 실제로 주는 모양 (agents/trace 코드로 확인 — 설계를 바꾼 사실)
+| | 카드 `service` | `get_evidence(service=X)` 가 주는 것 | 어디 |
+|---|---|---|---|
+| 실환경 `tempo_live` (11/25 통합부터, 12/01 도 이것) | **callee** (`service_scope: "callee"`, `live_state.save_latency_observations` 가 `service == data.callee` 강제) | **callee == X** 인 EV-12 만 (`store.get_evidence` SQL `service = ?`, 저장 때 service 열 = callee) | `trace_agent/live.py` 221, `live_state.py` 63·90, `store.py` 137 |
+| 데모 `synthetic_replay` | caller (`_build_confirmed` `service=stats.caller`, README "service는 호출하는 쪽") | caller == X 인 EV-12 | `trace_agent/evidence.py` 101, `README.md` 83 |
+양쪽을 다 주는 모드는 없다. 응답 context 엔 `data_mode` 만 있고 service 의 기준(scope)은 안 온다.
+→ 팀장이 제안한 "`trace.get_evidence(service=<caller>)` 로 caller 의 다른 구간을 본다" 는 실환경에선 **gateway 로 들어오는 구간**(없음 — gateway 는 입구)만 돌려줘 늘 빈 응답이다. 그대로 구현하면 실환경에서 "조회만 성공하면 항상 +0.1" 이 돼
+이슈가 요청한 오탐 확인("gateway 자체가 느림 → auth 는 0.7")이 실환경 모양으로는 통과하지 못한다. 그래서 조회에 더해 **RCA 가 다른 서비스로 받은 Trace 카드**를 같은 질문에 쓴다 — 실환경에선 gateway → route 가 느리면 그 EV-12 가 `service=route` 카드로 RCA 에 와 있다 (Level 0 보관 또는 route 장애의 카드).
+
+### 고친 방법
+| | 어디 | 내용 |
+|---|---|---|
+| A | `pipeline.run` | 시작 때 `inc.actions` 가 있으면 `inc.action_history.extend({**a, "superseded_at": iso(now)})` 뒤 비움. 로그 `앞 조치 A3 를 action_history 에 보존 (누적 1개) — 다시 진단`. `Incident.action_history` + `view()`. 이번 바퀴가 조치 없이 끝나도(승인 거절·후보 없음) 앞 기록은 남는다 |
+| B1 | `evidence.check_single_caller` | 자기 구간 EV-12 의 서로 다른 caller 가 1곳(C)이고 그 callee 의 EV-13 이 아직 없을 때. C 의 **다른 하위 구간**(caller == C, callee ≠ 장애 서비스) EV-12 를 ① 이미 모은 증거 ② `trace.get_evidence(service=C, 같은 구간)` ③ `incident.store.trace_ev12_received(opened_at−20분, exclude=자기)` 에서 찾는다. 하나라도 있으면 `caller_slow`(보강 없음, 이유에 구간과 출처), ② 가 None(캐시도 없음)이면 `unavailable`(보강 없음, **silent 아님** — 0.7 유지), 둘 다 아니면 `isolated` → EV-13 추가. 장애 서비스가 caller 인 하위 구간 EV-12 가 있으면 `skipped`(조회 안 함 — 아래 반증 대상) |
+| B2 | 표현 (derive_ev13 과 일관) | 새 코드가 아니라 **같은 EV-13** — 규칙 supporting 의 EV-13 자리이고 "한 번만 센다" 가 코드 집합으로 자동. 같은 `id rca-ev13-<callee>`(callee 당 하나 — 1곳/2곳 이상은 배타), `source rca`, `derived_from EV-12`. 근거는 `data.basis` 로 구분: 기존 fan_in(호출자 2곳 이상) · 새 single_caller(+ `data.checked {trace_query, received_cards}`). detail `ts-auth-service 로 향하는 호출자 1곳(ts-gateway-service) — caller 의 다른 구간은 정상, 지연이 이 구간에 한정` |
+| B3 | get_incident · 로그 | `derived_evidence [{evidence_id, ev_code, basis, detail, data}]`(RCA 가 만든 EV-13 전부) · `single_caller_check {caller, result, reason, trace_query {status, ev12, ev12_as_caller}, received_cards, other_segments [{caller, callee, from}]}`. 로그 `단일 호출자 확인 (isolated): caller ts-gateway-service 의 다른 구간은 정상 — … · trace_query={…} 받은 Trace 카드 0장` + `EV-13 생성 (single_caller): …`. `evidence_refs` 에 `rca-ev13-…` 그대로 |
+| B4 | 캐시·감점 | ② 의 캐시 키는 `(trace, get_evidence, <caller>)` — 자기 서비스 조회 캐시와 섞이지 않음 (`_ask(key=, silent=False)`). 재진단에서 실패하면 직전 응답 사용 로그 `trace.get_evidence(service=ts-gateway-service) 확인 불가 — 직전 응답(100초 전) 사용` |
+| B5 | 반증 | `cause_rules.yaml network_delay.refuting_ev12_segment: downstream` + `cause._extra_reject` 일반 처리. 이유 `하위 구간 EV-12 있음 (ts-auth-service → ts-auth-mysql) — 자기 구간 지연은 하위 지연의 전파 (downstream_dependency 쪽)` |
+| B6 | `IncidentStore.trace_ev12_received(since, exclude)` | 다른 장애의 카드(`card_received` ≥ since) + Level 0 보관함의 Trace 카드에서 EV-12 → `[{service, incident_id|None, received_at, evidence}]`. `Incident.store` 역참조는 `attach_or_open` 이 건다 (`previous` 와 같은 방식, view 엔 없음) |
+| 문서 | SPEC 2절(다시 돌리기·EV-13·단일 호출자·get_incident 필드) · README · CLAUDE.md · cause.py/evidence.py/incidents.py/pipeline.py 머리 · prompts explain/report(derived_evidence·single_caller_check·action_history 한 줄씩) |
+
+### 오탐 확인 (이슈 요청, `tests/test_pipeline.py` 파이프라인 끝까지)
+| 모양 | 결과 |
+|---|---|
+| 정상 구간 (EV-12 없음) | network_delay 후보 아님(`필수 EV-12 없음`), caller 쪽 조회 없음 |
+| gateway 자체가 느림 (gateway→auth · gateway→route 모두 EV-12) — 데모 모드처럼 조회가 주든, 실환경처럼 route 카드로 와 있든 | auth **0.7** `신뢰도 부족`, `caller_slow`, EV-13 없음 |
+| route 지연 중인데 auth 자기 구간 EV-12 없음 | auth 후보 아님, route 카드가 auth 증거로 새지 않음 |
+| order 메모리 누수 | memory_leak 0.95 그대로, caller 쪽 조회 없음 |
+| 기존 route 모양 (caller 2곳) | 0.8 그대로, `fan_in`, caller 쪽 조회 없음 |
+| auth 모양 (이슈 수치) | **0.8** `single_caller`, escalated "원인 network_delay — 자동 조치 없음" |
+| auth 자기 구간 + auth → auth-mysql | network_delay 반증, `skipped` |
+
+### 결과
+- `pytest` 3번 연속 **376 passed** (357 → +19: cause 2 · evidence 8 · pipeline 9). 기존 테스트 변경은 fan_in EV-13 data 에 `basis` 가 붙은 것 1곳. push 안 함.
+
+### 남은 것 (팀장 확인)
+- ③(RCA 가 받은 카드)은 Trace 가 **보낸** 카드만 본다 — 지연 시작 때 한 번(`should_report`) 이라 20분 전에 시작해 카드가 안 오는 구간은 못 본다. Trace 조회가 caller 기준도 받게 되면(`get_evidence(caller=…)` 같은 인자) ② 만으로 충분해지고 ③ 은 보조가 된다 — Trace 쪽 제안 여지.
+- 실환경에서 ② 는 늘 빈 응답(gateway 는 들어오는 구간이 없음)이라 `isolated` 의 실질 근거는 ①·③ 이다 — `single_caller_check.trace_query.ev12_as_caller` 가 0 인 채 0.8 이 되는 것이 그 모양. SPEC 2절에 적음.

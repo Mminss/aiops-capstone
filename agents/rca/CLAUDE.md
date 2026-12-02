@@ -13,6 +13,8 @@ RCA가 보낸 요청이 응답을 받는지만 확인한다. 규격은 `docs/SPE
 rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 공용, from common.envelope import ...)
   incidents.py   장애 묶기, incident_id 발급(INC-YYYYMMDD-NNN — 마지막 번호를 data/incident_seq.json 에 남겨 재시작 뒤 이어 감, 없거나 깨지면 001), 상태, msg_id 중복 제거,
                  last_card_at, previous_incident_id(직전 장애가 relink_s 안에 닫힘), inherited_evidence(앞 장애 카드에서 이어받은 증거), close_held_at(닫기 보류 시각)
+                 action_history(12/02 #68 — pipeline.run 이 다시 돌 때 앞 actions 를 {…, superseded_at} 으로 쌓음, rollback_command 포함) · derived_evidence(RCA 가 만든 EV-13, basis fan_in|single_caller)
+                 · single_caller_check(12/02 #67 확인 결과) · store(IncidentStore 역참조, view 엔 없음) · IncidentStore.trace_ev12_received(since, exclude) = 다른 서비스로 받은 Trace 카드의 EV-12 (장애 카드 + Level 0 보관)
   level.py       품질 단계 판정기 (이미 있음, 수정하지 말 것 — 호출만)
   logline.py     say(msg): "<UTC ms Z> [rca] msg" 를 stdout + 파일(RCA_LOG_FILE, 기본 data/rca.log) 에. 통합 날 로그는 이 파일에서 뽑는다
   server.py      RCA MCP 서버 :8105  도구 4개: report_evidence, report_verification, get_incident, approve_action
@@ -30,7 +32,10 @@ rca/                (봉투 모델은 레포 루트 common/envelope.py — 팀 �
   adapters.py    다른 에이전트 응답 읽기 (extra="ignore"). evidence_data()로 data/case/Log 최상위 키 통일
   evidence.py    증거 모으기: 카드 evidence + 도구 6개 (get_burn_rate → log.get_evidence → log.get_k8s_reasons → trace → get_series → search_cases)
                  직전 장애 카드는 앞 장애 마지막 카드부터 evidence_reuse_s 안인 것을 이어받아 incident.inherited_evidence 에 · recent_signals(escalated 닫기 전 확인 재료 — get_series 중앙값·점 수, get_baseline p50, trace 코드)
-  cause.py       원인 규칙 필터 — rules/cause_rules.yaml 만 읽는다
+                 derive_ev13(같은 callee 로 caller 2곳 이상 → EV-13 basis fan_in) · check_single_caller(12/02 #67 — 자기 구간 caller 가 1곳이면 ① 모은 증거 ② trace.get_evidence(service=<caller>) 한 번 더(캐시 키 따로, 실패해도 silent 아님)
+                 ③ incident.store.trace_ev12_received 로 그 caller 의 다른 하위 구간 EV-12 를 찾고, 없으면 EV-13 basis single_caller(같은 id rca-ev13-<callee>) · 있으면 caller_slow · ② None 이면 unavailable · 장애 서비스가 caller 인 하위 구간 있으면 skipped)
+                 ③ 이 있는 이유: 실환경 Trace(tempo_live) 는 카드 service = callee, get_evidence 필터도 callee 라 ② 는 caller 의 하위 구간을 못 본다 (agents/trace 는 읽기만)
+  cause.py       원인 규칙 필터 — rules/cause_rules.yaml 만 읽는다. refuting_ev12_segment(12/02 #67 — network_delay 는 downstream: 장애 서비스가 caller 인 하위 구간 EV-12 가 있으면 제외, 자기 구간 지연은 하위 지연의 전파)
   planner.py     조치 후보 순서 — 점수표(원인 9 × 단계 5) data/scoreboard.json, 카탈로그 levels·implemented_first 로 제외
   gate.py        안전 게이트 5단계 (단계 → 영향 대체 규칙 → dry-run → 반복 제한 → 정책). data/gate_decisions.jsonl
                  게이트 2 가 보는 값은 조치별 카탈로그 impact_check (기본 replicas·cpu_ratio, A3 는 [replicas] — reason "cpu_ratio 조건 제외", 안 보는 값은 None 이어도 보류 안 함)

@@ -96,6 +96,12 @@ LLM 자리 (rca/llm.py, 11/24): 규칙이 결정하고 LLM 은 보조만. ① ca
     경로는 셋 — 롤아웃 미완료(_act) · start_verification 확인 불가(_act) · 검증 응답 없음(_verification_timeout, 적용됐을 때만 열어 둠). 다시 돌면 A3 가
     한 번 더 자동 실행되고(한도 또 1.5배 — 롤아웃 대기 600초면 게이트 4 의 10분 창에서도 빠질 수 있다) inc.actions 가 바뀌어 처음 rollback_command 가 사라진다.
     "실행 실패"(executed.ok False)·dry-run 까지(executed None / ok None)는 적용된 것이 없으니 지금처럼 다시 돈다.
+(12/02 #68)
+  · run 이 다시 돌아 actions 를 새로 정할 때 앞 바퀴의 actions 는 incident.action_history 에 {**action, superseded_at} 으로 쌓는다 (rollback_command 포함) —
+    get_incident.action_history. 재실행 방지(위)는 적용된 조치가 있을 때만이고, dry-run 뒤 다시 도는 경우 앞 기록이 사라지지 않게.
+(12/02 #67) 증거: 자기 구간 EV-12 의 호출자가 1곳이면 evidence.check_single_caller 가 trace.get_evidence(service=<caller>) 와 RCA 가 다른 서비스로 받은 Trace 카드로
+    그 caller 의 다른 구간이 정상인지 보고, 정상이면 EV-13(basis single_caller) 을 넣어 network_delay 가 0.8 에 닿는다 (incident.single_caller_check · derived_evidence).
+    장애 서비스가 caller 인 하위 구간 EV-12 가 있으면 cause.py 가 network_delay 를 반증한다 (cause_rules refuting_ev12_segment).
 """
 import asyncio
 import os
@@ -577,6 +583,9 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     inc.last_run_at = now
     inc.pending_approval, inc.approval_ctx = None, None
     inc.status, inc.note = "diagnosing", None
+    if inc.actions:                            # (12/02 #68) 앞 바퀴의 조치 기록은 버리지 않고 쌓는다 — rollback_command 가 get_incident 에 남아야 사람이 되돌릴 수 있다
+        inc.action_history.extend({**a, "superseded_at": iso(now)} for a in inc.actions)
+        say(f"{inc.incident_id} 앞 조치 {', '.join(a['action_id'] for a in inc.actions)} 를 action_history 에 보존 (누적 {len(inc.action_history)}개) — 다시 진단")
     inc.actions, inc.action_plan, inc.gate_decisions = [], [], []
     inc.llm = None
     _cancel_timer(inc, "llm_task")             # 앞 실행의 설명이 아직 도는 중이면 — 이번 실행 결과에 맞는 설명으로 다시 (덮는다)

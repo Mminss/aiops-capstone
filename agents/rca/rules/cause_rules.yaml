@@ -65,8 +65,11 @@ causes:
     ko: 네트워크 지연                 # 11/29 추가 (9번째, #44 리뷰 합의). 이 서비스로 들어오는 구간이 느린데 자원 증거가 없음 — route 에 건 NetworkChaos delay
     ev12_segment: self                # EV-12·EV-13 은 자기 구간(callee = 장애 서비스)만 센다
     required: [EV-12]                 # 자기 구간 지연. EV-10(타임아웃 로그)은 필수가 아님 — 지연이 타임아웃까지 안 가고, 가도 호출하는 쪽 로그에 남는다 (#46)
-    supporting: [EV-13, EV-01]        # 서로 다른 호출자 2곳 이상에서 같은 지연(RCA 가 만드는 EV-13) + p99 급증 → 0.6 + 0.1 + 0.1 = 0.8
+    supporting: [EV-13, EV-01]        # 서로 다른 호출자 2곳 이상에서 같은 지연(RCA 가 만드는 EV-13, basis fan_in) + p99 급증 → 0.6 + 0.1 + 0.1 = 0.8
+                                      # 12/02 #67: 호출자가 1곳이면(gateway → auth) RCA 가 그 caller 의 다른 구간이 정상인지 확인해 같은 EV-13 자리(basis single_caller)로 +0.1 — evidence.check_single_caller.
+                                      #            caller 의 다른 구간도 느리면(caller 자체가 느림)·확인 불가면 보강 없음 0.7. 코드가 같으니 EV-13 은 한 번만 센다
     refuting: [EV-04, EV-05]          # CPU 포화면 resource_shortage, 메모리 우상향이면 memory_leak 쪽 (느려진 서비스의 자기 구간 지연과 동점이 되지 않게)
+    refuting_ev12_segment: downstream # 12/02 #67: 장애 서비스가 caller 인 하위 구간 EV-12 가 있으면 제외 — 이 서비스가 부르는 쪽이 느려 자기 구간이 느려진 것(전파)이라 들어오는 길의 네트워크 지연이 아님 (cause.py _extra_reject)
     refuting_notes: ["소거법이다 — 호출 쪽 시간과 서버 쪽 시간의 차이를 Trace 가 주면 더 확실 (2차)"]
     main_actions: []                  # 자동 조치 없음 → 원인만 적고 사람에게 (escalated)
 
@@ -117,7 +120,8 @@ ev_codes:
   EV-10: {ko: 타임아웃·연결 실패 로그 급증, from: [log]}
   EV-11: {ko: 설정·기동 실패 로그, from: [log]}
   EV-12: {ko: 구간 지연 급증, from: [trace]}
-  EV-13: {ko: 장애 전파 경로, from: [trace, rca]}   # rca: EV-12 (caller→callee) 들에서 같은 callee 로 향하는 caller 가 2개 이상이면 RCA 가 만든다 (id rca-ev13-<callee>)
+  EV-13: {ko: 장애 전파 경로, from: [trace, rca]}   # rca: EV-12 (caller→callee) 들에서 같은 callee 로 향하는 caller 가 2개 이상이면 RCA 가 만든다 (id rca-ev13-<callee>, data.basis fan_in)
+                                                    #      12/02 #67: caller 가 1곳인데 그 caller 의 다른 구간이 정상이면 같은 id 로 만든다 (data.basis single_caller — 지연이 이 구간에 한정)
   EV-14: {ko: 최근 배포·설정 변경, from: [k8s]}
   EV-15: {ko: 유사 과거 사례, from: [knowledge]}
   EV-16: {ko: 전조 패턴 일치, from: [log, knowledge]}

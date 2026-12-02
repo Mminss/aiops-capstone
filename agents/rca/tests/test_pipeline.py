@@ -1504,3 +1504,140 @@ def test_cached_tool_response_keeps_cause_across_reruns(monkeypatch, capsys):
     asyncio.run(pipeline.run(inc, now=NOW + timedelta(seconds=120)))
     assert inc.cause == "network_delay" and inc.confidence == 0.8 and inc.silent_agents == []
     assert "trace.get_evidence 확인 불가 — 직전 응답(120초 전) 사용" in capsys.readouterr().out
+
+
+# ---- (12/02 #68) 파이프라인이 다시 돌 때 앞 바퀴의 actions 는 action_history 에 쌓인다 (rollback_command 포함) ----
+def test_rerun_keeps_previous_actions_in_history(monkeypatch, capsys):
+    fake_agents(monkeypatch)
+    inc = run(incident(log_prediction(), metric_prediction()))                        # A11 거절 → A3 dry-run → verifying
+    first = dict(inc.actions[0])
+    assert first["action_id"] == "A3" and "rollback_command" in first and inc.action_history == []
+    run(inc)                                                                            # 다시 돈다 (dry-run 이라 재실행 금지 대상 아님)
+    assert [a["action_id"] for a in inc.actions] == ["A3"] and len(inc.action_history) == 1
+    kept = inc.action_history[0]
+    assert kept["superseded_at"] == "2026-11-09T05:22:00.000Z" and kept["t0"] == first["t0"]
+    assert kept["rollback_command"] == first["rollback_command"] and kept["dry_run"] == first["dry_run"]
+    assert {k: v for k, v in kept.items() if k != "superseded_at"} == first
+    assert inc.view()["action_history"] is inc.action_history
+    run(inc)                                                                            # 세 번째 — 게이트 4(10분 안 3번째) 로 A3 도 승인 대기 → 거절 → 후보 없음
+    assert [a["action_id"] for a in inc.action_history] == ["A3", "A3"] and inc.actions == [] and inc.status == "escalated"
+    assert "앞 조치 A3 를 action_history 에 보존 (누적 2개) — 다시 진단" in capsys.readouterr().out       # 이번 바퀴에 조치가 없어도 앞 기록은 남는다
+
+
+# ---- (12/02 #67) 호출자가 1곳인 서비스의 network_delay — 오탐 확인 세트 (이슈 요청) ----
+AUTH, GW, ROUTE = "ts-auth-service", "ts-gateway-service", "ts-route-service"
+
+
+def ev12_card(msg_id, svc, caller, callee, p95=1519, base=183):
+    ev = {"id": f"{msg_id}-ev", "ev_code": "EV-12", "detail": f"{caller} -> {callee} p95 {p95}ms (baseline {base}ms, {p95 / base:.2f}배)",
+          "data": {"caller": caller, "callee": callee, "p95_ms": p95, "baseline": {"p95_ms": base}}}
+    return trace_detection(msg_id=msg_id, service=svc, evidence=[ev])
+
+
+def auth_incident(*trace_cards, ev01=True):
+    """12/02 INC-20261201-002 모양: EV-01 p99 248→2485ms (+ Trace 카드들). 실환경 Trace 처럼 카드 service = callee."""
+    cards = []
+    if ev01:
+        cards.append(metric_prediction(msg_id="met-auth", service=AUTH, evidence=[
+            {"id": "met-ev-auth", "ev_code": "EV-01", "detail": "p99 248ms → 2485ms", "data": {"metric": "p99_ms", "value": 2485, "baseline": 248}}]))
+    inc = incident(*cards, *trace_cards)
+    inc.service, inc.level = AUTH, 2
+    return inc
+
+
+def trace_answers(monkeypatch, by_service: dict):
+    """trace.get_evidence 를 service 별로 (없으면 빈 응답), 나머지 도구는 증거 없는 정상 응답. 호출한 service 목록을 돌려준다."""
+    calls = []
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        if (agent, tool) == ("trace", "get_evidence"):
+            calls.append(args["service"])
+            return {"type": "none", "source": "trace", "context": {"data_mode": "tempo_live"}, "evidence": by_service.get(args["service"], [])}
+        if (agent, tool) == ("metric", "start_verification"):
+            return {"accepted": True, "max_wait_s": 120}
+        return {"type": "none", "source": agent, "evidence": [], "context": {}}
+
+    monkeypatch.setattr(clients, "acall", acall)
+    return calls
+
+
+def refuted(inc):
+    return {r["cause"]: r["reason"] for r in inc.refuted_causes}
+
+
+def test_auth_single_caller_shape_reaches_network_delay_0_8(monkeypatch, capsys):
+    """이슈의 실제 수치: gateway → auth p95 1519ms(평소 183ms, 8.3배) + p99 248→2485ms, caller 는 gateway 하나 → 0.7 이 아니라 0.8."""
+    calls = trace_answers(monkeypatch, {})
+    inc = run(auth_incident(ev12_card("tr-auth", AUTH, GW, AUTH)))
+    assert inc.cause == "network_delay" and inc.confidence == 0.8 and inc.cause_reason is None
+    assert inc.status == "escalated" and inc.note == "원인 network_delay — 자동 조치 없음(정의된 조치 없음), 사람 확인 필요"
+    assert calls == [AUTH, GW]
+    assert inc.single_caller_check["result"] == "isolated" and inc.view()["single_caller_check"]["caller"] == GW
+    assert [(d["evidence_id"], d["basis"]) for d in inc.view()["derived_evidence"]] == [(f"rca-ev13-{AUTH}", "single_caller")]
+    assert {r["evidence_id"] for r in inc.evidence_refs} >= {"met-ev-auth", "tr-auth-ev", f"rca-ev13-{AUTH}"}
+    out = capsys.readouterr().out
+    assert f"단일 호출자 확인 (isolated): caller {GW} 의 다른 구간은 정상 — 지연이 {GW} → {AUTH} 구간에 한정 (EV-13 자리 보강)" in out
+    assert "EV-13 생성 (single_caller)" in out and "진단: cause=network_delay confidence=0.8" in out
+
+
+def test_normal_window_without_ev12_is_not_network_delay(monkeypatch, capsys):
+    """정상 구간(EV-12 없음): EV-01 만으론 network_delay 후보가 아니다 — caller 쪽 조회도 없다."""
+    calls = trace_answers(monkeypatch, {})
+    inc = run(auth_incident())
+    assert inc.cause is None and refuted(inc)["network_delay"] == "필수 EV-12 없음"
+    assert calls == [AUTH] and inc.single_caller_check is None and inc.derived_evidence == []
+
+
+@pytest.mark.parametrize("how", ["trace_query", "received_card"])
+def test_gateway_itself_slow_keeps_auth_at_0_7(monkeypatch, capsys, how):
+    """gateway 자체가 느림 — gateway → auth 와 gateway → route 모두 EV-12. 데모 모드(gateway 조회가 gateway → route 를 줌)든
+    실환경(route 카드로 RCA 에 와 있음)이든 auth 는 보강 없이 0.7 → 신뢰도 부족."""
+    gw_route = ev12_card("tr-route", ROUTE, GW, ROUTE)
+    calls = trace_answers(monkeypatch, {GW: gw_route["evidence"]} if how == "trace_query" else {})
+    inc = auth_incident(ev12_card("tr-auth", AUTH, GW, AUTH))
+    if how == "received_card":
+        assert inc.store.attach_or_open(parse_card(gw_route)[0], 0, NOW) is None       # route 로 온 Trace 카드 — Level 0 보관
+    run(inc)
+    assert inc.cause is None and inc.cause_reason == "신뢰도 부족" and inc.confidence == 0.7
+    assert inc.status == "escalated" and inc.note == "원인 없음 (신뢰도 부족)"
+    chk = inc.single_caller_check
+    assert chk["result"] == "caller_slow" and chk["other_segments"][0]["callee"] == ROUTE and inc.derived_evidence == []
+    assert chk["reason"].startswith(f"caller {GW} 자체가 느림 — {GW} → {ROUTE} 도 EV-12")
+    assert calls == [AUTH, GW]
+    assert "단일 호출자 확인 (caller_slow)" in capsys.readouterr().out
+
+
+def test_route_delay_without_auth_self_segment_is_not_auth_network_delay(monkeypatch, capsys):
+    """route 지연 중(gateway → route EV-12 가 RCA 에 와 있음)인데 auth 자기 구간 EV-12 는 없음 → auth 는 후보 아님, 다른 서비스 카드가 auth 로 새지 않는다."""
+    calls = trace_answers(monkeypatch, {})
+    inc = auth_incident()
+    inc.store.attach_or_open(parse_card(ev12_card("tr-route", ROUTE, GW, ROUTE))[0], 0, NOW)
+    run(inc)
+    assert inc.cause is None and refuted(inc)["network_delay"] == "필수 EV-12 없음"
+    assert calls == [AUTH] and inc.single_caller_check is None and not any(r["evidence_id"] == "tr-route-ev" for r in inc.evidence_refs)
+
+
+def test_order_memory_leak_shape_is_unchanged(monkeypatch, capsys):
+    """order 메모리 누수 모양(EV-05+EV-17, Trace 는 order → payment 하위 구간만) → memory_leak 그대로, caller 쪽 조회 없음."""
+    calls = fake_agents(monkeypatch)
+    inc = run(incident(log_prediction(), metric_prediction()))
+    assert inc.cause == "memory_leak" and inc.status == "verifying"
+    assert [args["service"] for ag, t, args in calls if (ag, t) == ("trace", "get_evidence")] == ["ts-order-service"]
+    assert inc.single_caller_check is None and inc.derived_evidence == []
+
+
+def test_route_two_callers_shape_is_unchanged(monkeypatch, capsys):
+    """기존 route 모양(gateway·basic 두 호출자) → EV-13(fan_in) 으로 0.8 그대로, caller 쪽 조회 없음."""
+    quiet_agents(monkeypatch)
+    inc = run(route_incident(2))
+    assert inc.cause == "network_delay" and inc.confidence == 0.8
+    assert inc.single_caller_check is None and [d["basis"] for d in inc.derived_evidence] == ["fan_in"]
+
+
+def test_auth_with_downstream_segment_is_refuted(monkeypatch, capsys):
+    """auth 자기 구간 + auth → auth-mysql 하위 구간: network_delay 는 반증(하위 지연의 전파), 단일 호출자 확인은 skipped(조회 없음)."""
+    calls = trace_answers(monkeypatch, {AUTH: ev12_card("tr-mysql", AUTH, AUTH, "ts-auth-mysql")["evidence"]})
+    inc = run(auth_incident(ev12_card("tr-auth", AUTH, GW, AUTH)))
+    assert refuted(inc)["network_delay"] == f"하위 구간 EV-12 있음 ({AUTH} → ts-auth-mysql) — 자기 구간 지연은 하위 지연의 전파 (downstream_dependency 쪽)"
+    assert inc.single_caller_check["result"] == "skipped" and calls == [AUTH]
+    assert "단일 호출자 확인 (skipped): 하위 구간 EV-12 있음" in capsys.readouterr().out
