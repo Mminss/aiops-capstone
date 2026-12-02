@@ -24,7 +24,7 @@ WINDOWS = {"1h": 3600, "6h": 6 * 3600, "3d": 3 * 86400}
 LEVEL_BY_WINDOW = {"1h": 3, "6h": 2, "3d": 1}
 MAX_SERIES_S = 3600
 RESTART_WINDOW_S = 120
-STRONG_PRED = 0.7  # 이 확률 이상이면 한 분만이어도 예측 카드를 보냄 (RCA cause_rules strong_prediction 과 같은 값)  # 재시작 탐지 창 (kube-state-metrics 수집 간격보다 넉넉히)
+STRONG_PRED = 0.7  # mem_mib 예측은 이 확률 이상이면 한 분만이어도 카드를 보냄 (RCA cause_rules strong_prediction 과 같은 값). p99 는 늘 2분 연속  # 재시작 탐지 창 (kube-state-metrics 수집 간격보다 넉넉히)
 PRED_WATCH = timedelta(minutes=30)  # 조치 검증: 이 안에 보낸 예측 카드가 있으면 그 지표 확률로 판정 (verify forecast)
 # 같은 서비스·지표 예측 카드 중복 억제 (Log 와 같은 규칙: 5분 안엔 확률이 0.1 넘게 올라야 다시).
 # RCA escalated_close_s(600초)보다 짧아야 한다: 11/29 route 는 10분이라 장애가 이어지는데 다음 카드(20:28:21)가
@@ -104,7 +104,7 @@ class MetricAgent:
         self.sleep = sleep
         self._level: dict[str, int] = {}  # 서비스별 마지막으로 알린 소진율 단계
         self._last_restart: dict[str, datetime] = {}  # 서비스별 마지막 재시작 탐지 카드 시각
-        self._prev_prob: dict[tuple[str, str], float] = {}  # (서비스, 지표) → 직전 1분 예측 확률
+        self._prev_prob: dict[tuple[str, str, int], float] = {}  # (서비스, 지표, 몇 분 앞) → 직전 1분 예측 확률
         self._last_pred: dict[tuple[str, str], tuple[datetime, float]] = {}  # (서비스, 지표) → 마지막 예측 카드 (시각, 확률)
         self._verifications: set[asyncio.Task] = set()
 
@@ -204,7 +204,7 @@ class MetricAgent:
         return out
 
     async def predict(self, service: str) -> list[dict]:
-        """1분마다 부른다. 확률이 전송 하한(0.3) 이상인 것만 보낸다. 0.7 미만이면 2분 연속일 때만.
+        """1분마다 부른다. 확률이 전송 하한(0.3) 이상인 것만 보낸다. 2분 연속일 때만 — mem_mib 만 0.7 이상이면 한 분에 바로.
         중복 억제: 같은 지표는 5분 안에 다시 안 보냄, 단 확률이 0.1 넘게 오르면 보냄."""
         at = self.clock()
         floor = self.policy["send_floor"]["metric_prediction"]
@@ -215,11 +215,14 @@ class MetricAgent:
             log.info("예측 %s %s %d분 확률 %.3f (하한 %.2f) %s%s", service, p.metric, p.horizon_min, p.probability, floor,
                      p.model_ver, " 회복 중 → 카드 안 보냄" if p.recovering else "")
             last = self._last_pred.get((service, p.metric))
-            prev = self._prev_prob.get((service, p.metric), 0.0)
-            self._prev_prob[(service, p.metric)] = p.probability
+            prev = self._prev_prob.get((service, p.metric, p.horizon_min), 0.0)
+            self._prev_prob[(service, p.metric, p.horizon_min)] = p.probability
             # 11/26 INC-006: 요청이 적은 auth 에서 확률이 한 분만 0.406·0.616 으로 튐 → 오탐.
             # 0.7 (RCA strong_prediction) 미만은 2분 연속 하한 이상일 때만 보낸다
-            steady = p.probability >= STRONG_PRED or prev >= floor
+            # 12/02 1203 INC-008·010: 다른 서비스 장애 중 auth 0.708·route 0.916 이 한 분만 튀고 바로 0.03 → 오경보.
+            # 실제 지연 장애는 0.787→0.803, 0.707→0.999 로 이어져 p99 는 0.7 이상도 2분 연속만 (탐지 1분 늦어짐).
+            # mem 은 그대로: 12/02 order 0.997 한 분 뒤 A3 로 한도가 올라 다음 분이 0 — 2분을 기다리면 조치가 늦다.
+            steady = prev >= floor or (p.metric == "mem_mib" and p.probability >= STRONG_PRED)
             if p.probability >= floor and steady and not p.recovering and not (last and at - last[0] < QUIET and p.probability <= last[1] + 0.1):
                 preds.append(p)
         if not preds:

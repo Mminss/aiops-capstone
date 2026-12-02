@@ -70,6 +70,7 @@ async def test_restart_sends_detection_card_with_ev06_once_per_10_min(agent, sou
 
 async def test_prediction_only_above_floor(agent, source, rca_transport):
     source.inject(SVC, "memory_leak", T0 - timedelta(minutes=20))
+    assert await agent.predict(SVC) == []                                           # p99 는 2분 연속일 때만
     cards = await agent.predict(SVC)
     assert [(c["horizon_min"], c["probability"]) for c in cards] == [(10, 0.78)]  # 0.2 는 0.3 미만
     assert any(e["data"]["metric"] == "mem_mib" for e in cards[0]["evidence"])
@@ -414,7 +415,31 @@ async def test_weak_prediction_needs_two_minutes_in_a_row(source, rca, clock, rc
     clock.now += timedelta(minutes=1)
     assert len(await agent.predict(SVC)) == 1      # 2분 연속 0.616 → 보냄
     other = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=MemPredictor(1.0))
-    assert len(await other.predict(SVC)) == 1      # 0.7 이상은 첫 분에 바로 (11/26 order 19:41 1.0)
+    assert len(await other.predict(SVC)) == 1      # mem 0.7 이상은 첫 분에 바로 (11/26 order 19:41 1.0)
+
+
+async def test_strong_p99_prediction_still_needs_two_minutes(source, rca, clock, rca_transport):
+    """12/02 1203 INC-010: 다른 서비스 장애 중 route p99 0.916 이 한 분만 튀고 0.034 → 오경보. p99 는 0.7 이상도 2분 연속만."""
+    from metric_agent.agent import Prediction
+
+    class P99:
+        prob = 0.916
+
+        async def predict(self, service, at):
+            return [Prediction(15, self.prob, "test", "p99_ms")]
+
+    pred = P99()
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=pred)
+    assert await agent.predict(SVC) == []          # 한 분만 0.916
+    pred.prob = 0.034
+    clock.now += timedelta(minutes=1)
+    assert await agent.predict(SVC) == []
+    pred.prob = 0.707                              # 12/02 route 실제 장애: 0.707 → 0.999
+    clock.now += timedelta(minutes=1)
+    assert await agent.predict(SVC) == []
+    pred.prob = 0.999
+    clock.now += timedelta(minutes=1)
+    assert len(await agent.predict(SVC)) == 1
 
 
 async def test_rps_evidence_compares_with_recent_hour_peak(rca, clock):
