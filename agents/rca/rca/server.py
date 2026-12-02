@@ -416,6 +416,17 @@ def _after_close(inc: Incident, ver: Envelope):
     task.add_done_callback(_tasks.discard)
 
 
+def _before_after_line(ctx) -> str:
+    """로그 한 토막: p99_ms 820 → 210 · error_rate 없음 → 없음. 검증 카드 context.before/after 의 두 지표 (없으면 "없음")."""
+    ctx = ctx if isinstance(ctx, dict) else {}
+    before, after = ctx.get("before"), ctx.get("after")
+
+    def v(d, keys):
+        x = next((d.get(k) for k in keys if isinstance(d, dict) and d.get(k) is not None), None)
+        return f"{x:g}" if isinstance(x, (int, float)) and not isinstance(x, bool) else "없음"
+    return " · ".join(f"{keys[0]} {v(before, keys)} → {v(after, keys)}" for keys in (("p99_ms", "p99"), ("error_rate",)))
+
+
 def _reward(inc: Incident, ver: Envelope) -> dict:
     """보상 공식 (rca/reward.py, SPEC 9절) → {reward, terms}. actions[0].reward 에도 남긴다 (get_incident 에서 보임).
     계산이 안 되면(policy.yaml 에 reward 절 없음 등) 1차 방식 reward = outcome 으로 대신하고 로그만 남긴다."""
@@ -472,6 +483,7 @@ def evaluation_payload(inc: Incident, ver: Envelope, reward_value: float | None,
 async def _finish(inc: Incident, ver: Envelope):
     """닫힌 뒤(실제 실행된 장애만 — dry-run 은 _verify_not_executed 가 여기로 오지 않는다): 보상 → 점수표 → store_evaluation(executed true) → 보고서."""
     executed = pipeline.action_executed(inc)
+    say(f"{inc.incident_id} 검증 before/after {_before_after_line(ver.context)}")   # (#75) 보상의 Δlat·ΔSLO 재료를 그대로 남긴다
     r = _reward(inc, ver)
     payload = evaluation_payload(inc, ver, r["reward"], executed)
     _learn(inc, payload["action_id"], r)

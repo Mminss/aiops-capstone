@@ -362,8 +362,11 @@ R = w_slo·ΔSLO + w_lat·Δlat − w_res·C_res − w_dis·I_dis − w_rec·T_r
 
 | 항 | 재료 | 계산 | 없으면 |
 |---|---|---|---|
-| ΔSLO | 검증 카드 `context.before.error_rate`, `after.error_rate` | `(before − after) / max(before, ε)`, [−1, 1] | 0 |
-| Δlat | `before.p99_ms`, `after.p99_ms` | `(before − after) / before`, [−1, 1] | 0 |
+| ΔSLO | 검증 카드 `context.before.error_rate`, `after.error_rate` | `(b − a) / b`, b = max(before, `normal_error_rate`), a = max(after, `normal_error_rate`), [−1, 1] | 0 |
+| Δlat | `before.p99_ms`, `after.p99_ms` | `(b − a) / b`, b = max(before, `normal_p99_ms`), a = max(after, `normal_p99_ms`), [−1, 1] | 0 |
+
+(12/02, #75) ΔSLO·Δlat 은 정상 기준(`normal_p99_ms` 500 · `normal_error_rate` 0.001 — `common/policy.yaml normal` 과 같은 값, Metric is_normal 기준) 아래를 기준값으로 올려서 본다.
+비율만 보면 조치 전·후가 둘 다 정상인데 후가 2배라 −1 이 됐다 (INC-007: A3 resolved 인데 lat −1.00, reward −0.13). 정상 안의 움직임은 0, 비정상 → 정상 이득은 기준값까지만.
 | C_res | 카탈로그 `actions.<id>.cost` (0~1) | 그대로 | 0 |
 | I_dis | 카탈로그 `disruption` (0~1) + `context.side_effect` | `disruption + len(side_effect) × side_effect_penalty`, 최대 1. side_effect 가 `false`·null 이면 더하지 않음 | disruption 만 |
 | T_rec | `context.decided_at_s`, `start_verification` 응답 `max_wait_s` | `decided_at_s / max_wait_s`, [0, 1]. `max_wait_s` 없으면 `max_wait_s_default` | 0 |

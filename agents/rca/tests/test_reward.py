@@ -13,8 +13,13 @@ CATALOG = load_catalog()["actions"]
 NOW = datetime(2026, 11, 9, 5, 22, tzinfo=timezone.utc)
 
 # 대본(run_scenario.py · test_server.verification_card) 검증 카드 context — error_rate 는 대본에 없다 → ΔSLO 항 0
+# (#75) Δlat·ΔSLO 는 정상 기준(reward.normal_p99_ms 500 · normal_error_rate 0.001) 아래 값을 기준값으로 올려서 본다 → 대본 820→210 은 (820−500)/820
 SCENARIO = {"action_id": "A3", "t0": "2026-11-09T05:22:00.000Z", "outcome": 1, "decided_at_s": 95, "confidence": 0.9,
             "method": "checkpoints", "revised": False, "before": {"p99_ms": 820}, "after": {"p99_ms": 210}, "side_effect": False}
+
+
+FLOOR_MS, FLOOR_ER = W["normal_p99_ms"], W["normal_error_rate"]
+SCENARIO_LAT = (820 - max(210, FLOOR_MS)) / 820                  # 0.3902 (예전 비율식 0.7439)
 
 
 def incident(opened_by="prediction", level=2, max_level=None, max_wait_s=120):
@@ -49,23 +54,68 @@ def test_policy_has_reward_weights():
         "w_slo": 0.3, "w_lat": 0.3, "w_res": 0.1, "w_dis": 0.2, "w_rec": 0.1, "w_pro": 0.3}
 
 
+def test_policy_normal_floor_matches_common_policy():
+    """(#75) reward.normal_p99_ms·normal_error_rate 는 common/policy.yaml normal (Metric is_normal 기준) 과 같은 값."""
+    import pathlib
+    import yaml
+    common = yaml.safe_load(pathlib.Path(__file__).resolve().parents[3].joinpath("common", "policy.yaml").read_text(encoding="utf-8"))
+    assert (W["normal_p99_ms"], W["normal_error_rate"]) == (common["normal"]["max_p99_ms"], common["normal"]["max_error_rate"]) == (500, 0.001)
+
+
 def test_scenario_outcome_plus_one_matches_hand_calculation():
     """대본: p99 820→210, error_rate 없음, decided 95s / max_wait 120, side_effect false, 예측으로 열려 L2 까지, A3."""
     r = reward.compute(incident(), SCENARIO, a3(), POLICY)
-    lat = (820 - 210) / 820                       # 0.7439
+    lat = SCENARIO_LAT                            # (820 − 500)/820 = 0.3902 — after 210 은 정상(500) 아래라 500 으로 (#75)
     rec = -95 / 120                               # −0.7917
     assert r["terms"] == {"slo": 0.0, "lat": round(lat, 4), "res": -0.2, "dis": -0.3, "rec": round(rec, 4), "pro": 1.0}
-    expect = hand(0.0, lat, -0.2, -0.3, rec, 1.0)     # 0.3·0.7439 − 0.02 − 0.06 − 0.0792 + 0.3 = 0.3640
-    assert r["reward"] == pytest.approx(expect, abs=1e-4) == pytest.approx(0.364, abs=1e-3)
-    assert reward.fmt(r) == "reward=+0.36 (slo +0.00 lat +0.74 res -0.20 dis -0.30 rec -0.79 pro +1)"
+    expect = hand(0.0, lat, -0.2, -0.3, rec, 1.0)     # 0.3·0.3902 − 0.02 − 0.06 − 0.0792 + 0.3 = 0.2579
+    assert r["reward"] == pytest.approx(expect, abs=1e-4) == pytest.approx(0.258, abs=1e-3)
+    assert reward.fmt(r) == "reward=+0.26 (slo +0.00 lat +0.39 res -0.20 dis -0.30 rec -0.79 pro +1)"
 
 
 def test_error_rate_adds_slo_term():
     ctx = {**SCENARIO, "before": {"p99_ms": 820, "error_rate": 0.12}, "after": {"p99_ms": 210, "error_rate": 0.01}}
     r = reward.compute(incident(), ctx, a3(), POLICY)
-    slo = (0.12 - 0.01) / 0.12                    # 0.9167
+    slo = (0.12 - 0.01) / 0.12                    # 0.9167 — 둘 다 정상(0.001) 위라 비율식 그대로
     assert r["terms"]["slo"] == round(slo, 4)
-    assert r["reward"] == pytest.approx(hand(slo, (820 - 210) / 820, -0.2, -0.3, -95 / 120, 1.0), abs=1e-4)
+    assert r["reward"] == pytest.approx(hand(slo, SCENARIO_LAT, -0.2, -0.3, -95 / 120, 1.0), abs=1e-4)
+
+
+def test_latency_floor_ignores_moves_inside_normal_range():
+    """(#75) 조치 전·후가 둘 다 정상(≤ 500ms)이면 2배가 돼도 Δlat 0 — INC-007 이 −1.00 을 받던 자리."""
+    r = reward.compute(incident(), {**SCENARIO, "before": {"p99_ms": 120}, "after": {"p99_ms": 300}}, a3(), POLICY)
+    assert r["terms"]["lat"] == 0.0
+
+
+def test_latency_floor_counts_gain_only_down_to_normal():
+    """2000 → 200: 이득은 정상 기준(500)까지만 → (2000 − 500)/2000 = 0.75 (예전 식 0.9)."""
+    r = reward.compute(incident(), {**SCENARIO, "before": {"p99_ms": 2000}, "after": {"p99_ms": 200}}, a3(), POLICY)
+    assert r["terms"]["lat"] == pytest.approx(0.75)
+
+
+def test_latency_floor_penalizes_normal_to_abnormal():
+    """120 → 900: 정상에서 비정상으로 — before 를 500 으로 올려 (500 − 900)/500 = −0.8 (예전 식 −1 로 잘림)."""
+    r = reward.compute(incident(), {**SCENARIO, "before": {"p99_ms": 120}, "after": {"p99_ms": 900}}, a3(), POLICY)
+    assert r["terms"]["lat"] == pytest.approx(-0.8)
+
+
+def test_error_rate_floor():
+    """오류율도 같은 floor(0.001): 0.0002 → 0.0005 는 둘 다 정상이라 0, 0.05 → 0.0005 는 (0.05 − 0.001)/0.05 > 0."""
+    same = reward.compute(incident(), {**SCENARIO, "before": {"p99_ms": 820, "error_rate": 0.0002},
+                                       "after": {"p99_ms": 210, "error_rate": 0.0005}}, a3(), POLICY)
+    assert same["terms"]["slo"] == 0.0
+    better = reward.compute(incident(), {**SCENARIO, "before": {"p99_ms": 820, "error_rate": 0.05},
+                                         "after": {"p99_ms": 210, "error_rate": 0.0005}}, a3(), POLICY)
+    assert better["terms"]["slo"] > 0 and better["terms"]["slo"] == pytest.approx((0.05 - FLOOR_ER) / 0.05, abs=1e-4)
+
+
+def test_inc007_terms_give_positive_reward():
+    """12/02 INC-007: A3 resolved, 둘 다 정상인 p99, error_rate 없음, decided 60s/120, side_effect 없음, 예측으로 열려 L2.
+    예전 식은 lat −1.00 → reward −0.13. 새 식은 lat 0 → res −0.2 dis −0.3 rec −0.5 pro 1 → +0.17."""
+    ctx = {**SCENARIO, "decided_at_s": 60, "before": {"p99_ms": 120}, "after": {"p99_ms": 300}}
+    r = reward.compute(incident(), ctx, a3(), POLICY)
+    assert r["terms"] == {"slo": 0.0, "lat": 0.0, "res": -0.2, "dis": -0.3, "rec": -0.5, "pro": 1.0}
+    assert r["reward"] == pytest.approx(hand(0, 0, -0.2, -0.3, -0.5, 1), abs=1e-4) == pytest.approx(0.17, abs=1e-4)
 
 
 def test_outcome_zero_keeps_only_cost_terms_negative():
@@ -101,22 +151,22 @@ def test_side_effect_list_adds_to_disruption():
 
 
 def test_terms_and_reward_are_clipped():
-    # Δlat: after 가 before 의 3배로 나빠져도 −1, 0 → 양수는 (max(before, ε) 로) +1 — 둘 다 [−1, 1]
-    worse = reward.compute(incident(), {**SCENARIO, "before": {"p99_ms": 100}, "after": {"p99_ms": 300}}, a3(), POLICY)
+    # Δlat: 정상 기준(500)에서 3배로 나빠져도 −1 (100 → 300 은 둘 다 정상이라 0 — #75, 위 floor 테스트)
+    worse = reward.compute(incident(), {**SCENARIO, "before": {"p99_ms": FLOOR_MS}, "after": {"p99_ms": 3 * FLOOR_MS}}, a3(), POLICY)
     assert worse["terms"]["lat"] == -1.0
     # T_rec: decided_at_s 가 max_wait_s 를 넘어도 1
     late = reward.compute(incident(), {**SCENARIO, "decided_at_s": 900}, a3(), POLICY)
     assert late["terms"]["rec"] == -1.0
-    # 합이 1 을 넘는 경우 (이득 항 전부 최대, 비용 0 인 A12) → 1 로 자름
+    # 이득 항 최대 (비용 0 인 A12): after 가 0 이어도 floor 까지만 쳐서 ΔSLO·Δlat 은 1 에 못 미친다 (#75) — (b − floor)/b
     from rca.planner import ActionCandidate
-    best = reward.compute(incident(), {**SCENARIO, "before": {"p99_ms": 820, "error_rate": 0.5}, "after": {"p99_ms": 0, "error_rate": 0.0},
-                                       "decided_at_s": 0}, ActionCandidate("A12", 1.0, CATALOG["A12"]), POLICY)
-    assert best["terms"] == {"slo": 1.0, "lat": 1.0, "res": 0.0, "dis": 0.0, "rec": 0.0, "pro": 1.0}
-    assert best["reward"] == pytest.approx(hand(1, 1, 0, 0, 0, 1)) == pytest.approx(0.9)      # policy 가중치로는 이득 합 최대 0.9 — 안 잘림
-    # 최종 합 자르기 [−1, 1] 은 가중치가 커야 닿는다 → 가중치만 바꾼 policy 로 확인
+    best_ctx = {**SCENARIO, "before": {"p99_ms": 2000, "error_rate": 0.5}, "after": {"p99_ms": 0, "error_rate": 0.0}, "decided_at_s": 0}
+    best = reward.compute(incident(), best_ctx, ActionCandidate("A12", 1.0, CATALOG["A12"]), POLICY)
+    slo_max, lat_max = (0.5 - FLOOR_ER) / 0.5, (2000 - FLOOR_MS) / 2000                      # 0.998 · 0.75
+    assert best["terms"] == {"slo": round(slo_max, 4), "lat": round(lat_max, 4), "res": 0.0, "dis": 0.0, "rec": 0.0, "pro": 1.0}
+    assert best["reward"] == pytest.approx(hand(slo_max, lat_max, 0, 0, 0, 1), abs=1e-4) and best["reward"] < 1.0   # policy 가중치로는 안 잘림
+    # 최종 합 자르기 [−1, 1] 은 가중치가 커야 닿는다 → 가중치만 바꾼 policy 로 확인 (0.998 + 0.75 + 0.3 > 1)
     big = {**POLICY, "reward": {**W, "w_slo": 1.0, "w_lat": 1.0, "w_dis": 1.0, "w_rec": 1.0}}
-    assert reward.compute(incident(), {**SCENARIO, "before": {"p99_ms": 820, "error_rate": 0.5}, "after": {"p99_ms": 0, "error_rate": 0.0},
-                                       "decided_at_s": 0}, ActionCandidate("A12", 1.0, CATALOG["A12"]), big)["reward"] == 1.0
+    assert reward.compute(incident(), best_ctx, ActionCandidate("A12", 1.0, CATALOG["A12"]), big)["reward"] == 1.0
     worst = reward.compute(incident(), {**SCENARIO, "outcome": 0, "side_effect": ["a"] * 5, "decided_at_s": 999}, a3(), big)
     assert worst["terms"]["dis"] == -1.0 and worst["terms"]["rec"] == -1.0 and worst["reward"] == -1.0
     # 기본 가중치로 같은 최악 입력이면 −(0.1·0.2 + 0.2·1 + 0.1·1) = −0.32 (outcome 0 의 하한)
