@@ -15,6 +15,7 @@ import sqlite3
 from statistics import median
 import sys
 from time import perf_counter
+import traceback
 
 import httpx
 from mcp import ClientSession
@@ -32,6 +33,7 @@ from .live_config import BaselineGroup, load_groups, save_groups, service_window
 from .metric import MetricContextClient
 from .reporter import RcaMcpTransport, RcaReporter
 from .server import build_server
+from .store import sqlite_busy
 from .tempo import EPOCH, TempoQueryClient, TempoQueryError, _time, traceql_for_service
 from .tempo_adapter import fetch_tempo_window
 from .topology import build_topology
@@ -255,53 +257,86 @@ async def collect_loop(analyzer, *, window_s, settle_s, poll_s, max_lag_s=60):
     cursor = floor_window(now_utc() - timedelta(seconds=settle_s), window_s) - timedelta(seconds=window_s)
     failures = 0
     while True:
-        latest_end = floor_window(now_utc() - timedelta(seconds=settle_s), window_s)
-        end = cursor + timedelta(seconds=window_s)
-        backlog = (latest_end - end).total_seconds()
-        if backlog > max_lag_s:
-            latest_start = latest_end - timedelta(seconds=window_s)
-            await analyzer.skip(cursor, latest_start)
-            analyzer.emit("windows_skipped", window_from=to_iso(cursor), window_to=to_iso(latest_start),
-                          skipped_windows=int((latest_start - cursor).total_seconds() // window_s),
-                          backlog_s=backlog, reason="realtime_catchup", services=list(analyzer.services))
-            cursor, end, failures = latest_start, latest_end, 0
-        if now_utc() < end + timedelta(seconds=settle_s):
-            await asyncio.sleep(poll_s)
-            continue
         try:
-            await analyzer.process(cursor, end)
-        except TempoQueryError as exc:
-            failures += 1
-            analyzer.emit("window_unavailable", window_from=to_iso(cursor), window_to=to_iso(end),
-                          error=str(exc), attempt=failures, services=list(analyzer.services))
-            if failures < 3:
+            latest_end = floor_window(now_utc() - timedelta(seconds=settle_s), window_s)
+            end = cursor + timedelta(seconds=window_s)
+            backlog = (latest_end - end).total_seconds()
+            # Finish the same staged IDs/measurement before any catch-up skip.
+            if backlog > max_lag_s and getattr(analyzer, "pending", None) is None:
+                latest_start = latest_end - timedelta(seconds=window_s)
+                await analyzer.skip(cursor, latest_start)
+                analyzer.emit("windows_skipped", window_from=to_iso(cursor), window_to=to_iso(latest_start),
+                              skipped_windows=int((latest_start - cursor).total_seconds() // window_s),
+                              backlog_s=backlog, reason="realtime_catchup", services=list(analyzer.services))
+                cursor, end, failures = latest_start, latest_end, 0
+            if now_utc() < end + timedelta(seconds=settle_s):
                 await asyncio.sleep(poll_s)
                 continue
-            await asyncio.to_thread(analyzer.store.finish_window, cursor, end, "unavailable", type(exc).__name__)
-        # DB 오류는 조용히 건너뛰지 않고 전체 실행에 전달한다.
-        cursor, failures = end, 0
+            try:
+                await analyzer.process(cursor, end)
+            except TempoQueryError as exc:
+                failures += 1
+                analyzer.emit("window_unavailable", window_from=to_iso(cursor), window_to=to_iso(end),
+                              error=str(exc), attempt=failures, services=list(analyzer.services))
+                if failures < 3:
+                    await asyncio.sleep(poll_s)
+                    continue
+                await asyncio.to_thread(analyzer.store.finish_window, cursor, end,
+                                        "unavailable", type(exc).__name__)
+            cursor, failures = end, 0
+        except sqlite3.OperationalError as exc:
+            if not sqlite_busy(exc):
+                raise  # Corruption and invalid schema must remain visible as fatal errors.
+            analyzer.emit("window_storage_retry", window_from=to_iso(cursor), window_to=to_iso(end),
+                          error=str(exc), retry_after_s=poll_s, services=list(analyzer.services))
+            await asyncio.sleep(poll_s)
 
 
 async def maintenance_loop(store, emit, *, span_retention_hours=3):
-    # Retention no longer scans the entire growing DB on every analysis window.
+    delay = 60
     while True:
-        await asyncio.sleep(60)
+        await asyncio.sleep(delay)
         started = perf_counter()
         cutoff = now_utc() - timedelta(hours=span_retention_hours)
-        await asyncio.to_thread(store.prune, cutoff)
-        emit("retention_pruned", duration_ms=round((perf_counter() - started) * 1000, 3),
-             span_retention_hours=span_retention_hours, before=to_iso(cutoff))
+        try:
+            task = asyncio.create_task(asyncio.to_thread(store.prune, cutoff))
+            try:
+                result = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # Stop only after the current small transaction has committed/rolled back.
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+            stats = result if isinstance(result, dict) else {}
+            emit("retention_pruned", duration_ms=round((perf_counter() - started) * 1000, 3),
+                 span_retention_hours=span_retention_hours, before=to_iso(cutoff), **stats)
+            # Catch up a backlog with small commits and a pause for collectors.
+            delay = 1 if stats.get("more") else 60
+        except Exception as exc:
+            delay = 5
+            emit("retention_prune_failed", error=str(exc), error_type=type(exc).__name__,
+                 traceback=traceback.format_exc(), retry_after_s=delay,
+                 before=to_iso(cutoff), duration_ms=round((perf_counter() - started) * 1000, 3))
 
 
 async def report_loop(reporter, store, emit, *, poll_s):
     while True:
-        for msg_id in await asyncio.to_thread(store.pending_reports, reporter.url, now_utc()):
-            result = await reporter.report(msg_id)
-            await asyncio.to_thread(store.delivery_result, msg_id, result["status"], now_utc())
-            response = result.get("response") or {}
-            emit("rca_report_result", msg_id=msg_id, status=result["status"],
-                 attempts=result["attempts"], cached=result["cached"],
-                 incident_id=response.get("incident_id"), attached=response.get("attached"))
+        try:
+            pending = await asyncio.to_thread(store.pending_reports, reporter.url, now_utc())
+        except Exception as exc:
+            emit("rca_report_failed", stage="pending_reports", error=str(exc),
+                 error_type=type(exc).__name__, traceback=traceback.format_exc(), retry_after_s=poll_s)
+        else:
+            for msg_id in pending:
+                try:
+                    result = await reporter.report(msg_id)
+                    await asyncio.to_thread(store.delivery_result, msg_id, result["status"], now_utc())
+                    response = result.get("response") or {}
+                    emit("rca_report_result", msg_id=msg_id, status=result["status"],
+                         attempts=result["attempts"], cached=result["cached"],
+                         incident_id=response.get("incident_id"), attached=response.get("attached"))
+                except Exception as exc:
+                    emit("rca_report_failed", stage="report_card", msg_id=msg_id, error=str(exc),
+                         error_type=type(exc).__name__, traceback=traceback.format_exc(), retry_after_s=poll_s)
         await asyncio.sleep(poll_s)
 
 

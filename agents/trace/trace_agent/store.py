@@ -12,6 +12,23 @@ from typing import Any
 from common.envelope import parse_card
 
 
+SQLITE_TIMEOUT_S = 30.0
+
+
+def connect_sqlite(path, *, timeout_s=SQLITE_TIMEOUT_S):
+    """Share the busy timeout across evidence and RCA receipt connections."""
+    return sqlite3.connect(path, timeout=timeout_s)
+
+
+def sqlite_busy(error):
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return str(error).lower() in {
+        "database is locked", "database table is locked", "database schema is locked",
+    }
+
+
 def _utc_ms(value: datetime | str) -> str:
     if isinstance(value, str):
         value = datetime.fromisoformat(value)
@@ -51,8 +68,8 @@ class SQLiteEvidenceStore:
             """)
 
     @contextmanager
-    def _connect(self):
-        connection = sqlite3.connect(self._path)
+    def _connect(self, *, timeout_s=SQLITE_TIMEOUT_S):
+        connection = connect_sqlite(self._path, timeout_s=timeout_s)
         try:
             with connection:
                 yield connection

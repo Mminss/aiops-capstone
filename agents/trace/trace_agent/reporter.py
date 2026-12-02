@@ -14,7 +14,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from .mcp_retry import CallUnavailable, call_with_retry
-from .store import SQLiteEvidenceStore
+from .store import SQLiteEvidenceStore, connect_sqlite
 
 
 class RcaMcpTransport:
@@ -76,7 +76,7 @@ class RcaReporter:
         self.transport = transport if transport is not None else RcaMcpTransport(url)
         self.receipt_path = Path(receipt_path)
         self.receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.receipt_path)) as db, db:
+        with closing(connect_sqlite(self.receipt_path)) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS rca_receipts (
                     destination TEXT NOT NULL, msg_id TEXT NOT NULL,
@@ -86,7 +86,7 @@ class RcaReporter:
             """)
 
     def _receipt(self, msg_id):
-        with closing(sqlite3.connect(self.receipt_path)) as db:
+        with closing(connect_sqlite(self.receipt_path)) as db:
             row = db.execute(
                 "SELECT response_json FROM rca_receipts WHERE destination=? AND msg_id=?",
                 (self.url, msg_id),
@@ -95,7 +95,7 @@ class RcaReporter:
 
     def _remember(self, msg_id, response):
         payload = json.dumps(response, ensure_ascii=False, allow_nan=False)
-        with closing(sqlite3.connect(self.receipt_path)) as db, db:
+        with closing(connect_sqlite(self.receipt_path)) as db, db:
             db.execute("""
                 INSERT INTO rca_receipts VALUES (?, ?, ?) ON CONFLICT DO NOTHING
             """, (self.url, msg_id, payload))

@@ -1,7 +1,10 @@
 """실환경 Span 보관, 처리 구간, RCA 재전송 대기를 같은 SQLite에 저장한다."""
 
 import json
+import math
+import sqlite3
 from datetime import timedelta
+from time import perf_counter
 
 from aiops_common.envelope import to_iso
 
@@ -25,10 +28,13 @@ class LiveStore(SQLiteEvidenceStore):
                 CREATE TABLE IF NOT EXISTS live_windows (
                     start_ts TEXT PRIMARY KEY, end_ts TEXT, status TEXT, detail TEXT
                 );
+                CREATE INDEX IF NOT EXISTS live_window_retention ON live_windows(end_ts);
                 CREATE TABLE IF NOT EXISTS live_service_windows (
                     service TEXT, start_ts TEXT, end_ts TEXT, status TEXT, detail TEXT,
                     PRIMARY KEY(service, start_ts)
                 );
+                CREATE INDEX IF NOT EXISTS live_service_window_retention
+                    ON live_service_windows(end_ts);
                 CREATE TABLE IF NOT EXISTS live_window_services (service TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS live_delivery (
                     msg_id TEXT PRIMARY KEY, status TEXT, next_try TEXT
@@ -208,19 +214,62 @@ class LiveStore(SQLiteEvidenceStore):
             db.execute("INSERT OR REPLACE INTO live_delivery VALUES (?, ?, ?)",
                        (msg_id, status, to_iso(now + timedelta(seconds=30))))
 
-    def prune(self, before):
-        # 같은 Trace의 부모만 따로 지우지 않는다. 카드와 수신 기록은 보존한다.
-        with self._connect() as db:
-            db.execute("""DELETE FROM live_spans WHERE trace_id IN (
-                SELECT DISTINCT old.trace_id FROM live_spans old
+    def prune(self, before, *, batch_size=500, statement_budget_s=0.25):
+        """Commit small row batches; never expire parents of a retained Span.
+
+        A fully expired Trace may be drained over several batches. Cards,
+        incident bindings and receipts are not retention targets.
+        """
+        if type(batch_size) is not int or not 1 <= batch_size <= 2000:
+            raise ValueError("batch_size must be an integer in 1..2000")
+        if (isinstance(statement_budget_s, bool) or not isinstance(statement_budget_s, (int, float))
+                or not math.isfinite(statement_budget_s) or statement_budget_s <= 0):
+            raise ValueError("statement_budget_s must be finite and positive")
+        cutoff = to_iso(before)
+        span_statement = ("live_spans", """DELETE FROM live_spans WHERE rowid IN (
+                SELECT old.rowid FROM live_spans old INDEXED BY live_span_retention
                 WHERE old.start_ts<? AND NOT EXISTS (
                     SELECT 1 FROM live_spans recent
                     WHERE recent.trace_id=old.trace_id AND recent.start_ts>=?
-                ) LIMIT 2000
-            )""", (to_iso(before), to_iso(before)))
-            db.execute("DELETE FROM live_windows WHERE end_ts<?", (to_iso(before),))
-            db.execute("DELETE FROM live_service_windows WHERE end_ts<?", (to_iso(before),))
-            db.execute("DELETE FROM live_latency_observations WHERE window_to<?", (to_iso(before),))
+                ) ORDER BY old.start_ts LIMIT ?
+            )""", (cutoff, cutoff, batch_size))
+        statements = []
+        for table, column in (("live_windows", "end_ts"), ("live_service_windows", "end_ts"),
+                              ("live_latency_observations", "window_to")):
+            statements.append((table, f"""DELETE FROM {table} WHERE rowid IN (
+                SELECT rowid FROM {table} WHERE {column}<=? ORDER BY {column} LIMIT ?
+            )""", (cutoff, batch_size)))
+        statements.append(span_statement)
+        result = {"deleted_rows": dict.fromkeys((item[0] for item in statements), 0),
+                  "batch_size": batch_size, "budget_exhausted": [], "more": False}
+        windows_remaining = False
+        for table, sql, parameters in statements:
+            if table == "live_spans" and windows_remaining:
+                # Remove old coverage before draining any expired Trace. Otherwise
+                # a partly deleted Trace could still appear completely collected.
+                break
+            try:
+                # Maintenance gives foreground writers priority instead of waiting 30s.
+                with self._connect(timeout_s=0.25) as db:
+                    deadline = perf_counter() + statement_budget_s
+                    db.set_progress_handler(lambda: int(perf_counter() >= deadline), 1000)
+                    try:
+                        count = db.execute(sql, parameters).rowcount
+                    finally:
+                        # Also remove on interruption, before rollback/commit runs.
+                        db.set_progress_handler(None, 0)
+                result["deleted_rows"][table] = count
+                result["more"] |= count == batch_size
+                if table in {"live_windows", "live_service_windows"} and count == batch_size:
+                    windows_remaining = True
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT:
+                    raise
+                result["budget_exhausted"].append(table)
+                result["more"] = True
+                if table in {"live_windows", "live_service_windows"}:
+                    windows_remaining = True
+        return result
 
 
 class ScopedLiveStore:
