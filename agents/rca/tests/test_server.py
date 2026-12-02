@@ -350,10 +350,12 @@ def test_outcome_plus_one_resolves_and_stores_evaluation(monkeypatch, capsys):
     assert args["symptom"] == query == inc["symptom"] and query
     assert args["recovery_s"] == 95 and args["confidence"] == inc["confidence"] and args["status"] == "resolved"
     assert "resource_shortage" in args["refuted_causes"] and all(isinstance(c, str) for c in args["refuted_causes"])
-    # 보상 공식 (SPEC 9절): Δlat (820−210)/820 · ΔSLO 없음 0 · A3 cost 0.2 · disruption 0.3 + side_effect 1개 × 0.2 · 95/120 · 예측으로 열려 L2 → pro 1
+    # 보상 공식 (SPEC 9절): Δlat (820−500)/820 (after 210 은 정상 기준 500 으로 올림, #75) · ΔSLO 없음 0 · A3 cost 0.2 · disruption 0.3 + side_effect 1개 × 0.2
+    # · 95/120 · 예측으로 열려 L2 → pro 1
     w = planner.load_policy()["reward"]
-    expect = round(w["w_lat"] * (820 - 210) / 820 - w["w_res"] * 0.2 - w["w_dis"] * 0.5 - w["w_rec"] * 95 / 120 + w["w_pro"] * 1, 4)
-    assert expect == pytest.approx(0.324, abs=1e-3)
+    lat = (820 - max(210, w["normal_p99_ms"])) / 820
+    expect = round(w["w_lat"] * lat - w["w_res"] * 0.2 - w["w_dis"] * 0.5 - w["w_rec"] * 95 / 120 + w["w_pro"] * 1, 4)
+    assert expect == pytest.approx(0.218, abs=1e-3)
     assert args["actions"] == [{"action_id": "A3", "t0": inc["actions"][0]["t0"], "outcome": 1, "reward": expect,
                                 "side_effect": ["pod 재시작 1회"]}]                 # 검증 카드 값 그대로
     assert inc["actions"][0]["reward"]["reward"] == expect and inc["actions"][0]["reward"]["terms"]["dis"] == -0.5
@@ -366,7 +368,8 @@ def test_outcome_plus_one_resolves_and_stores_evaluation(monkeypatch, capsys):
     assert before == 0.6
     assert planner.default().cell("memory_leak", 2)["A3"] == round((1 - alpha) * 0.6 + alpha * expect, 4)
     out = capsys.readouterr().out
-    assert "점수표 memory_leak/L2/A3 outcome=+1 reward=+0.32 (slo +0.00 lat +0.74 res -0.20 dis -0.50 rec -0.79 pro +1)" in out
+    assert "검증 before/after p99_ms 820 → 210 · error_rate 없음 → 없음" in out                 # (#75) 보상 재료 로그
+    assert "점수표 memory_leak/L2/A3 outcome=+1 reward=+0.22 (slo +0.00 lat +0.39 res -0.20 dis -0.50 rec -0.79 pro +1)" in out
     assert "store_evaluation 보냄 status=resolved executed=true" in out and "Knowledge 저장 됨" in out
 
 
@@ -775,7 +778,8 @@ def formula_reward(outcome, side_effects=0):
     if outcome == -1:
         return -1.0
     cost = -w["w_res"] * 0.2 - w["w_dis"] * min(1.0, 0.3 + side_effects * w["side_effect_penalty"]) - w["w_rec"] * 95 / 120
-    return round(cost, 4) if outcome == 0 else round(cost + w["w_lat"] * (820 - 210) / 820 + w["w_pro"] * 1, 4)
+    lat = (820 - max(210, w["normal_p99_ms"])) / 820                 # (#75) after 210 은 정상 기준 500 으로 올려 (820−500)/820
+    return round(cost, 4) if outcome == 0 else round(cost + w["w_lat"] * lat + w["w_pro"] * 1, 4)
 
 
 def test_revised_minus_one_after_resolved_rolls_back_and_corrects(monkeypatch, capsys):

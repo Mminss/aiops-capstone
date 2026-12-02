@@ -58,13 +58,16 @@ action_params:          # dry-run 템플릿의 <value> 등을 채우는 값 (<na
     max_value: 4Gi      # 새 값이 현재 이하가 되면(이미 max 이상) dry-run ok False → 게이트 3 block
 
 reward:                 # 보상 공식 (rca/reward.py, SPEC 9절). R = w_slo·ΔSLO + w_lat·Δlat − w_res·C_res − w_dis·I_dis − w_rec·T_rec + w_pro·proactive, [−1, 1]
-  w_slo: 0.3            # ΔSLO = (before.error_rate − after.error_rate) / max(before.error_rate, epsilon), [−1, 1]
-  w_lat: 0.3            # Δlat = (before.p99_ms − after.p99_ms) / before.p99_ms, [−1, 1]
+  w_slo: 0.3            # ΔSLO = (b − a) / b, b = max(before.error_rate, normal_error_rate), a = max(after.error_rate, normal_error_rate), [−1, 1]
+  w_lat: 0.3            # Δlat = (b − a) / b, b = max(before.p99_ms, normal_p99_ms), a = max(after.p99_ms, normal_p99_ms), [−1, 1]
   w_res: 0.1            # C_res = 카탈로그 cost
   w_dis: 0.2            # I_dis = 카탈로그 disruption + side_effect 목록 길이 × side_effect_penalty, 최대 1
   w_rec: 0.1            # T_rec = decided_at_s / max_wait_s, [0, 1]
   w_pro: 0.3            # proactive = 예측 카드로 열렸고 max_level < proactive_level 이면 1
   epsilon: 1.0e-6       # 0 나누기 방지
+  normal_p99_ms: 500        # (12/02, #75) ΔSLO·Δlat 의 하한(floor). common/policy.yaml normal 의 max_p99_ms·max_error_rate 와 같은 값 (Metric is_normal 기준).
+  normal_error_rate: 0.001  #   before·after 가 이 아래면 이 값으로 올려서 비율을 낸다 — 비율만 보면 조치 전·후가 둘 다 정상 범위인데도 후가 2배면 −1 이 됐다
+                            #   (12/02 INC-007: A3 resolved 인데 lat −1.00, reward −0.13). 정상 안의 움직임은 0, 비정상 → 정상 이득은 기준값까지만 친다
   side_effect_penalty: 0.2
   max_wait_s_default: 120   # start_verification 응답에 max_wait_s 가 없을 때
   proactive_level: 3    # 장애가 이 단계 이상으로 간 적이 있으면 proactive 0
