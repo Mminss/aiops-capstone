@@ -849,7 +849,7 @@ def test_approval_timeout_moves_to_next_candidate(wait_mode, monkeypatch, capsys
     async def main():
         inc = await pipeline.run(incident(log_prediction(), metric_prediction()), now=NOW)
         assert inc.status == "awaiting_approval" and inc.approval_timer is not None
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.6)                                        # 기한 0.1 + 여유 0.5
         return inc
 
     inc = asyncio.run(main())
@@ -877,7 +877,7 @@ def test_approval_timeout_path_marks_pipeline_running_and_escalates_on_exception
         assert inc.status == "awaiting_approval" and inc.pipeline_running is False
         from datetime import datetime, timezone
         inc.last_card_at = datetime.now(timezone.utc)      # 타이머 경로의 escalate 는 실제 시각 기준 — 마지막 카드(NOW, 과거)로 두면 바로 닫힌다
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.6)                                        # 기한 0.1 + 여유 0.5
         return inc
 
     inc = asyncio.run(main())
@@ -940,7 +940,7 @@ def test_escalate_close_deadline_counts_from_last_card(monkeypatch, capsys):
         inc.last_card_at = NOW - timedelta(seconds=0.4)                # 마지막 카드는 0.4초 전 → 0.1초 남음
         await pipeline.run(inc, now=NOW)
         assert inc.status == "escalated" and inc.is_open
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.6)                                        # 남은 기한 0.1 + 여유 0.5
         return inc
 
     inc = asyncio.run(main())
@@ -952,18 +952,18 @@ def test_touch_escalated_rearms_close_timer(monkeypatch, capsys):
     """escalated 에 카드가 붙으면(server 가 touch_escalated) 닫기까지 다시 close_s — 그 전엔 안 닫힌다."""
     fake_agents(monkeypatch)
     real = pipeline.load_policy
-    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 0.3})
+    monkeypatch.setattr(pipeline, "load_policy", lambda: {**real(), "escalated_close_s": 2.0})   # 모든 기한과 sleep 사이 0.5초 이상
     ev17_only = [e for e in metric_prediction()["evidence"] if e["ev_code"] == "EV-17"]
 
     async def main():
         inc = await pipeline.run(incident(metric_prediction(evidence=ev17_only)), now=NOW)
         first_timer = inc.escalate_timer
-        await asyncio.sleep(0.15)
-        pipeline.touch_escalated(inc)                                   # 카드 붙음 → 지금부터 0.3초
+        await asyncio.sleep(1.0)
+        pipeline.touch_escalated(inc)                                   # 1.0초: 카드 붙음 (기한 2.0 까지 1.0 남음) → 지금부터 2.0초(기한 3.0)
         assert inc.escalate_timer is not first_timer
-        await asyncio.sleep(0.25)                                       # 원래 기한(0.3) 은 지났지만 아직 열려 있어야 한다
+        await asyncio.sleep(1.5)                                        # 2.5초: 원래 기한(2.0)은 0.5 전에 지났지만 새 기한(3.0)까지 0.5 남아 아직 열려 있어야 한다
         still_open = inc.is_open
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(1.0)                                        # 3.5초: 새 기한 + 0.5 → 닫힘
         return inc, still_open, first_timer
 
     inc, still_open, first_timer = asyncio.run(main())
@@ -987,7 +987,7 @@ def test_diagnosing_expires_after_diagnosing_close_s(monkeypatch, capsys):
         timer = inc.diagnosing_timer
         await pipeline.run(inc, now=NOW)                                # 재진단으로 또 diagnosing — 타이머는 그대로 (만료를 미루지 않는다)
         assert inc.diagnosing_timer is timer
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.6)                                        # 기한 0.1 + 여유 0.5
         return inc
 
     inc = asyncio.run(main())
@@ -1010,11 +1010,11 @@ def test_diagnosing_timer_does_nothing_once_incident_moved_on(monkeypatch, capsy
         inc.cards.append(parse_card(metric_prediction())[0])
         inc.level = 2
         inc.pipeline_running = True                                     # server 가 돌리는 중인 것처럼
-        await asyncio.sleep(0.2)                                        # 기한은 지났지만 pipeline_running 이라 기다린다
+        await asyncio.sleep(0.6)                                        # 기한(0.1)은 0.5 전에 지났지만 pipeline_running 이라 기다린다
         assert inc.is_open and inc.status == "diagnosing"
         await settle(await pipeline.run(inc, now=NOW))                  # memory_leak → A3 verifying
         inc.pipeline_running = False
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.7)                                        # 타이머 폴링 간격 0.2 + 여유 0.5
         return inc
 
     inc = asyncio.run(main())
@@ -1190,8 +1190,8 @@ def rechecks_of(calls, start=0):
     return [(ag, t) for ag, t, _ in calls[start:] if t in ("get_series", "get_baseline", "get_evidence", "get_burn_rate") and ag in ("metric", "trace")]
 
 
-def run_recheck(inc, now, wait=0.2):
-    """escalated 로 두고 닫기 타이머(0.1초) + 닫기 전 확인이 한 번 돌 때까지."""
+def run_recheck(inc, now, wait=0.6):
+    """escalated 로 두고 닫기 타이머(0.1초) + 닫기 전 확인이 돌 때까지 (기한 0.1 + 여유 0.5. 보류면 그 사이 몇 번 더 돈다 — 로그는 `in` 으로 본다)."""
     async def main():
         await pipeline.run(inc, now=now)
         await asyncio.sleep(wait)
@@ -1207,16 +1207,16 @@ def test_escalated_close_is_held_while_trace_still_shows_delay(monkeypatch, caps
     확인 재료는 metric.get_series(최근 300초, p99_ms·error_rate) · metric.get_baseline(at=opened_at) · trace.get_evidence(최근 300초) — get_burn_rate 는 안 부른다."""
     from datetime import datetime, timezone
     calls = recheck_agents(monkeypatch, trace=("EV-12",))
-    inc, now = escalated_now(monkeypatch)
+    inc, now = escalated_now(monkeypatch, close_s=1.0)                 # 확인 횟수를 세므로 기한(1.0·2.0)과 sleep 사이 0.5 이상
 
     async def main():
         await pipeline.run(inc, now=now)
         assert inc.status == "escalated" and inc.is_open and inc.escalate_timer is not None
         after_run = len(calls)
-        await asyncio.sleep(0.25)                                       # 0.1 · 0.2 두 번 확인 → 둘 다 보류
+        await asyncio.sleep(1.5)                                        # 1.0 에 한 번 확인 → 보류 (다음 확인 2.0 까지 0.5 남음)
         held_at, timer = inc.close_held_at, inc.escalate_timer
         assert inc.is_open and held_at is not None and timer is not None and not timer.done()
-        # 재진단으로 다시 escalate 돼도 보류 시각이 기준에 들어가 바로 닫기 확인을 돌지 않는다 (close_s 뒤)
+        # 재진단으로 다시 escalate 돼도 보류 시각이 기준에 들어가 바로 닫기 확인을 돌지 않는다 (보류 뒤 close_s — 지금은 0.5 남음)
         n = len(calls)
         pipeline.escalate(inc, "원인 없음 (원인 불명)", pipeline.load_policy(), datetime.now(timezone.utc))
         await asyncio.sleep(0.01)                                       # 보류 시각 기준이 아니면(마지막 카드 기준) 기한이 지나 바로 확인을 돌았을 것
@@ -1225,7 +1225,7 @@ def test_escalated_close_is_held_while_trace_still_shows_delay(monkeypatch, caps
 
     after_run = asyncio.run(main())
     assert inc.status == "escalated" and inc.closed_at is None
-    assert rechecks_of(calls, after_run) == [("metric", "get_series"), ("metric", "get_baseline"), ("trace", "get_evidence")] * 2
+    assert rechecks_of(calls, after_run) == [("metric", "get_series"), ("metric", "get_baseline"), ("trace", "get_evidence")]
     se, ba, tr = (a for ag, t, a in calls[after_run:after_run + 3])
     assert se["service"] == "ts-order-service" and se["metrics"] == ["p99_ms", "error_rate"] and se["step_s"] == 5
     f, t = (datetime.fromisoformat(se[k].replace("Z", "+00:00")) for k in ("from", "to"))
@@ -1233,7 +1233,7 @@ def test_escalated_close_is_held_while_trace_still_shows_delay(monkeypatch, caps
     assert ba == {"service": "ts-order-service", "at": pipeline.iso(inc.opened_at), "incident_id": inc.incident_id}   # 평소 = 장애 열린 시각 기준
     assert set(tr) == {"service", "incident_id", "from", "to"} and tr["from"] == se["from"] and tr["to"] == se["to"]
     out = capsys.readouterr().out
-    assert f"{inc.incident_id} 닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12 (0.1초 뒤 다시 확인)" in out
+    assert f"{inc.incident_id} 닫기 보류 — 아직 이상: trace 최근 300초 증거 EV-12 (1초 뒤 다시 확인)" in out
     assert METRIC_HEAD + "p99_ms 최근 중앙값 90 (점 13개) / 평소 p50 80 (기준 ≥ 180) 정상 · error_rate 최근 중앙값 0 (점 13개) / 평소 p50 0 (기준 ≥ 0.01) 정상" in out
     assert "escalated 닫음" not in out
 
@@ -1246,7 +1246,7 @@ def test_recovered_recent_values_close_even_if_burn_rate_1h_is_high(monkeypatch,
     async def main():
         await pipeline.run(inc, now=now)
         n = len(calls)
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.6)                                        # 기한 0.1 + 여유 0.5
         return n
 
     after_run = asyncio.run(main())
@@ -1273,7 +1273,7 @@ def test_mostly_high_with_one_normal_last_point_holds(monkeypatch, capsys):
     """(#62 리뷰) 대부분 높음 + 마지막 한 점만 정상 → 중앙값이 높다 → 보류 (전에는 마지막 점만 봐서 닫혔다). 로그에 중앙값·점 개수·p50·기준."""
     recheck_agents(monkeypatch, series={"p99_ms": pts(420.0, **{"11": 85.0}), "error_rate": pts(0.0)})
     inc, now = escalated_now(monkeypatch)
-    run_recheck(inc, now, wait=0.15)
+    run_recheck(inc, now)
     assert inc.is_open
     out = capsys.readouterr().out
     assert "닫기 보류 — 아직 이상: p99_ms 최근 중앙값 420 (점 12개) ≥ 평소 p50 80 × 2 (+100 이상) (0.1초 뒤 다시 확인)" in out
@@ -1285,7 +1285,7 @@ def test_baseline_with_past_incident_uses_p50_not_p95(monkeypatch, capsys):
     recheck_agents(monkeypatch, series={"p99_ms": pts(300.0), "error_rate": pts(0.0)},
                    baseline={"p99_ms": {"p50": 80.0, "p95": 500.0}, "error_rate": {"p50": 0.0, "p95": 0.2}})
     inc, now = escalated_now(monkeypatch)
-    run_recheck(inc, now, wait=0.15)
+    run_recheck(inc, now)
     assert inc.is_open
     out = capsys.readouterr().out
     assert "닫기 보류 — 아직 이상: p99_ms 최근 중앙값 300 (점 12개) ≥ 평소 p50 80 × 2 (+100 이상)" in out and "p95" not in out.split("닫기 전 확인 metric")[1].split("\n")[0]
@@ -1399,7 +1399,7 @@ def test_escalated_one_recheck_failing_uses_the_other(monkeypatch, capsys):
     """metric 만 실패하고 trace 가 EV-12 를 주면 보류, trace 만 실패하고 최근 값이 정상이면 닫는다."""
     recheck_agents(monkeypatch, trace=("EV-12",), down=("metric",))
     inc, now = escalated_now(monkeypatch)
-    run_recheck(inc, now, wait=0.15)
+    run_recheck(inc, now)
     assert inc.is_open
     recheck_agents(monkeypatch, down=("trace",))
     inc2, now2 = escalated_now(monkeypatch)
@@ -1411,7 +1411,7 @@ def test_escalated_closes_after_max_open_even_if_still_abnormal(monkeypatch, cap
     """끝없이 열려 있지 않게 — 열린 뒤 escalated_max_open_s 를 넘으면 아직 이상이어도 (확인 없이) 닫는다."""
     calls = recheck_agents(monkeypatch, trace=("EV-12",))
     inc, now = escalated_now(monkeypatch, escalated_max_open_s=0.45)
-    run_recheck(inc, now, wait=0.7)
+    run_recheck(inc, now, wait=1.0)                                     # 0.1·0.2·0.3·0.4 보류, 0.5 에 닫힘 + 여유 0.5
     assert inc.status == "escalated" and inc.closed_at is not None
     out = capsys.readouterr().out
     assert out.count("닫기 보류") >= 2
@@ -1426,7 +1426,7 @@ def test_recheck_off_when_window_is_null(monkeypatch, capsys):
     async def main():
         await pipeline.run(inc, now=now)
         n = len(calls)
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.6)                                        # 기한 0.1 + 여유 0.5
         return n
 
     n = asyncio.run(main())
@@ -1504,3 +1504,140 @@ def test_cached_tool_response_keeps_cause_across_reruns(monkeypatch, capsys):
     asyncio.run(pipeline.run(inc, now=NOW + timedelta(seconds=120)))
     assert inc.cause == "network_delay" and inc.confidence == 0.8 and inc.silent_agents == []
     assert "trace.get_evidence 확인 불가 — 직전 응답(120초 전) 사용" in capsys.readouterr().out
+
+
+# ---- (12/02 #68) 파이프라인이 다시 돌 때 앞 바퀴의 actions 는 action_history 에 쌓인다 (rollback_command 포함) ----
+def test_rerun_keeps_previous_actions_in_history(monkeypatch, capsys):
+    fake_agents(monkeypatch)
+    inc = run(incident(log_prediction(), metric_prediction()))                        # A11 거절 → A3 dry-run → verifying
+    first = dict(inc.actions[0])
+    assert first["action_id"] == "A3" and "rollback_command" in first and inc.action_history == []
+    run(inc)                                                                            # 다시 돈다 (dry-run 이라 재실행 금지 대상 아님)
+    assert [a["action_id"] for a in inc.actions] == ["A3"] and len(inc.action_history) == 1
+    kept = inc.action_history[0]
+    assert kept["superseded_at"] == "2026-11-09T05:22:00.000Z" and kept["t0"] == first["t0"]
+    assert kept["rollback_command"] == first["rollback_command"] and kept["dry_run"] == first["dry_run"]
+    assert {k: v for k, v in kept.items() if k != "superseded_at"} == first
+    assert inc.view()["action_history"] is inc.action_history
+    run(inc)                                                                            # 세 번째 — 게이트 4(10분 안 3번째) 로 A3 도 승인 대기 → 거절 → 후보 없음
+    assert [a["action_id"] for a in inc.action_history] == ["A3", "A3"] and inc.actions == [] and inc.status == "escalated"
+    assert "앞 조치 A3 를 action_history 에 보존 (누적 2개) — 다시 진단" in capsys.readouterr().out       # 이번 바퀴에 조치가 없어도 앞 기록은 남는다
+
+
+# ---- (12/02 #67) 호출자가 1곳인 서비스의 network_delay — 오탐 확인 세트 (이슈 요청) ----
+AUTH, GW, ROUTE = "ts-auth-service", "ts-gateway-service", "ts-route-service"
+
+
+def ev12_card(msg_id, svc, caller, callee, p95=1519, base=183):
+    ev = {"id": f"{msg_id}-ev", "ev_code": "EV-12", "detail": f"{caller} -> {callee} p95 {p95}ms (baseline {base}ms, {p95 / base:.2f}배)",
+          "data": {"caller": caller, "callee": callee, "p95_ms": p95, "baseline": {"p95_ms": base}}}
+    return trace_detection(msg_id=msg_id, service=svc, evidence=[ev])
+
+
+def auth_incident(*trace_cards, ev01=True):
+    """12/02 INC-20261201-002 모양: EV-01 p99 248→2485ms (+ Trace 카드들). 실환경 Trace 처럼 카드 service = callee."""
+    cards = []
+    if ev01:
+        cards.append(metric_prediction(msg_id="met-auth", service=AUTH, evidence=[
+            {"id": "met-ev-auth", "ev_code": "EV-01", "detail": "p99 248ms → 2485ms", "data": {"metric": "p99_ms", "value": 2485, "baseline": 248}}]))
+    inc = incident(*cards, *trace_cards)
+    inc.service, inc.level = AUTH, 2
+    return inc
+
+
+def trace_answers(monkeypatch, by_service: dict):
+    """trace.get_evidence 를 service 별로 (없으면 빈 응답), 나머지 도구는 증거 없는 정상 응답. 호출한 service 목록을 돌려준다."""
+    calls = []
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        if (agent, tool) == ("trace", "get_evidence"):
+            calls.append(args["service"])
+            return {"type": "none", "source": "trace", "context": {"data_mode": "tempo_live"}, "evidence": by_service.get(args["service"], [])}
+        if (agent, tool) == ("metric", "start_verification"):
+            return {"accepted": True, "max_wait_s": 120}
+        return {"type": "none", "source": agent, "evidence": [], "context": {}}
+
+    monkeypatch.setattr(clients, "acall", acall)
+    return calls
+
+
+def refuted(inc):
+    return {r["cause"]: r["reason"] for r in inc.refuted_causes}
+
+
+def test_auth_single_caller_shape_reaches_network_delay_0_8(monkeypatch, capsys):
+    """이슈의 실제 수치: gateway → auth p95 1519ms(평소 183ms, 8.3배) + p99 248→2485ms, caller 는 gateway 하나 → 0.7 이 아니라 0.8."""
+    calls = trace_answers(monkeypatch, {})
+    inc = run(auth_incident(ev12_card("tr-auth", AUTH, GW, AUTH)))
+    assert inc.cause == "network_delay" and inc.confidence == 0.8 and inc.cause_reason is None
+    assert inc.status == "escalated" and inc.note == "원인 network_delay — 자동 조치 없음(정의된 조치 없음), 사람 확인 필요"
+    assert calls == [AUTH, GW]
+    assert inc.single_caller_check["result"] == "isolated" and inc.view()["single_caller_check"]["caller"] == GW
+    assert [(d["evidence_id"], d["basis"]) for d in inc.view()["derived_evidence"]] == [(f"rca-ev13-{AUTH}", "single_caller")]
+    assert {r["evidence_id"] for r in inc.evidence_refs} >= {"met-ev-auth", "tr-auth-ev", f"rca-ev13-{AUTH}"}
+    out = capsys.readouterr().out
+    assert f"단일 호출자 확인 (isolated): caller {GW} 의 다른 구간은 정상 — 지연이 {GW} → {AUTH} 구간에 한정 (EV-13 자리 보강)" in out
+    assert "EV-13 생성 (single_caller)" in out and "진단: cause=network_delay confidence=0.8" in out
+
+
+def test_normal_window_without_ev12_is_not_network_delay(monkeypatch, capsys):
+    """정상 구간(EV-12 없음): EV-01 만으론 network_delay 후보가 아니다 — caller 쪽 조회도 없다."""
+    calls = trace_answers(monkeypatch, {})
+    inc = run(auth_incident())
+    assert inc.cause is None and refuted(inc)["network_delay"] == "필수 EV-12 없음"
+    assert calls == [AUTH] and inc.single_caller_check is None and inc.derived_evidence == []
+
+
+@pytest.mark.parametrize("how", ["trace_query", "received_card"])
+def test_gateway_itself_slow_keeps_auth_at_0_7(monkeypatch, capsys, how):
+    """gateway 자체가 느림 — gateway → auth 와 gateway → route 모두 EV-12. 데모 모드(gateway 조회가 gateway → route 를 줌)든
+    실환경(route 카드로 RCA 에 와 있음)이든 auth 는 보강 없이 0.7 → 신뢰도 부족."""
+    gw_route = ev12_card("tr-route", ROUTE, GW, ROUTE)
+    calls = trace_answers(monkeypatch, {GW: gw_route["evidence"]} if how == "trace_query" else {})
+    inc = auth_incident(ev12_card("tr-auth", AUTH, GW, AUTH))
+    if how == "received_card":
+        assert inc.store.attach_or_open(parse_card(gw_route)[0], 0, NOW) is None       # route 로 온 Trace 카드 — Level 0 보관
+    run(inc)
+    assert inc.cause is None and inc.cause_reason == "신뢰도 부족" and inc.confidence == 0.7
+    assert inc.status == "escalated" and inc.note == "원인 없음 (신뢰도 부족)"
+    chk = inc.single_caller_check
+    assert chk["result"] == "caller_slow" and chk["other_segments"][0]["callee"] == ROUTE and inc.derived_evidence == []
+    assert chk["reason"].startswith(f"caller {GW} 자체가 느림 — {GW} → {ROUTE} 도 EV-12")
+    assert calls == [AUTH, GW]
+    assert "단일 호출자 확인 (caller_slow)" in capsys.readouterr().out
+
+
+def test_route_delay_without_auth_self_segment_is_not_auth_network_delay(monkeypatch, capsys):
+    """route 지연 중(gateway → route EV-12 가 RCA 에 와 있음)인데 auth 자기 구간 EV-12 는 없음 → auth 는 후보 아님, 다른 서비스 카드가 auth 로 새지 않는다."""
+    calls = trace_answers(monkeypatch, {})
+    inc = auth_incident()
+    inc.store.attach_or_open(parse_card(ev12_card("tr-route", ROUTE, GW, ROUTE))[0], 0, NOW)
+    run(inc)
+    assert inc.cause is None and refuted(inc)["network_delay"] == "필수 EV-12 없음"
+    assert calls == [AUTH] and inc.single_caller_check is None and not any(r["evidence_id"] == "tr-route-ev" for r in inc.evidence_refs)
+
+
+def test_order_memory_leak_shape_is_unchanged(monkeypatch, capsys):
+    """order 메모리 누수 모양(EV-05+EV-17, Trace 는 order → payment 하위 구간만) → memory_leak 그대로, caller 쪽 조회 없음."""
+    calls = fake_agents(monkeypatch)
+    inc = run(incident(log_prediction(), metric_prediction()))
+    assert inc.cause == "memory_leak" and inc.status == "verifying"
+    assert [args["service"] for ag, t, args in calls if (ag, t) == ("trace", "get_evidence")] == ["ts-order-service"]
+    assert inc.single_caller_check is None and inc.derived_evidence == []
+
+
+def test_route_two_callers_shape_is_unchanged(monkeypatch, capsys):
+    """기존 route 모양(gateway·basic 두 호출자) → EV-13(fan_in) 으로 0.8 그대로, caller 쪽 조회 없음."""
+    quiet_agents(monkeypatch)
+    inc = run(route_incident(2))
+    assert inc.cause == "network_delay" and inc.confidence == 0.8
+    assert inc.single_caller_check is None and [d["basis"] for d in inc.derived_evidence] == ["fan_in"]
+
+
+def test_auth_with_downstream_segment_is_refuted(monkeypatch, capsys):
+    """auth 자기 구간 + auth → auth-mysql 하위 구간: network_delay 는 반증(하위 지연의 전파), 단일 호출자 확인은 skipped(조회 없음)."""
+    calls = trace_answers(monkeypatch, {AUTH: ev12_card("tr-mysql", AUTH, AUTH, "ts-auth-mysql")["evidence"]})
+    inc = run(auth_incident(ev12_card("tr-auth", AUTH, GW, AUTH)))
+    assert refuted(inc)["network_delay"] == f"하위 구간 EV-12 있음 ({AUTH} → ts-auth-mysql) — 자기 구간 지연은 하위 지연의 전파 (downstream_dependency 쪽)"
+    assert inc.single_caller_check["result"] == "skipped" and calls == [AUTH]
+    assert "단일 호출자 확인 (skipped): 하위 구간 EV-12 있음" in capsys.readouterr().out

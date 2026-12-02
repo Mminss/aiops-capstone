@@ -2,7 +2,9 @@
 
 (11/30, #51) RCA 를 다시 띄우면 INC 번호가 001 부터 다시 시작해 그날 앞서 뽑은 결과 파일(data/INC-….json)이 덮어써졌다.
 IncidentStore.new_id 는 번호를 뽑을 때마다 {day, seq} 를 seq_path(기본 DATA_DIR/incident_seq.json)에 쓰고, 처음 뽑을 때 그 파일을 읽어 이어 간다.
-파일이 없거나 깨졌으면(JSON 아님·키 없음·형식 다름) 지금처럼 001 부터. 쓰기 실패는 로그만 (서버는 산다). 테스트는 conftest 가 DATA_DIR 을 tmp_path 로."""
+파일이 없거나 깨졌으면(JSON 아님·키 없음·형식 다름) 지금처럼 001 부터. 쓰기 실패는 로그만 (서버는 산다). 테스트는 conftest 가 DATA_DIR 을 tmp_path 로.
+(12/02) #68 action_history — pipeline.run 이 다시 돌 때 앞 actions 를 버리지 않고 쌓는다 (rollback_command 포함, get_incident 에 보임).
+       #67 derived_evidence · single_caller_check · store(IncidentStore 역참조) · IncidentStore.trace_ev12_received — evidence.check_single_caller 가 다른 서비스로 온 Trace 카드를 보기 위해."""
 import json
 import re
 from dataclasses import dataclass, field
@@ -34,6 +36,7 @@ class Incident:
     cause: str | None = None
     confidence: float | None = None
     actions: list = field(default_factory=list)
+    action_history: list = field(default_factory=list)          # (12/02 #68) 파이프라인이 다시 돌아 actions 가 새로 정해질 때 버리지 않고 여기 쌓는다 (rollback_command 포함, superseded_at 추가)
     refuted_causes: list[dict] = field(default_factory=list)   # [{cause, reason}] — cause.infer의 rejected
     silent_agents: list[str] = field(default_factory=list)      # 진단 때 응답 없던 에이전트
     cause_reason: str | None = None                              # cause가 None일 때 "원인 불명" | "신뢰도 부족"
@@ -54,7 +57,10 @@ class Incident:
     card_received: dict[str, datetime] = field(default_factory=dict, repr=False)   # msg_id → 카드를 받은 시각 (evidence.collect 가 앞 장애 카드의 나이를 본다)
     evidence_cache: dict = field(default_factory=dict, repr=False)   # (agent, tool) → {at, response}: 도구별 마지막 성공 응답. 이번 호출이 실패하면 evidence_reuse_s 안이면 재사용. view() 에는 안 넣는다
     previous: object = field(default=None, repr=False)           # previous_incident_id 의 Incident 객체 (attach_or_open 이 건다) — 앞 장애의 카드 증거를 이어받기 위해
+    store: object = field(default=None, repr=False)              # (12/02 #67) 이 장애를 연 IncidentStore (attach_or_open 이 건다) — 다른 서비스로 온 Trace 카드를 보기 위해 (trace_ev12_received). view 엔 없음
     inherited_evidence: list[dict] = field(default_factory=list)  # (11/30) 앞 장애 카드에서 이어받은 증거 [{source, evidence_id, ev_code, msg_id, from_incident}] — evidence.collect 가 채운다
+    derived_evidence: list[dict] = field(default_factory=list)    # (12/02 #67) RCA 가 EV-12 를 모아 만든 증거(EV-13) [{evidence_id, ev_code, basis, detail, data}] — fan_in(호출자 2곳 이상) · single_caller(호출자 1곳, 다른 구간 정상)
+    single_caller_check: dict | None = None                       # (12/02 #67) 자기 구간 호출자가 1곳일 때의 확인 결과 {caller, result: isolated|caller_slow|unavailable|skipped, reason, trace_query, received_cards, other_segments}. 안 했으면 None
     close_held_at: datetime | None = field(default=None, repr=False)   # (11/30) escalated 닫기 확인에서 "아직 이상" 으로 보류한 마지막 시각 — 닫기 타이머 기준에 들어간다
     last_run_at: datetime | None = None                          # 마지막 pipeline.run 시작 시각 — 카드가 붙을 때 재진단할지 보는 기준
     closed_at: datetime | None = None
@@ -110,12 +116,15 @@ class Incident:
             "refuted_causes": self.refuted_causes,
             "silent_agents": self.silent_agents,
             "actions": self.actions,
+            "action_history": self.action_history,
             "action_plan": self.action_plan,
             "gate_decisions": self.gate_decisions,
             "pending_approval": self.pending_approval,
             "note": self.note,
             "symptom": self.symptom,
             "inherited_evidence": self.inherited_evidence,
+            "derived_evidence": self.derived_evidence,
+            "single_caller_check": self.single_caller_check,
             "outcome": self.outcome,
             "evaluation": self.evaluation,
             "llm": self.llm,
@@ -197,6 +206,7 @@ class IncidentStore:
             self._keep(card, now)
             return None
         inc = Incident(self.new_id(now), card.service, level, now, opened_by=card.type)
+        inc.store = self
         for t, kept in self._take_kept(card.service, now):
             inc.cards.append(kept)
             inc.card_received[kept.msg_id] = t
@@ -210,6 +220,28 @@ class IncidentStore:
 
     def _keep(self, card: Envelope, now: datetime):
         self.kept.setdefault(card.service, []).append((now, card))
+
+    def trace_ev12_received(self, since: datetime, exclude: Incident | None = None) -> list[dict]:
+        """(12/02 #67) since 이후 RCA 가 받은 **다른 서비스**의 Trace 카드에 든 EV-12 — 열린·닫힌 장애의 카드(card_received 기준)와 Level 0 보관함(kept) 둘 다.
+        exclude(지금 진단 중인 장애)의 카드는 뺀다 (그건 이미 증거 집합에 있다). [{service, incident_id|None, received_at, evidence}].
+        실환경 Trace 는 카드 service 를 callee 로 보내므로, 어떤 caller 의 다른 하위 구간이 느린지는 그 callee 서비스로 온 카드에서만 보인다 — evidence.check_single_caller 가 쓴다."""
+        out = []
+        for inc in self.incidents.values():
+            if inc is exclude:
+                continue
+            for card in inc.cards:
+                at = inc.card_received.get(card.msg_id)
+                if card.source == "trace" and at is not None and at >= since:
+                    out.extend({"service": inc.service, "incident_id": inc.incident_id, "received_at": at, "evidence": ev}
+                               for ev in card.evidence if ev.ev_code == "EV-12")
+        for service, kept in self.kept.items():
+            if exclude is not None and service == exclude.service:
+                continue
+            for at, card in kept:
+                if card.source == "trace" and at >= since:
+                    out.extend({"service": service, "incident_id": None, "received_at": at, "evidence": ev}
+                               for ev in card.evidence if ev.ev_code == "EV-12")
+        return out
 
     def _take_kept(self, service: str, now: datetime) -> list[tuple[datetime, Envelope]]:
         """보관 중인 Level 0 카드 중 KEEP_SECONDS 안인 것을 (받은 시각, 카드) 로 꺼낸다 (보관함은 비운다)."""

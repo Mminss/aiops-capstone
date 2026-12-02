@@ -175,7 +175,9 @@ def test_ev13_derived_from_two_callers_to_same_callee(monkeypatch, capsys):
     made = es.by_code("EV-13")
     assert len(made) == 1 and made[0].source == "rca" and made[0].id == "rca-ev13-ts-route-service"
     assert made[0].detail == "ts-route-service 로 향하는 2개 호출자(ts-gateway-service, ts-basic-service)에서 구간 지연 — 전파"
-    assert made[0].data == {"callee": "ts-route-service", "callers": ["ts-gateway-service", "ts-basic-service"], "derived_from": "EV-12"}
+    assert made[0].data == {"callee": "ts-route-service", "callers": ["ts-gateway-service", "ts-basic-service"], "derived_from": "EV-12", "basis": "fan_in"}
+    assert inc.single_caller_check is None                                  # 호출자 2곳 — 단일 호출자 확인은 해당 없음
+    assert inc.derived_evidence == [{"evidence_id": "rca-ev13-ts-route-service", "ev_code": "EV-13", "basis": "fan_in", "detail": made[0].detail, "data": made[0].data}]
     assert "EV-13 생성" in capsys.readouterr().out
 
 
@@ -310,3 +312,154 @@ def test_no_previous_incident_or_reuse_off_adds_nothing(monkeypatch, capsys):
                                     NOW + timedelta(seconds=20), relink_s=600)
     assert third.previous is None and third.previous_incident_id is None
     assert asyncio.run(evidence.collect(third, now=NOW + timedelta(seconds=20), reuse_s=600)).by_code("EV-12") == []
+
+
+# ---- (12/02 #67) 단일 호출자 확인: 자기 구간 EV-12 의 caller 가 1곳이면 그 caller 의 다른 구간을 보고 정상이면 EV-13(basis single_caller) ----
+AUTH, GW, ROUTE = "ts-auth-service", "ts-gateway-service", "ts-route-service"
+
+
+def auth_card(msg_id="tr-auth-1", ev_id="tr-ev-auth-1"):
+    """12/02 INC-20261201-002 모양: gateway → auth p95 1519ms (평소 183ms, 8.3배). 실환경 Trace 처럼 카드 service 는 callee(auth)."""
+    ev = {"id": ev_id, "ev_code": "EV-12", "detail": f"{GW} -> {AUTH} p95 1519ms (baseline 183ms, 8.30배)",
+          "data": {"caller": GW, "callee": AUTH, "p95_ms": 1519, "p99_ms": 2485, "baseline": {"p95_ms": 183}}}
+    return trace_detection(msg_id=msg_id, service=AUTH, evidence=[ev])
+
+
+def trace_by_service(responses: dict, down=()):
+    """trace.get_evidence 를 service 별로 다르게 답하는 acall. responses[service] = EV-12 목록 (없으면 빈 응답), down 에 든 service 는 None.
+    다른 에이전트는 증거 없는 정상 응답. 호출 기록 [service] 을 돌려준다."""
+    calls = []
+
+    async def acall(agent, tool, timeout_s=5, **args):
+        if (agent, tool) == ("trace", "get_evidence"):
+            calls.append(args["service"])
+            if args["service"] in down:
+                return None
+            return {"type": "none", "source": "trace", "context": {"data_mode": "tempo_live", "status": "no_evidence"},
+                    "evidence": responses.get(args["service"], [])}
+        return {"type": "none", "source": agent, "evidence": [], "context": {}}
+
+    return acall, calls
+
+
+def test_single_caller_isolated_makes_ev13(monkeypatch, capsys):
+    """auth 모양(caller gateway 하나): gateway 쪽 조회에 다른 구간 EV-12 없음 → EV-13(single_caller)."""
+    acall, calls = trace_by_service({})
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    es = collect(inc)
+    assert calls == [AUTH, GW]                                               # 자기 서비스 조회 + caller 쪽 한 번 더
+    made = es.by_code("EV-13")
+    assert len(made) == 1 and made[0].id == f"rca-ev13-{AUTH}" and made[0].source == "rca"
+    assert made[0].detail == f"{AUTH} 로 향하는 호출자 1곳({GW}) — caller 의 다른 구간은 정상, 지연이 이 구간에 한정"
+    assert made[0].data == {"callee": AUTH, "callers": [GW], "derived_from": "EV-12", "basis": "single_caller",
+                            "checked": {"trace_query": {"status": "ok", "ev12": 0, "ev12_as_caller": 0}, "received_cards": 0}}
+    assert inc.single_caller_check["result"] == "isolated" and inc.single_caller_check["caller"] == GW
+    assert inc.single_caller_check["reason"] == f"caller {GW} 의 다른 구간은 정상 — 지연이 {GW} → {AUTH} 구간에 한정 (EV-13 자리 보강)"
+    assert inc.derived_evidence[0]["basis"] == "single_caller" and inc.view()["single_caller_check"] is inc.single_caller_check
+    assert es.silent_agents == []
+    out = capsys.readouterr().out
+    assert f"단일 호출자 확인 (isolated): caller {GW} 의 다른 구간은 정상" in out and "EV-13 생성 (single_caller)" in out
+
+
+def test_single_caller_other_segment_in_trace_query_means_caller_slow(monkeypatch, capsys):
+    """gateway 자체가 느림 — 데모 모드 Trace(service = caller) 처럼 gateway 조회가 gateway → route EV-12 를 주면 보강 없음."""
+    acall, calls = trace_by_service({GW: [ev12("tr-ev-gw-route", GW, ROUTE)]})
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    es = collect(inc)
+    assert es.by_code("EV-13") == [] and inc.derived_evidence == []
+    chk = inc.single_caller_check
+    assert chk["result"] == "caller_slow" and chk["trace_query"] == {"status": "ok", "ev12": 1, "ev12_as_caller": 1}
+    assert chk["other_segments"] == [{"caller": GW, "callee": ROUTE, "from": f"trace.get_evidence(service={GW}) tr-ev-gw-route"}]
+    assert chk["reason"] == f"caller {GW} 자체가 느림 — {GW} → {ROUTE} 도 EV-12 (trace.get_evidence(service={GW}) tr-ev-gw-route), 보강 없음"
+    assert [i.id for i in es.by_code("EV-12")] == ["tr-ev-auth-1"]          # 조회로 본 gateway → route 는 auth 증거에 넣지 않는다
+    assert "단일 호출자 확인 (caller_slow)" in capsys.readouterr().out
+
+
+def test_single_caller_other_segment_in_received_card_means_caller_slow(monkeypatch, capsys):
+    """실환경 모양: Trace 는 카드 service 를 callee 로 보내므로 gateway → route 지연은 route 카드(Level 0 보관)로 RCA 에 와 있다.
+    gateway 조회(callee 기준이라 빈 응답)만으론 못 보지만 받은 카드에서 잡혀 보강 없음."""
+    acall, calls = trace_by_service({})
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    route_env, err = parse_card(trace_detection(msg_id="tr-route-1", service=ROUTE, evidence=[ev12("tr-ev-gw-route", GW, ROUTE)]))
+    assert err is None and inc.store.attach_or_open(route_env, 0, NOW) is None     # Trace 카드만이라 Level 0 → 보관
+    es = collect(inc)
+    assert es.by_code("EV-13") == []
+    chk = inc.single_caller_check
+    assert chk["result"] == "caller_slow" and chk["received_cards"] == 1 and chk["trace_query"]["ev12"] == 0
+    assert chk["other_segments"] == [{"caller": GW, "callee": ROUTE, "from": f"{ROUTE} 카드 tr-ev-gw-route (Level 0 보관)"}]
+    # 같은 카드가 route 장애에 붙어 있어도 같다
+    inc2 = incident(auth_card(msg_id="tr-auth-2"))
+    route_inc, _ = inc2.store.attach_or_open(route_env, 2, NOW)
+    collect(inc2)
+    chk2 = inc2.single_caller_check
+    assert chk2["result"] == "caller_slow" and chk2["other_segments"][0]["from"] == f"{ROUTE} 카드 tr-ev-gw-route ({route_inc.incident_id})"
+
+
+def test_single_caller_query_unavailable_keeps_confidence_without_silent(monkeypatch, capsys):
+    """caller 쪽 조회만 실패(None) → 보강 없음, 그러나 trace 는 silent 가 아니다 (0.7 유지, −0.1 아님)."""
+    acall, calls = trace_by_service({}, down=(GW,))
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    es = collect(inc)
+    assert es.by_code("EV-13") == [] and es.silent_agents == [] and calls == [AUTH, GW]
+    chk = inc.single_caller_check
+    assert chk["result"] == "unavailable" and chk["trace_query"] == {"status": "unavailable"}
+    assert chk["reason"] == f"trace.get_evidence(service={GW}) 확인 불가 — caller 의 다른 구간을 못 봐 보강 없음 (0.7 유지)"
+    assert "단일 호출자 확인 (unavailable)" in capsys.readouterr().out
+
+
+def test_single_caller_query_reuses_cached_response_by_caller(monkeypatch, capsys):
+    """caller 쪽 조회의 캐시는 (trace, get_evidence, caller) 로 따로 — 자기 서비스 조회 캐시와 섞이지 않고, 재진단에서 실패하면 직전 응답을 쓴다."""
+    acall, calls = trace_by_service({})
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    asyncio.run(evidence.collect(inc, now=NOW, reuse_s=600))
+    assert ("trace", "get_evidence", GW) in inc.evidence_cache and ("trace", "get_evidence") in inc.evidence_cache
+    acall2, _ = trace_by_service({}, down=(GW,))
+    monkeypatch.setattr(clients, "acall", acall2)
+    es = asyncio.run(evidence.collect(inc, now=NOW + timedelta(seconds=100), reuse_s=600))
+    assert inc.single_caller_check["result"] == "isolated" and len(es.by_code("EV-13")) == 1
+    assert f"trace.get_evidence(service={GW}) 확인 불가 — 직전 응답(100초 전) 사용" in capsys.readouterr().out
+
+
+def test_single_caller_skipped_when_service_has_downstream_segment(monkeypatch, capsys):
+    """auth 가 caller 인 하위 구간 EV-12(auth → auth-mysql)도 있으면 network_delay 는 반증 대상 — caller 쪽 조회를 하지 않는다."""
+    acall, calls = trace_by_service({AUTH: [ev12("tr-ev-auth-mysql", AUTH, "ts-auth-mysql")]})
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    es = collect(inc)
+    assert calls == [AUTH] and es.by_code("EV-13") == []
+    assert inc.single_caller_check == {"caller": GW, "result": "skipped", "trace_query": None, "received_cards": 0, "other_segments": [],
+                                       "reason": f"하위 구간 EV-12 있음 ({AUTH} → ts-auth-mysql) — network_delay 반증 대상, 조회 안 함"}
+
+
+def test_single_caller_check_not_run_without_self_segment_or_with_two_callers(monkeypatch, capsys):
+    """자기 구간 EV-12 가 없으면(order 누수 모양 — order → payment 하위 구간만) · caller 가 2곳이면(route 모양, fan_in) caller 쪽 조회가 없다."""
+    acall, calls = trace_by_service({"ts-order-service": [ev12("tr-ev-op", "ts-order-service", "ts-payment-service")]})
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(metric_prediction())
+    collect(inc)
+    assert calls == ["ts-order-service"] and inc.single_caller_check is None and inc.derived_evidence == []
+    calls.clear()
+    inc = incident(route_trace("tr-1", ("tr-ev-a", GW, ROUTE)), route_trace("tr-2", ("tr-ev-b", "ts-basic-service", ROUTE)))
+    es = collect(inc)
+    assert calls == [ROUTE] and inc.single_caller_check is None
+    assert [d["basis"] for d in inc.derived_evidence] == ["fan_in"] and len(es.by_code("EV-13")) == 1
+
+
+def test_trace_ev12_received_filters_source_time_and_own_incident():
+    """IncidentStore.trace_ev12_received: since 이후 받은 Trace 카드의 EV-12 만 (다른 장애의 카드 + Level 0 보관), 자기 장애·Log 카드·오래된 카드는 제외."""
+    inc = incident(auth_card())
+    store = inc.store
+    old = parse_card(trace_detection(msg_id="tr-old", service=ROUTE, evidence=[ev12("tr-ev-old", GW, ROUTE)]))[0]
+    store._keep(old, NOW - timedelta(minutes=30))
+    store.attach_or_open(parse_card(log_detection(msg_id="log-st", service="ts-station-service"))[0], 2, NOW)
+    station = store.open_for("ts-station-service")
+    store.attach_or_open(parse_card(trace_detection(msg_id="tr-st", service="ts-station-service",
+                                                    evidence=[ev12("tr-ev-st", GW, "ts-station-service")]))[0], 2, NOW)
+    got = store.trace_ev12_received(NOW - timedelta(minutes=20), exclude=inc)
+    assert [(g["service"], g["incident_id"], g["evidence"].id) for g in got] == [("ts-station-service", station.incident_id, "tr-ev-st")]
+    assert store.trace_ev12_received(NOW - timedelta(minutes=40), exclude=inc)[-1]["evidence"].id == "tr-ev-old"

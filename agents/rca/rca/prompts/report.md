@@ -44,6 +44,9 @@ outcome(+1 성공 · 0 효과 없음 · −1 악화), status, actions[].reward, 
   '결과' 절에 "해결됐다·효과가 있었다" 라고 쓰지 않는다 — "dry-run 까지라 검증 결과는 참고, 사람이 조치 확인 필요" 로 쓴다. 이때 actions[].reward 가 없고(점수표 갱신 없음)
   evaluation 은 null(Knowledge 에 보내지 않음) — '결과' 절에 그대로 쓴다. 이런 장애는 닫기 타이머가 최근 구간이 정상임을 확인한 뒤 닫힌 것이다.
 - inherited_evidence: 직전 장애(previous_incident_id)의 카드에서 이어받은 증거 목록. 비어 있지 않으면 '원인과 증거' 절에 "앞 장애 증거를 이어받음" 을 쓴다.
+- derived_evidence: RCA 가 EV-12 들을 모아 만든 EV-13. basis fan_in = 호출자 2곳 이상에서 같은 서비스로 지연(전파) · single_caller = 호출자 1곳인데 그 호출자의 다른 구간은 정상(지연이 이 구간에 한정).
+  single_caller_check 가 있으면 '원인과 증거' 절에 그 result 와 reason 을 한 문장으로 (isolated = 보강 인정 · caller_slow = 호출자 자체가 느림 · unavailable = Trace 확인 불가).
+- action_history: 다시 진단하며 바뀐 앞 조치들(rollback_command 포함). 비어 있지 않으면 '조치' 절에 시간순으로 앞 조치 → 지금 조치(actions) 를 쓴다.
 
 $glossary
 

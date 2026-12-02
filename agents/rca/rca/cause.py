@@ -13,6 +13,10 @@
    다른 서비스거나 callee 가 없으면 "하위 구간"(이 서비스가 부르는 쪽이 느림). Knowledge(#41)의 EV-12s/EV-12d 와 같은 기준.
    원인 규칙의 ev12_segment: self | downstream 이 있으면 그 원인은 해당 구간의 EV-12 만 센다 (EV-13 도 callee 로 같은 쪽만).
    network_delay 는 self, downstream_dependency 는 downstream.
+(12/02 #67) 원인 규칙의 refuting_ev12_segment: downstream | self 가 있으면 그 구간의 EV-12 가 하나라도 있을 때 그 원인을 제외한다 (_extra_reject).
+   network_delay 는 downstream — 장애 서비스가 caller 인 하위 구간 EV-12(이 서비스가 부르는 쪽이 느림)가 있으면 자기 구간 지연은 하위 지연의 전파라
+   들어오는 길의 네트워크 지연이 아니다. 이유 "하위 구간 EV-12 있음 (<svc> → <callee>) — 자기 구간 지연은 하위 지연의 전파 (downstream_dependency 쪽)".
+   호출자가 1곳인 자기 구간 EV-12 의 보강은 evidence.check_single_caller 가 EV-13(basis single_caller) 으로 만들어 넣는다 — 규칙은 EV-13 코드만 본다 (fan_in 과 같은 자리, 한 번만).
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -58,6 +62,14 @@ def _extra_reject(name: str, rule: dict, es: EvidenceSet, incident: Incident) ->
         own, down = ev12_segments(es, incident)
         if down and not own:
             return f"병목이 하위 서비스 구간 (EV-12 callee={down[0].data.get('callee')})"
+    if seg := rule.get("refuting_ev12_segment"):          # (12/02 #67) 그 구간의 EV-12 가 있으면 제외 — network_delay 는 downstream
+        own, down = ev12_segments(es, incident)
+        hit = down if seg == "downstream" else own
+        if hit:
+            callee = hit[0].data.get("callee") or "callee 없음"
+            if seg == "downstream":
+                return f"하위 구간 EV-12 있음 ({incident.service} → {callee}) — 자기 구간 지연은 하위 지연의 전파 (downstream_dependency 쪽)"
+            return f"자기 구간 EV-12 있음 (callee={callee})"
     return None
 
 

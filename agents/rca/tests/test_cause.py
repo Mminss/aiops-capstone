@@ -252,3 +252,44 @@ def test_ev13_counts_only_for_same_segment():
     r = cause.infer(es, route_incident())
     assert r.candidates[0].cause == "network_delay" and r.candidates[0].supporting == ["EV-01"]   # 다른 callee 의 EV-13 은 안 센다
 
+
+# ---- (12/02 #67) 호출자가 1곳인 자기 구간: EV-13(basis single_caller)이 fan_in 과 같은 자리 · 하위 구간 EV-12 가 있으면 network_delay 반증 ----
+AUTH = "ts-auth-service"
+
+
+def auth_evidence(*extra, ev13=None):
+    """12/02 auth 모양: gateway → auth EV-12 한 장(p95 1519ms, 평소 183ms) + EV-01(p99 248→2485ms). ev13 이 "single_caller" 면 RCA 가 만든 EV-13 도."""
+    es = EvidenceSet()
+    es.add("trace", "tr-auth-1", "EV-12", f"ts-gateway-service -> {AUTH} p95 1519ms (baseline 183ms, 8.30배)",
+           {"caller": "ts-gateway-service", "callee": AUTH, "p95_ms": 1519, "baseline": {"p95_ms": 183}})
+    es.add("metric", "met-auth-1", "EV-01", "p99 248ms → 2485ms", {"metric": "p99_ms", "value": 2485, "baseline": 248})
+    if ev13:
+        es.add("rca", f"rca-ev13-{AUTH}", "EV-13", "호출자 1곳 — caller 의 다른 구간은 정상",
+               {"callee": AUTH, "callers": ["ts-gateway-service"], "derived_from": "EV-12", "basis": ev13})
+    for n, code in enumerate(extra):
+        es.add("test", f"ev-x{n}", code, f"{code} 증거", {})
+    return es
+
+
+def auth_incident():
+    return Incident("INC-20261201-002", AUTH, 2, OPENED)
+
+
+def test_single_caller_ev13_lifts_network_delay_to_min_to_act():
+    without = cause.infer(auth_evidence(), auth_incident())
+    assert without.cause is None and without.reason == "신뢰도 부족" and without.confidence == 0.7
+    with_ev13 = cause.infer(auth_evidence(ev13="single_caller"), auth_incident())
+    assert with_ev13.cause == "network_delay" and with_ev13.confidence == 0.8
+    assert sorted(with_ev13.candidates[0].supporting) == ["EV-01", "EV-13"]        # fan_in EV-13 과 같은 자리, 한 번만
+
+
+def test_downstream_segment_refutes_network_delay():
+    """장애 서비스가 caller 인 하위 구간 EV-12(auth → auth-mysql)가 있으면 자기 구간 지연은 하위 지연의 전파 — network_delay 제외 (규칙 refuting_ev12_segment)."""
+    assert RULES["causes"]["network_delay"]["refuting_ev12_segment"] == "downstream"
+    es = auth_evidence(ev13="single_caller")
+    es.add("trace", "tr-auth-2", "EV-12", f"{AUTH} -> ts-auth-mysql p95 증가", {"caller": AUTH, "callee": "ts-auth-mysql"})
+    r = cause.infer(es, auth_incident())
+    assert reasons(r)["network_delay"] == f"하위 구간 EV-12 있음 ({AUTH} → ts-auth-mysql) — 자기 구간 지연은 하위 지연의 전파 (downstream_dependency 쪽)"
+    assert "network_delay" not in {c.cause for c in r.candidates}
+    only_self = cause.infer(auth_evidence(ev13="single_caller"), auth_incident())      # 하위 구간이 없으면 그대로 0.8
+    assert only_self.cause == "network_delay"
