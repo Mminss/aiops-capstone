@@ -15,6 +15,7 @@ import os
 import random
 import threading
 import time
+from datetime import date, timedelta
 
 from locust import HttpUser, task
 
@@ -29,8 +30,9 @@ RAMP = float(os.getenv("RAMP_SEC", "1800"))
 LOGIN_WEIGHT = float(os.getenv("LOGIN_WEIGHT", "0.4"))  # 10 대비 → 전체 요청의 약 3.8%
 T0 = time.time()
 
-DEPART = os.getenv("DEPART_DATE", "2026-12-01")
-TRIP = {"startPlace": "Shang Hai", "endPlace": "Su Zhou", "departureTime": DEPART}
+# 출발 날짜: DEPART_DATE 가 없으면 요청마다 "내일". Train-Ticket 은 지난 날짜 검색에 빈 결과(200)를 주고 basic·seat 를 안 부른다
+# (12/02: 고정값 2026-12-01 이 지나 검색 흐름이 끊김). locust-base 는 며칠씩 떠 있으니 시작 때 한 번이 아니라 요청마다 계산.
+DEPART = os.getenv("DEPART_DATE")
 LOGIN = {"username": "fdse_microservice", "password": "111111", "verificationCode": ""}
 
 
@@ -86,7 +88,8 @@ class TrainTicketUser(HttpUser):
                          "enableBoughtDateQuery": False})
 
     def travel(self):
-        self._call("POST", "/api/v1/travelservice/trips/left", "travel/trips/left", json=TRIP)
+        self._call("POST", "/api/v1/travelservice/trips/left", "travel/trips/left", json={"startPlace": "Shang Hai", "endPlace": "Su Zhou",
+                         "departureTime": DEPART or (date.today() + timedelta(days=1)).isoformat()})
 
     def route(self):
         self._call("GET", "/api/v1/routeservice/routes", "route/routes")
