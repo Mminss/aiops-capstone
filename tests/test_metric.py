@@ -232,6 +232,13 @@ def test_recovering_ignores_small_wobble_far_below_threshold():
     assert not recovering([900.0] * 5 + [45.0] * 15 + [300.0] * 10, 500)   # 기준 절반 넘게 다시 오르면 회복 아님
 
 
+def test_recovering_ignores_wobble_between_half_and_threshold():
+    """12/02 auth(#69): 장애(p99 2400ms) 뒤 기준(778ms) 절반 위 470ms 근처 흔들림(10% 넘음)에 회복 판정이 꺼져 INC-003 이 열림."""
+    thr = 778.5
+    assert recovering([2400.0] * 5 + [470.0] * 5 + [430.0] * 10 + [480.0] * 10, thr)
+    assert not recovering([2400.0] * 5 + [470.0] * 5 + [430.0] * 10 + [650.0] * 10, thr)   # 기준의 20% 넘게 다시 오르면 회복 아님
+
+
 async def test_policy_reload(tmp_path, source, rca):
     p = tmp_path / "policy.yaml"
     p.write_text(Policy().path.read_text(encoding="utf-8"), encoding="utf-8")

@@ -58,15 +58,17 @@ RECOVER_TAIL = 10   # 회복 판정: 최근 10칸과 그 앞 10칸 평균 비교
 
 
 def recovering(values: list[float], thr: float) -> bool:
-    """장애가 지나간 뒤인가. 문맥 안에서 기준을 넘은 적이 있고, 지금은 기준 아래이며, 최근 평균이 앞보다 10% 넘게 오르지 않음.
+    """장애가 지나간 뒤인가. 문맥 안에서 기준을 넘은 적이 있고, 지금은 기준 아래이며, 최근 평균이 앞보다 기준의 20% 넘게 오르지 않음.
     11/25: 장애 제거 뒤에도 문맥 30분에 장애 구간이 남아 확률이 0.3 위 (auth 0.94 → 0.56) → RCA 장애가 닫히고 다시 열림.
     11/29 route: 장애 뒤 평소값(50ms 안팎)끼리 비교하니 10% 흔들림에 판정이 꺼졌다 켜졌다 → 20:45 카드 → INC-009.
     최근 값이 모두 기준의 절반 아래면 조금 오르더라도 회복 중으로 본다.
-    ponytail: 회복 중 30분 안에 같은 지표가 기준 절반 아래에서 다시 오르거나, 10% 미만으로 천천히 오르면 못 봄 — 그땐 탐지 카드가 맡음."""
+    12/02 auth(#69): 장애 뒤 p99 가 470ms 근처(기준 778ms 의 0.6)에 머물러 10% 흔들림에 판정이 꺼졌다 켜졌다 → INC-003.
+    그래서 "다시 오름"은 비율이 아니라 5분 평균이 기준의 20% 넘게 오를 때만 본다.
+    ponytail: 회복 중 30분 안에 같은 지표가 기준 절반 아래에서 다시 오르거나, 5분에 기준의 20% 미만씩 천천히 오르면 못 봄 — 그땐 탐지 카드가 맡음."""
     if len(values) < 2 * RECOVER_TAIL or max(values) < thr or values[-1] >= thr:
         return False
     tail, before = values[-RECOVER_TAIL:], values[-2 * RECOVER_TAIL:-RECOVER_TAIL]
-    return max(tail) < 0.5 * thr or sum(tail) <= 1.1 * sum(before)
+    return max(tail) < 0.5 * thr or (sum(tail) - sum(before)) / RECOVER_TAIL <= 0.2 * thr
 
 
 class FixedPredictor:
