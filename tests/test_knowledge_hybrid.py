@@ -13,7 +13,7 @@ from knowledge_agent import hybrid
 from knowledge_agent.agent import KnowledgeAgent
 from knowledge_agent.embedding import HashEmbedder, build_embedder
 from knowledge_agent.hybrid import Candidate, HybridRetriever, build_retriever, document_fit, query_actions
-from knowledge_agent.server import build_server
+from knowledge_agent.server import build_server, compare
 from knowledge_agent.store import KnowledgeStore
 from knowledge_agent.vectors import DocIndex, Hit
 from knowledge_agent.weights import Weights
@@ -124,6 +124,39 @@ async def test_mcp_search_cases_returns_runbooks(store, tmp_path):
     assert not res.isError
     body = json.loads(res.content[0].text)
     assert body["context"]["retrieval"] == "hybrid" and runbooks(body)
+
+
+async def test_hybrid_log_compares_with_structured(store, tmp_path, caplog):
+    """#70: 하이브리드로 답하면 같은 요청의 정형 상위 3건을 로그에 같이 남긴다. 응답은 그대로."""
+    caplog.set_level("INFO", logger="knowledge.server")
+    agent = make_agent(store, tmp_path)
+    async with Client(build_server(agent)) as client:
+        res = await client.call_tool("search_cases", {"service": "ts-order-service", "query": MEMORY})
+    body = json.loads(res.content[0].text)
+    found = [e["data"]["past_incident_id"] for e in body["evidence"]]
+    structured = agent.structured_ids("ts-order-service", MEMORY)
+    text = next(r.getMessage() for r in caplog.records if r.name == "knowledge.server")
+    assert f"hybrid 사례 {len(found)}건 {','.join(found)} | 정형 {','.join(structured)} " in text
+    assert text.endswith(("같음", "순서만 다름", "다름"))
+    assert set(body["context"]) == {"matched", "retrieval", "latency_ms", "runbooks", "brief", "sources"}
+
+
+async def test_structured_log_has_no_comparison(store, tmp_path, caplog):
+    caplog.set_level("INFO", logger="knowledge.server")
+    async with Client(build_server(KnowledgeAgent(store, IdGen("knowledge", tmp_path / "ids.json")))) as client:
+        await client.call_tool("search_cases", {"service": "ts-order-service", "query": MEMORY})
+    text = next(r.getMessage() for r in caplog.records if r.name == "knowledge.server")
+    assert "structured 사례 " in text and "정형" not in text
+
+
+@pytest.mark.parametrize("found, structured, expected", [
+    (["A", "B", "C"], ["A", "B", "C"], "같음"),
+    (["A", "B", "C"], ["B", "A", "C"], "순서만 다름"),
+    (["A", "B", "C"], ["A", "B", "D"], "다름"),
+    (["A", "B"], ["A", "B", "C"], "다름"),
+])
+def test_compare(found, structured, expected):
+    assert compare(found, structured) == expected
 
 
 @pytest.mark.skipif(not os.environ.get("KNOWLEDGE_TEST_EMBED"), reason="KNOWLEDGE_TEST_EMBED 없음 (모델 내려받음)")

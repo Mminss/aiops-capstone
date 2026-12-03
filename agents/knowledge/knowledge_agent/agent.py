@@ -170,6 +170,15 @@ class KnowledgeAgent:
             evidence=items,
         )
 
+    def structured_ids(self, service: str, query: str, version: str | None = None,
+                       config_version: str | None = None, ev_codes: list[str] | None = None) -> list[str]:
+        """비교 로그용: 같은 요청을 정형 검색(의미 유사도 없이)으로만 매긴 상위 3건의 incident_id.
+
+        하이브리드로 답할 때 서버가 로그 한 줄에 같이 남긴다 (#70). 응답에는 넣지 않는다.
+        """
+        ranked = self.rank_cases(service, parse(query, service, ev_codes), version, config_version)
+        return [incident.incident_id for _, incident, _ in ranked[:3]]
+
     def runbook_context(self, query: ParsedQuery, vector: list[float]) -> list[dict[str, Any]]:
         """context.runbooks 에 넣을 런북 조각 (최대 RUNBOOK_MAX, 문서마다 하나).
 

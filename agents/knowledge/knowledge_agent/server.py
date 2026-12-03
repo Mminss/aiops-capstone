@@ -29,7 +29,9 @@ MCP 도구
   code: invalid_value(형식·값 목록 위반). 필수 인자 누락·타입 오류는 MCP 인자 검증이 먼저 막아 isError로 나간다
 
 요청마다 로그 한 줄 (통합 테스트 기록용): 받은 시각·보낸 시각(UTC)·incident_id·받은 msg_id·응답 msg_id·결과
-  [knowledge] search_cases 받음=…Z 보냄=…Z (12ms) ts-order-service INC-… msg_id=rca-… → knowledge-… 사례 3건 INC-…,INC-…
+  [knowledge] search_cases 받음=…Z 보냄=…Z (12ms) ts-order-service INC-… msg_id=rca-… → knowledge-… structured 사례 3건 INC-…,INC-…
+  하이브리드면 같은 요청의 정형 검색 상위 3건과 비교를 붙인다:
+  … → knowledge-… hybrid 사례 3건 INC-a,INC-b,INC-c | 정형 INC-a,INC-x,INC-b 다름   (같음 · 순서만 다름 · 다름)
 """
 from __future__ import annotations
 
@@ -50,15 +52,28 @@ from .store import DEFAULT_DB, KnowledgeStore
 log = logging.getLogger("knowledge.server")
 
 
+def compare(found: list[str], structured: list[str]) -> str:
+    """하이브리드 상위 3건과 정형 상위 3건이 같은가: 같음 · 순서만 다름 · 다름."""
+    if found == structured:
+        return "같음"
+    return "순서만 다름" if set(found) == set(structured) else "다름"
+
+
 def log_request(tool: str, received, started: float, service: str | None, incident_id: str | None,
-                msg_id: str | None, result: dict) -> None:
-    """통합 테스트 기록용 한 줄: 받은·보낸 시각과 결과. 거절은 warning."""
+                msg_id: str | None, result: dict, structured: list[str] | None = None) -> None:
+    """통합 테스트 기록용 한 줄: 받은·보낸 시각과 결과. 거절은 warning.
+
+    structured: 하이브리드로 답했을 때 같은 요청의 정형 검색 상위 3건 (#70 비교용). 정형으로 답했으면 None.
+    """
     if result.get("accepted") is False:
         error = result.get("error") or {}
         outcome, level = f"거절 {error.get('field')}: {error.get('message')}", logging.WARNING
     elif tool == "search_cases":
         found = [item.get("data", {}).get("past_incident_id") for item in result.get("evidence") or []]
-        outcome, level = f"사례 {len(found)}건 {','.join(found)}".rstrip(), logging.INFO
+        retrieval = (result.get("context") or {}).get("retrieval", "-")
+        outcome, level = f"{retrieval} 사례 {len(found)}건 {','.join(found)}".rstrip(), logging.INFO
+        if structured is not None:
+            outcome += f" | 정형 {','.join(structured) or '-'} {compare(found, structured)}"
     elif result.get("stored") is False:
         outcome, level = f"저장 안 함 {result.get('reason')}", logging.INFO
     else:
@@ -85,7 +100,10 @@ def build_server(agent: KnowledgeAgent, collector: Collector | None = None) -> F
             result = agent.search_cases(service, query, incident_id, version, config_version, msg_id, ev_codes)
         except Rejected as error:
             result = agent.reject(error, service, msg_id)
-        log_request("search_cases", received, started, service, incident_id, msg_id, result)
+        structured = None
+        if (result.get("context") or {}).get("retrieval") == "hybrid":  # 정형이었다면 무엇이 나왔을지 로그에만 (#70)
+            structured = agent.structured_ids(service, query, version, config_version, ev_codes)
+        log_request("search_cases", received, started, service, incident_id, msg_id, result, structured)
         return result
 
     @mcp.tool(name="store_evaluation", description="종료된 장애 평가 저장. 같은 incident_id는 정정. symptom(증상 문장)을 주면 검색에 쓰인다")

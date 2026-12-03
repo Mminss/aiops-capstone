@@ -256,12 +256,82 @@ PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.server
 요청마다 로그 한 줄을 남긴다 (통합 테스트 기록용). 받은·보낸 시각은 UTC, 앞머리 시각은 서버 시계다.
 
 ```
-[knowledge] search_cases 받음=2026-11-25T10:00:01.174Z 보냄=2026-11-25T10:00:01.177Z (3ms) ts-auth-service INC-20261125-001 msg_id=rca-req-1 → kn-… 사례 3건 INC-…,INC-…
+[knowledge] search_cases 받음=2026-11-25T10:00:01.174Z 보냄=2026-11-25T10:00:01.177Z (3ms) ts-auth-service INC-20261125-001 msg_id=rca-req-1 → kn-… structured 사례 3건 INC-…,INC-…
 [knowledge] store_evaluation 받음=… 보냄=… (2ms) ts-auth-service INC-20261125-001 msg_id=rca-req-2 → - 저장 KN-0012
 ```
 
+사례 앞의 `structured` · `hybrid`는 그 요청을 어느 검색으로 답했는지다. 하이브리드로 답하면 같은 요청을 정형 검색으로만 매긴 상위 3건을 뒤에 붙인다(#70, 응답에는 넣지 않음).
+`같음`(순서까지 같음) · `순서만 다름`(같은 3건) · `다름`(다른 사례가 들어옴) 중 하나다. 걸린 시간 `(…ms)`에는 이 비교 계산도 들어간다.
+
+```
+… → kn-… hybrid 사례 3건 INC-a,INC-b,INC-c | 정형 INC-a,INC-x,INC-b 다름
+```
+
+비교 집계: `grep "search_cases" <로그 파일> | grep -o "| 정형 .*" | awk '{print $NF}' | sort | uniq -c`
+
 거절은 WARNING `거절 <칸>: <이유>`로 남는다. 필수 인자 누락처럼 MCP 인자 검증에서 막힌 요청은 우리 코드까지 오지 않아 로그가 없다.
 뽑을 때: `grep "\[knowledge\] \(search_cases\|store_evaluation\)" <로그 파일>`
+
+## 통합 테스트에서 하이브리드 켜기 (공용 서버, #70)
+
+12/03까지 통합 테스트는 정형 검색으로만 돌았다. 실행 명령에 `KNOWLEDGE_RETRIEVAL`이 없어 기본값 `auto`가 되고,
+서버 venv에 `fastembed`가 없어 자동으로 정형 검색으로 넘어갔기 때문이다(시작 로그에 `벡터 검색을 쓰지 않음` 경고 한 줄).
+
+공용 서버 규칙: 파일은 모두 `~/mins` 안에만 둔다(숨은 캐시 포함), GPU 없음(CPU로 충분), 서버 주소는 `127.0.0.1`, 레포 pull은 팀장.
+
+### 준비 (처음 한 번)
+
+1. **fastembed 설치**: 팀 공용 venv를 바꾸므로 팀장과 먼저 맞춘다. 바뀌는 패키지를 `--dry-run`으로 먼저 본다.
+   임시 파일과 캐시가 `~/mins` 밖(`/tmp`, `~/.cache/pip`)에 남지 않게 `TMPDIR` · `--no-cache-dir`를 쓴다.
+
+   ```bash
+   source ~/mins/env.sh && source ~/mins/aiops-capstone/.venv/bin/activate && cd ~/mins/aiops-capstone
+   TMPDIR=$HOME/mins/tmp pip install --dry-run --no-cache-dir "fastembed>=0.4"   # Would install … 확인
+   TMPDIR=$HOME/mins/tmp pip install --no-cache-dir "fastembed>=0.4"
+   ```
+
+2. **임베딩 모델 받기** (MiniLM, 디스크 약 240MB, `~/mins/models` 아래). 미리 받아 두면 서버 시작이 빨라지고 인터넷 연결도 확인된다.
+   `HF_HOME`을 주지 않으면 내려받기 도구가 `~/.cache/huggingface`에 파일을 남길 수 있다. `384`가 나오면 성공.
+
+   ```bash
+   KNOWLEDGE_EMBED_CACHE=$HOME/mins/models HF_HOME=$HOME/mins/.cache/huggingface PYTHONPATH=.:agents/knowledge \
+     python -c "from knowledge_agent.embedding import build_embedder; print(len(build_embedder().embed_query('테스트')))"
+   ```
+
+3. **인덱스는 따로 만들지 않는다.** 서버가 시작할 때 런북 조각과 저장된 사례를 임베딩해 같은 DB(`rehearsal.db`)의
+   `doc_chunk` 테이블에 넣는다. 그 뒤에는 바뀐 사례만 다음 검색 때 다시 임베딩한다. 정형 검색은 이 테이블을 쓰지 않는다.
+   DB는 SQLite 그대로 쓴다. 사례가 몇십 건이라 pgvector 없이 파이썬 유사도 계산으로 충분하다(검색 1건 수십 ms).
+
+### 실행
+
+지금 쓰는 실행 명령(`~/mins/integ_1125_start.md`)에 환경 변수 3개만 더한다. 나머지(주소 · DB · DATA_DIR)는 그대로다.
+
+```bash
+tmux send-keys -t knowledge 'source ~/mins/env.sh && cd ~/mins/aiops-capstone && \
+  KNOWLEDGE_RETRIEVAL=hybrid KNOWLEDGE_EMBED_CACHE=$HOME/mins/models HF_HOME=$HOME/mins/.cache/huggingface \
+  KNOWLEDGE_HOST=127.0.0.1 KNOWLEDGE_PORT=8104 DATA_DIR=$HOME/mins/knowledge-data \
+  KNOWLEDGE_DB_URL=sqlite:////home/ubuntu244/mins/knowledge-data/rehearsal.db \
+  PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.server' Enter
+```
+
+- `hybrid`는 모델을 못 쓰면 시작할 때 바로 실패한다. `auto`처럼 조용히 정형 검색으로 넘어가지 않아 켜졌는지 헷갈리지 않는다.
+- 켜졌는지: 시작 로그에 `[knowledge] 하이브리드 검색 준비: … (sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2)` 한 줄.
+  `tmux capture-pane -pt knowledge | grep "하이브리드 검색 준비"`
+- 시작 때 모델 로딩과 임베딩에 수 초가 걸린다. 통합 테스트 시작 전에 띄워 두고 위 줄을 확인한다.
+- 되돌리기: 같은 명령에서 `KNOWLEDGE_RETRIEVAL` · `KNOWLEDGE_EMBED_CACHE` · `HF_HOME` 세 개를 빼고 다시 띄운다. `doc_chunk` 테이블은 그대로 둬도 된다.
+
+### 응답 시간과 정형 검색 비교 (통합 테스트 뒤)
+
+RCA는 `knowledge.search_cases`를 5초 타임아웃으로 부른다(`agents/rca/rca/clients.py`). 요청 로그의 `(…ms)`가 서버 CPU에서의 실제 응답 시간이다.
+
+```bash
+L=<knowledge 요청 로그>   # integ_*_finish.sh 가 남기는 knowledge-requests.log
+grep "search_cases" $L | grep -o "([0-9]*ms)" | tr -d '(ms)' | sort -n | awk '{a[NR]=$1} END {print "n="NR, "p50="a[int(NR/2)+1]"ms", "max="a[NR]"ms"}'
+grep "search_cases" $L | grep -o "| 정형 .*" | awk '{print $NF}' | sort | uniq -c   # 같음 · 순서만 다름 · 다름
+```
+
+참고값 (노트북 CPU, RCA 모양 query 38개): 서버 시작 뒤 첫 검색 764ms(모델 첫 추론), 이후 p50 84ms · 최대 218ms, 비교 계산 추가 약 1ms.
+하이브리드 vs 정형 상위 3건은 같음 29 · 다름 9.
 
 ## 테스트
 
