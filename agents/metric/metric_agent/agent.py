@@ -141,7 +141,9 @@ class MetricAgent:
         at = self.clock()
         burn = await self.burn_rate(service, at)
         level, crossed = self.level_of(burn)
-        prev = self._level.get(service, 0)
+        # 켜고 첫 판정: 3d(L1)는 이미 알린 것으로 친다. 단계는 메모리에만 있어서 재시작하면 지난 테스트가 남긴 3d 소진율로
+        # 바로 L1 카드가 갔다 (12/02 1203 INC-005 · 12/03 1203b INC-002·003, 1h·6h 는 0~0.08). 켤 때 1h·6h 를 넘고 있으면 보낸다
+        prev = self._level.get(service, min(level, LEVEL_BY_WINDOW["3d"]))
         self._level[service] = level  # 내려가면 기억도 내려서 다시 오를 때 보낸다
         last = self._last_restart.get(service)
         restarted = not (last and at - last < RESTART_QUIET) and bool(
@@ -216,7 +218,9 @@ class MetricAgent:
                      p.model_ver, " 회복 중 → 카드 안 보냄" if p.recovering else "")
             last = self._last_pred.get((service, p.metric))
             prev = self._prev_prob.get((service, p.metric, p.horizon_min), 0.0)
-            self._prev_prob[(service, p.metric, p.horizon_min)] = p.probability
+            # 회복 중인 분은 "직전 분"으로 치지 않는다 (12/03 1203b INC-006: auth 장애 뒤 0.6~0.7 이 14분 회복 중이다가
+            # 18:06 한 분만 회복 판정이 풀려 직전 0.617 과 2분 연속으로 보고 카드 → 오경보). 회복이 풀린 뒤 2분 연속이어야 보냄
+            self._prev_prob[(service, p.metric, p.horizon_min)] = 0.0 if p.recovering else p.probability
             # 11/26 INC-006: 요청이 적은 auth 에서 확률이 한 분만 0.406·0.616 으로 튐 → 오탐.
             # 0.7 (RCA strong_prediction) 미만은 2분 연속 하한 이상일 때만 보낸다
             # 12/02 1203 INC-008·010: 다른 서비스 장애 중 auth 0.708·route 0.916 이 한 분만 튀고 바로 0.03 → 오경보.
