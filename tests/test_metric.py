@@ -56,6 +56,21 @@ async def test_detection_resent_after_recovery(agent, source, clock):
     assert await agent.detect(SVC)
 
 
+async def test_startup_skips_leftover_3d_burn_only(agent, monkeypatch, rca_transport):
+    """켜자마자 3d 만 넘으면(지난 테스트 흔적) 카드 안 보냄, 그 뒤 1h 로 오르면 보냄. 켤 때 6h 를 넘고 있으면 바로 보냄."""
+    burn = {"availability": {"1h": 0.1, "6h": 0.1, "3d": 1.3}, "latency": {"1h": 0.0, "6h": 0.0, "3d": 0.0}}
+
+    async def fake_burn(service, at=None):
+        return burn
+    monkeypatch.setattr(agent, "burn_rate", fake_burn)
+    assert await agent.detect(SVC) is None
+    burn["availability"]["1h"] = 20.0
+    assert await agent.detect(SVC)
+    burn["availability"].update({"1h": 0.1, "6h": 7.0})
+    assert await agent.detect("ts-auth-service")
+    assert len(rca_transport.cards()) == 2
+
+
 async def test_restart_sends_detection_card_with_ev06_once_per_10_min(agent, source, clock, rca_transport):
     """소진율이 경계 아래여도 재시작이 나면 EV-06 탐지 카드 (11/25 order OOM: 카드 없음)."""
     source.inject(SVC, "memory_leak", T0 - timedelta(minutes=25))      # 20분 넘으면 restarts 1

@@ -141,7 +141,9 @@ class MetricAgent:
         at = self.clock()
         burn = await self.burn_rate(service, at)
         level, crossed = self.level_of(burn)
-        prev = self._level.get(service, 0)
+        # 켜고 첫 판정: 3d(L1)는 이미 알린 것으로 친다. 단계는 메모리에만 있어서 재시작하면 지난 테스트가 남긴 3d 소진율로
+        # 바로 L1 카드가 갔다 (12/02 1203 INC-005 · 12/03 1203b INC-002·003, 1h·6h 는 0~0.08). 켤 때 1h·6h 를 넘고 있으면 보낸다
+        prev = self._level.get(service, min(level, LEVEL_BY_WINDOW["3d"]))
         self._level[service] = level  # 내려가면 기억도 내려서 다시 오를 때 보낸다
         last = self._last_restart.get(service)
         restarted = not (last and at - last < RESTART_QUIET) and bool(
