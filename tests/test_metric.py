@@ -457,6 +457,27 @@ async def test_strong_p99_prediction_still_needs_two_minutes(source, rca, clock,
     assert len(await agent.predict(SVC)) == 1
 
 
+async def test_one_minute_out_of_recovering_is_not_two_in_a_row(source, rca, clock, rca_transport):
+    """12/03 1203b INC-006: 회복 중 0.617 → 한 분만 회복이 풀린 0.657 → 다시 회복 중. 회복 중인 분은 직전 분으로 안 침."""
+    from metric_agent.agent import Prediction
+
+    class P99:
+        prob, rec = 0.617, True
+
+        async def predict(self, service, at):
+            return [Prediction(15, self.prob, "test", "p99_ms", recovering=self.rec)]
+
+    pred = P99()
+    agent = MetricAgent(source, rca, ids=IdGen("metric"), clock=clock, predictor=pred)
+    assert await agent.predict(SVC) == []          # 회복 중
+    pred.prob, pred.rec = 0.657, False
+    clock.now += timedelta(minutes=1)
+    assert await agent.predict(SVC) == []          # 직전 분이 회복 중이라 1분째
+    clock.now += timedelta(minutes=1)
+    assert len(await agent.predict(SVC)) == 1      # 회복이 풀린 채 2분 연속이면 보냄
+    assert len(rca_transport.cards()) == 1
+
+
 async def test_rps_evidence_compares_with_recent_hour_peak(rca, clock):
     """11/26 INC-001: 평소 사인파 부하의 오르막(4→12rps)은 EV-03 아님. 60~20분 전 최고(12)의 1.5배를 넘어야 붙음."""
     class Sine:
