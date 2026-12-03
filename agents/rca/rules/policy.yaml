@@ -39,6 +39,13 @@ relink_s: 600                 # 새 장애가 열릴 때 같은 서비스의 직
 evidence_reuse_s: 600         # (11/29) 증거 재사용 시간. ① 도구 호출이 실패(None)해도 그 도구의 직전 성공 응답(incident.evidence_cache)이 이 안이면 그것을 쓴다 —
                               #    Trace 가 한 번 10초를 넘기면 직전에 받은 EV-12 까지 사라지던 문제. 이때 그 에이전트는 silent(감점)로 안 센다
                               # ② previous_incident_id 가 있으면 앞 장애의 카드 중 받은 시각이 지금부터 이 안인 것의 증거도 진단에 넣는다. null 이면 둘 다 안 함
+single_caller_recent_s: 180   # (12/03, #79) 단일 호출자 확인(evidence.check_single_caller)에서 caller 의 **다른 하위 구간** EV-12 를 "caller 자체가 느림" 의 반증으로 쓰는
+                              #   시간 — data.window.to 가 지금부터 이 안이어야 "최근". 12/03 INC-20261203-005(auth): 17:38 에 20초만 튄 gateway→route 카드 한 장(tr-ev-535)이
+                              #   조회 구간(opened_at − 20분 ~ 지금) 안이라 25분 내내 caller_slow 로 auth 가 0.7 에 멈췄다. Trace 는 지연이 **시작될 때만** 카드를 보내고
+                              #   이어지는 구간은 trace.get_evidence(service=<callee>, from, to) 로 돌려주므로, 최근이 아닌 구간은 그 callee 로 [지금 − 이 값, 지금) 을
+                              #   다시 조회해 같은 caller → callee EV-12 가 있어야 반증으로 쓴다 (없으면 제외, 조회 실패면 unavailable — 옛 응답 재사용 없음).
+                              #   180초: Trace 실환경 수집 창(live.py window_s 30초)의 여섯 배 — 지연이 아직 이어지면 최근 3분과 겹치는 구간이 있고, 한 창만 튄 것(1203b 는 20초)은
+                              #   3분 뒤 걸러진다. null 이면 전부 최근으로 본다 (12/02 동작)
 
 scoreboard_init:        # 점수표 초기값: main_actions 순서대로 top, top-step, top-2·step …
   top: 1.0

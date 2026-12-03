@@ -60,7 +60,8 @@ class Incident:
     store: object = field(default=None, repr=False)              # (12/02 #67) 이 장애를 연 IncidentStore (attach_or_open 이 건다) — 다른 서비스로 온 Trace 카드를 보기 위해 (trace_ev12_received). view 엔 없음
     inherited_evidence: list[dict] = field(default_factory=list)  # (11/30) 앞 장애 카드에서 이어받은 증거 [{source, evidence_id, ev_code, msg_id, from_incident}] — evidence.collect 가 채운다
     derived_evidence: list[dict] = field(default_factory=list)    # (12/02 #67) RCA 가 EV-12 를 모아 만든 증거(EV-13) [{evidence_id, ev_code, basis, detail, data}] — fan_in(호출자 2곳 이상) · single_caller(호출자 1곳, 다른 구간 정상)
-    single_caller_check: dict | None = None                       # (12/02 #67) 자기 구간 호출자가 1곳일 때의 확인 결과 {caller, result: isolated|caller_slow|unavailable|skipped, reason, trace_query, received_cards, other_segments}. 안 했으면 None
+    single_caller_check: dict | None = None                       # (12/02 #67) 자기 구간 호출자가 1곳일 때의 확인 결과 {caller, result: isolated|caller_slow|unavailable|skipped, reason, trace_query, received_cards, other_segments,
+                                                                  #   recent_s, stale_segments (12/03 #79 — 최근이 아니라 제외·재확인한 다른 구간 [{caller, callee, from, window_to, recheck}])}. 안 했으면 None
     close_held_at: datetime | None = field(default=None, repr=False)   # (11/30) escalated 닫기 확인에서 "아직 이상" 으로 보류한 마지막 시각 — 닫기 타이머 기준에 들어간다
     last_run_at: datetime | None = None                          # 마지막 pipeline.run 시작 시각 — 카드가 붙을 때 재진단할지 보는 기준
     closed_at: datetime | None = None

@@ -333,12 +333,14 @@ def trace_by_service(responses: dict, down=()):
     async def acall(agent, tool, timeout_s=5, **args):
         if (agent, tool) == ("trace", "get_evidence"):
             calls.append(args["service"])
+            acall.args.append(dict(args))
             if args["service"] in down:
                 return None
             return {"type": "none", "source": "trace", "context": {"data_mode": "tempo_live", "status": "no_evidence"},
                     "evidence": responses.get(args["service"], [])}
         return {"type": "none", "source": agent, "evidence": [], "context": {}}
 
+    acall.args = []                    # (12/03 #79) trace.get_evidence 호출 인자 전부 — 재확인 조회의 from/to 확인용
     return acall, calls
 
 
@@ -433,6 +435,7 @@ def test_single_caller_skipped_when_service_has_downstream_segment(monkeypatch, 
     es = collect(inc)
     assert calls == [AUTH] and es.by_code("EV-13") == []
     assert inc.single_caller_check == {"caller": GW, "result": "skipped", "trace_query": None, "received_cards": 0, "other_segments": [],
+                                       "recent_s": 180, "stale_segments": [],                       # (12/03 #79) 모양은 늘 같다 — skipped 여도 두 키가 있다
                                        "reason": f"하위 구간 EV-12 있음 ({AUTH} → ts-auth-mysql) — network_delay 반증 대상, 조회 안 함"}
 
 
@@ -448,6 +451,129 @@ def test_single_caller_check_not_run_without_self_segment_or_with_two_callers(mo
     es = collect(inc)
     assert calls == [ROUTE] and inc.single_caller_check is None
     assert [d["basis"] for d in inc.derived_evidence] == ["fan_in"] and len(es.by_code("EV-13")) == 1
+
+
+# ---- (12/03 #79) 다른 구간 EV-12 는 "최근"(policy single_caller_recent_s=180) 일 때만 반증 — 옛 구간은 callee 로 다시 조회해야 반증 ----
+RECENT_S = 180
+
+
+def route_card(ago_s: float | None, msg_id="tr-route-535", ev_id="tr-ev-535", length_s=20):
+    """1203b 모양: gateway → route 카드 한 장. ago_s 초 전에 끝난 length_s 초짜리 구간(data.window). ago_s None 이면 window 없음."""
+    data = {"caller": GW, "callee": ROUTE, "p95_ms": 900, "baseline": {"p95_ms": 120}}
+    if ago_s is not None:
+        end = NOW - timedelta(seconds=ago_s)
+        data["window"] = {"from": evidence.iso(end - timedelta(seconds=length_s)), "to": evidence.iso(end)}
+    return trace_detection(msg_id=msg_id, service=ROUTE, evidence=[{"id": ev_id, "ev_code": "EV-12", "detail": f"{GW} -> {ROUTE} p95 900ms", "data": data}])
+
+
+def keep_route_card(inc, card, received_ago_s: float):
+    """다른 서비스(route)로 온 Trace 카드 — Level 0 라 보관함에 (received_at = NOW − received_ago_s)."""
+    env, err = parse_card(card)
+    assert err is None and inc.store.attach_or_open(env, 0, NOW - timedelta(seconds=received_ago_s)) is None
+    return env
+
+
+def test_stale_other_segment_is_excluded_after_recheck_and_ev13_made(monkeypatch, capsys):
+    """(a) 1203b 재현: 6분 전 20초만 튄 gateway → route 카드가 있어도, route 로 최근 180초를 다시 조회해 비어 있으면 제외 → isolated, EV-13."""
+    acall, calls = trace_by_service({})
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    keep_route_card(inc, route_card(ago_s=360), received_ago_s=360)
+    es = asyncio.run(evidence.collect(inc, now=NOW, reuse_s=600))
+    assert calls == [AUTH, GW, ROUTE]                                        # 자기 서비스 · caller 쪽 · 옛 구간의 callee 재확인
+    assert acall.args[2] == {"service": ROUTE, "incident_id": inc.incident_id, "from": evidence.iso(NOW - timedelta(seconds=RECENT_S)), "to": evidence.iso(NOW)}
+    assert ("trace", "get_evidence", ROUTE) not in inc.evidence_cache         # 재확인은 캐시를 남기지 않는다
+    chk = inc.single_caller_check
+    assert chk["result"] == "isolated" and chk["recent_s"] == RECENT_S and chk["received_cards"] == 1 and chk["other_segments"] == []
+    assert chk["stale_segments"] == [{"caller": GW, "callee": ROUTE, "from": f"{ROUTE} 카드 tr-ev-535 (Level 0 보관)",
+                                      "window_to": evidence.iso(NOW - timedelta(seconds=360)), "recheck": "excluded"}]
+    assert chk["reason"] == f"caller {GW} 의 다른 구간은 정상 — 지연이 {GW} → {AUTH} 구간에 한정 (EV-13 자리 보강, 오래된 구간 1개 제외)"
+    made = es.by_code("EV-13")
+    assert len(made) == 1 and made[0].data["basis"] == "single_caller" and inc.derived_evidence[0]["basis"] == "single_caller"
+    assert es.silent_agents == []
+    out = capsys.readouterr().out
+    assert (f"단일 호출자 확인: 오래된 구간 제외 — {GW} → {ROUTE} ({ROUTE} 카드 tr-ev-535 (Level 0 보관), 구간 끝 {chk['stale_segments'][0]['window_to']}, 360초 전) "
+            f"최근 180초 재확인(trace.get_evidence(service={ROUTE})) 에 없음") in out
+    assert "단일 호출자 확인 (isolated)" in out and "받은 Trace 카드 1장 오래된 구간 1개" in out
+
+
+def test_recent_other_segment_is_caller_slow_without_recheck(monkeypatch, capsys):
+    """(b) 같은 카드가 최근(구간 끝이 180초 안)이면 지금처럼 caller_slow — 재확인 조회 없음."""
+    acall, calls = trace_by_service({})
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    keep_route_card(inc, route_card(ago_s=60), received_ago_s=60)
+    es = asyncio.run(evidence.collect(inc, now=NOW, reuse_s=600))
+    assert calls == [AUTH, GW] and es.by_code("EV-13") == []
+    chk = inc.single_caller_check
+    assert chk["result"] == "caller_slow" and chk["stale_segments"] == []
+    assert chk["other_segments"] == [{"caller": GW, "callee": ROUTE, "from": f"{ROUTE} 카드 tr-ev-535 (Level 0 보관)"}]
+    assert "오래된 구간" not in capsys.readouterr().out
+
+
+def test_stale_other_segment_confirmed_by_recheck_is_caller_slow(monkeypatch, capsys):
+    """(c) 옛 카드인데 route 재확인 응답에 최근 구간의 gateway → route EV-12 가 있으면 caller 는 아직 느림 → caller_slow (반증은 재확인 응답에서)."""
+    now_seg = route_card(ago_s=10, ev_id="tr-ev-gw-route-now")["evidence"]
+    acall, calls = trace_by_service({ROUTE: now_seg})
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    keep_route_card(inc, route_card(ago_s=360), received_ago_s=360)
+    es = asyncio.run(evidence.collect(inc, now=NOW, reuse_s=600))
+    assert calls == [AUTH, GW, ROUTE] and es.by_code("EV-13") == [] and inc.derived_evidence == []
+    chk = inc.single_caller_check
+    assert chk["result"] == "caller_slow"
+    assert chk["other_segments"] == [{"caller": GW, "callee": ROUTE, "from": f"trace.get_evidence(service={ROUTE}, 최근 180초) tr-ev-gw-route-now"}]
+    assert chk["stale_segments"][0]["recheck"] == "confirmed"
+    assert chk["reason"] == f"caller {GW} 자체가 느림 — {GW} → {ROUTE} 도 EV-12 (trace.get_evidence(service={ROUTE}, 최근 180초) tr-ev-gw-route-now), 보강 없음"
+    assert [i.id for i in es.by_code("EV-12")] == ["tr-ev-auth-1"]          # 재확인으로 본 gateway → route 는 auth 증거에 넣지 않는다
+    out = capsys.readouterr().out
+    assert "오래된 구간 재확인됨" in out and "단일 호출자 확인 (caller_slow)" in out
+
+
+def test_stale_other_segment_recheck_unavailable_keeps_0_7_without_ev13(monkeypatch, capsys):
+    """(d) 옛 카드인데 재확인 조회가 실패(None) → unavailable, EV-13 없음, silent 아님. 옛 응답 재사용(evidence_reuse_s) 은 쓰지 않는다."""
+    acall, calls = trace_by_service({}, down=(ROUTE,))
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    inc.evidence_cache[("trace", "get_evidence", ROUTE)] = {"at": NOW, "response": {"type": "none", "source": "trace", "evidence": []}}   # 있어도 안 쓴다
+    keep_route_card(inc, route_card(ago_s=360), received_ago_s=360)
+    es = asyncio.run(evidence.collect(inc, now=NOW, reuse_s=600))
+    assert calls == [AUTH, GW, ROUTE] and es.by_code("EV-13") == [] and inc.derived_evidence == [] and es.silent_agents == []
+    chk = inc.single_caller_check
+    assert chk["result"] == "unavailable" and chk["trace_query"] == {"status": "ok", "ev12": 0, "ev12_as_caller": 0}
+    assert chk["stale_segments"][0]["recheck"] == "unavailable" and chk["other_segments"] == []
+    assert chk["reason"] == (f"옛 구간 {GW} → {ROUTE} ({ROUTE} 카드 tr-ev-535 (Level 0 보관)) 의 최근 180초 재확인 불가 — "
+                             f"caller 의 다른 구간이 아직 느린지 몰라 보강 없음 (0.7 유지)")
+    out = capsys.readouterr().out
+    assert "오래된 구간 재확인 불가" in out and "단일 호출자 확인 (unavailable)" in out and "직전 응답" not in out
+
+
+@pytest.mark.parametrize("received_ago_s, expect", [(360, "isolated"), (60, "caller_slow")])
+def test_segment_without_window_uses_received_at(monkeypatch, received_ago_s, expect):
+    """window 가 없는 EV-12 는 카드를 받은 시각으로 최근을 판단한다 — 6분 전에 받았으면 재확인(빈 응답) 뒤 제외, 1분 전이면 그대로 반증."""
+    acall, calls = trace_by_service({})
+    monkeypatch.setattr(clients, "acall", acall)
+    inc = incident(auth_card())
+    keep_route_card(inc, route_card(ago_s=None), received_ago_s=received_ago_s)
+    asyncio.run(evidence.collect(inc, now=NOW, reuse_s=600))
+    chk = inc.single_caller_check
+    assert chk["result"] == expect
+    if expect == "isolated":
+        assert calls == [AUTH, GW, ROUTE] and chk["stale_segments"][0]["window_to"] == evidence.iso(NOW - timedelta(seconds=360))
+    else:
+        assert calls == [AUTH, GW] and chk["stale_segments"] == []
+
+
+def test_recent_s_null_in_policy_treats_every_segment_as_recent(monkeypatch):
+    """policy single_caller_recent_s 가 null 이면 12/02 동작 — 옛 카드도 바로 반증, 재확인 없음."""
+    acall, calls = trace_by_service({})
+    monkeypatch.setattr(clients, "acall", acall)
+    monkeypatch.setattr(evidence, "load_policy", lambda: {"evidence_reuse_s": 600, "single_caller_recent_s": None})
+    inc = incident(auth_card())
+    keep_route_card(inc, route_card(ago_s=360), received_ago_s=360)
+    asyncio.run(evidence.collect(inc, now=NOW))
+    chk = inc.single_caller_check
+    assert calls == [AUTH, GW] and chk["result"] == "caller_slow" and chk["recent_s"] is None and chk["stale_segments"] == []
 
 
 def test_trace_ev12_received_filters_source_time_and_own_incident():

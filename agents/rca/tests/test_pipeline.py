@@ -8,6 +8,7 @@ import pytest
 from common.envelope import parse_card
 from rca import actuator, clients, pipeline
 from rca.evidence import EvidenceSet
+from rca.incidents import iso
 from rca.planner import load_policy
 
 from tests.cards import log_detection, log_prediction, metric_prediction, trace_detection
@@ -1528,9 +1529,12 @@ def test_rerun_keeps_previous_actions_in_history(monkeypatch, capsys):
 AUTH, GW, ROUTE = "ts-auth-service", "ts-gateway-service", "ts-route-service"
 
 
-def ev12_card(msg_id, svc, caller, callee, p95=1519, base=183):
+def ev12_card(msg_id, svc, caller, callee, p95=1519, base=183, window_to=None, length_s=20):
+    """window_to(datetime) 를 주면 data.window {from, to} 도 (12/03 #79 — Trace 실환경 EV-12 모양)."""
     ev = {"id": f"{msg_id}-ev", "ev_code": "EV-12", "detail": f"{caller} -> {callee} p95 {p95}ms (baseline {base}ms, {p95 / base:.2f}배)",
           "data": {"caller": caller, "callee": callee, "p95_ms": p95, "baseline": {"p95_ms": base}}}
+    if window_to is not None:
+        ev["data"]["window"] = {"from": iso(window_to - timedelta(seconds=length_s)), "to": iso(window_to)}
     return trace_detection(msg_id=msg_id, service=svc, evidence=[ev])
 
 
@@ -1641,3 +1645,22 @@ def test_auth_with_downstream_segment_is_refuted(monkeypatch, capsys):
     assert refuted(inc)["network_delay"] == f"하위 구간 EV-12 있음 ({AUTH} → ts-auth-mysql) — 자기 구간 지연은 하위 지연의 전파 (downstream_dependency 쪽)"
     assert inc.single_caller_check["result"] == "skipped" and calls == [AUTH]
     assert "단일 호출자 확인 (skipped): 하위 구간 EV-12 있음" in capsys.readouterr().out
+
+
+def test_stale_gateway_route_card_does_not_keep_auth_at_0_7(monkeypatch, capsys):
+    """(12/03 #79, 1203b 재현) auth 장애(caller gateway 한 곳) 중 6분 전 20초만 튄 gateway → route 카드가 보관돼 있다. route 로 최근 180초를 다시
+    조회해 비어 있으면(ok) 그 카드는 제외 → isolated, EV-13(single_caller), network_delay 0.8. 전에는 25분 내내 caller_slow 로 0.7 이었다."""
+    calls = trace_answers(monkeypatch, {})
+    inc = auth_incident(ev12_card("tr-auth", AUTH, GW, AUTH))
+    old = ev12_card("tr-route-535", ROUTE, GW, ROUTE, p95=900, base=120, window_to=NOW - timedelta(minutes=6))
+    assert inc.store.attach_or_open(parse_card(old)[0], 0, NOW - timedelta(minutes=6)) is None     # route 로 온 Trace 카드 — Level 0 보관
+    run(inc)
+    assert inc.cause == "network_delay" and inc.confidence == 0.8 and inc.cause_reason is None
+    assert calls == [AUTH, GW, ROUTE]
+    chk = inc.view()["single_caller_check"]
+    assert chk["result"] == "isolated" and chk["recent_s"] == load_policy()["single_caller_recent_s"] == 180
+    assert chk["stale_segments"] == [{"caller": GW, "callee": ROUTE, "from": f"{ROUTE} 카드 tr-route-535-ev (Level 0 보관)",
+                                      "window_to": iso(NOW - timedelta(minutes=6)), "recheck": "excluded"}]
+    assert [(d["evidence_id"], d["basis"]) for d in inc.view()["derived_evidence"]] == [(f"rca-ev13-{AUTH}", "single_caller")]
+    out = capsys.readouterr().out
+    assert "단일 호출자 확인: 오래된 구간 제외" in out and "진단: cause=network_delay confidence=0.8" in out
