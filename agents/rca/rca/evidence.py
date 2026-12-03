@@ -30,6 +30,15 @@ trace.get_evidence → metric.get_series → knowledge.search_cases. 실패(None
       data.checked 에 ②·③ 결과) → cause_rules supporting 의 EV-13 자리(+0.1). 코드가 같으니 EV-13 이 이미 있으면 자동으로 한 번만 센다.
     · 장애 서비스가 caller 인 하위 구간 EV-12 가 있으면(cause.py 가 network_delay 를 반증) 확인 자체를 건너뛴다 (result skipped).
     결과는 incident.single_caller_check, 만든 EV-13 은 incident.derived_evidence 에 — 둘 다 get_incident 에 보인다. 로그 "단일 호출자 확인: …".
+(12/03 #79) ③ 이 opened_at − 20분 이후 받은 카드를 **얼마나 오래됐든** 반증으로 썼다 — 12/03 INC-20261203-005(auth) 는 17:38 에 20초만 튄 gateway→route 카드
+    한 장(tr-ev-535) 때문에 25분 내내 caller_slow, 0.7 에 멈췄다. Trace 는 지연이 **시작될 때만** 카드를 보내고, 이어지는 동안의 구간은 저장해 두고
+    trace.get_evidence(service=<callee>, from, to) 로(구간이 겹치는 것) 돌려준다. 그래서 caller 의 다른 구간 EV-12 는 **최근**일 때만 반증으로 본다 —
+    · 최근 = data.window.to 가 now − policy single_caller_recent_s(180) 이후. window 가 없으면 받은 카드는 received_at 으로, 그것도 없으면(①·② 의 증거) 최근으로 본다.
+    · 최근이 아닌 다른 구간(stale)이 있고 최근인 것이 없으면, 그 구간의 callee 마다 한 번씩 trace.get_evidence(service=<callee>, from=now − recent_s, to=now) 로 다시 확인한다.
+      응답에 같은 caller → callee 의 EV-12 가 있으면 반증(caller_slow, from "trace.get_evidence(service=<callee>, 최근 N초) <id>") · ok 인데 없으면 그 옛 카드는 제외하고
+      로그 "오래된 구간 제외 — …" · 조회가 안 되면 result unavailable (EV-13 안 만듦, 0.7 유지). 이 재확인은 evidence_cache 를 쓰지도 남기지도 않는다 — 옛 응답으로 "최근" 을 판단하면 안 된다.
+    · single_caller_check 에 recent_s 와 stale_segments [{caller, callee, from, window_to, recheck: confirmed|excluded|unavailable|None}] 이 더해진다 (기존 키 그대로).
+      recheck None = 최근 구간이 이미 있어 재확인하지 않음. 나머지 판정(isolated · skipped · EV-13 생성)은 그대로.
 (11/30 · 12/01 #61) recent_signals(incident, window_s, now, metrics): escalated 닫기 직전 확인 재료 — 캐시 없이 지금 값만. 판단은 pipeline.still_abnormal.
     · metric.get_series(service, metrics, [now−window_s, now)) 의 지표별 null 아닌 점들의 **중앙값**과 점 개수 → recent {metric: {median, n}}
     · metric.get_baseline(service, at=장애 opened_at) 의 지표별 평소 **p50** → baseline {metric: p50 | None}
@@ -207,22 +216,84 @@ def _ev12_edge(data: dict) -> tuple[str, str] | None:
     return (caller, callee) if isinstance(caller, str) and isinstance(callee, str) else None
 
 
+def _parse_time(ts) -> datetime | None:
+    """ISO 문자열(…Z 포함) → aware datetime. naive 면 UTC 로. 문자열이 아니거나 형식이 틀리면 None."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        t = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
+
+
+def _segment_time(data: dict, received_at: datetime | None) -> datetime | None:
+    """(12/03 #79) EV-12 구간이 "언제까지" 인지 — data.window.to, 없으면 그 카드를 받은 시각, 그것도 없으면 None(= 최근으로 본다)."""
+    window = data.get("window")
+    t = _parse_time(window.get("to")) if isinstance(window, dict) else None
+    return t if t is not None else received_at
+
+
 def _other_segments(caller: str, service: str, rows) -> list[dict]:
-    """rows [{data, from}] 중 caller 가 같고 callee 가 장애 서비스가 아닌 EV-12 → [{caller, callee, from}] (caller 의 다른 하위 구간)."""
+    """rows [{data, from, received_at?}] 중 caller 가 같고 callee 가 장애 서비스가 아닌 EV-12 → [{caller, callee, from, at}] (caller 의 다른 하위 구간).
+    at 은 _segment_time (None 이면 시각을 모름 = 최근). 밖으로 나가는 모양 {caller, callee, from} 은 _public_segment 가 만든다."""
     out = []
     for r in rows:
         edge = _ev12_edge(r["data"])
         if edge and edge[0] == caller and edge[1] != service:
-            out.append({"caller": edge[0], "callee": edge[1], "from": r["from"]})
+            out.append({"caller": edge[0], "callee": edge[1], "from": r["from"], "at": _segment_time(r["data"], r.get("received_at"))})
     return out
 
 
-async def check_single_caller(es: EvidenceSet, incident: Incident, now: datetime, reuse_s: float | None, window: dict) -> dict | None:
+def _public_segment(seg: dict) -> dict:
+    return {"caller": seg["caller"], "callee": seg["callee"], "from": seg["from"]}
+
+
+def _is_recent(seg: dict, now: datetime, recent_s: float | None) -> bool:
+    """(12/03 #79) recent_s 가 None(정책 없음) 이거나 시각을 모르면 최근. 아니면 구간 끝(at)이 now − recent_s 이후여야 최근."""
+    return recent_s is None or seg["at"] is None or (now - seg["at"]).total_seconds() <= recent_s
+
+
+async def _recheck_stale(incident: Incident, caller: str, stale: list[dict], now: datetime, recent_s: float) -> list[dict]:
+    """(12/03 #79) 최근이 아닌 다른 구간들을 callee 마다 한 번씩 trace.get_evidence(service=<callee>, [now − recent_s, now)) 로 다시 본다 — 캐시 없이 지금 응답만.
+    stale 의 각 항목에 recheck 를 채우고(confirmed · excluded · unavailable), 응답에서 확인된 같은 caller → callee 의 EV-12 를 [{caller, callee, from, at}] 로 돌려준다."""
+    window = {"from": iso(now - timedelta(seconds=recent_s)), "to": iso(now)}
+    confirmed = []
+    for callee in sorted({seg["callee"] for seg in stale}):
+        raw = await clients.acall("trace", "get_evidence", service=callee, incident_id=incident.incident_id, **window)
+        res = parse_response(raw) if raw is not None else None
+        hits = []
+        if res is None:
+            verdict = "unavailable"
+        else:
+            hits = [ev for ev in res.evidence if ev.ev_code == "EV-12" and _ev12_edge(evidence_data(ev)) == (caller, callee)]
+            verdict = "confirmed" if hits else "excluded"
+            confirmed += [{"caller": caller, "callee": callee, "from": f"trace.get_evidence(service={callee}, 최근 {recent_s:g}초) {ev.id}", "at": None}
+                          for ev in hits]
+        for seg in stale:
+            if seg["callee"] != callee:
+                continue
+            seg["recheck"] = verdict
+            age = f"{(now - seg['at']).total_seconds():.0f}초 전" if seg["at"] is not None else "시각 모름"
+            what = f"{seg['caller']} → {seg['callee']} ({seg['from']}, 구간 끝 {seg['window_to']}, {age})"
+            if verdict == "excluded":
+                say(f"{incident.incident_id} 단일 호출자 확인: 오래된 구간 제외 — {what} 최근 {recent_s:g}초 재확인(trace.get_evidence(service={callee})) 에 없음")
+            elif verdict == "confirmed":
+                say(f"{incident.incident_id} 단일 호출자 확인: 오래된 구간 재확인됨 — {what} 최근 {recent_s:g}초에도 같은 구간 EV-12 {len(hits)}개")
+            else:
+                say(f"{incident.incident_id} 단일 호출자 확인: 오래된 구간 재확인 불가 — {what} trace.get_evidence(service={callee}) 확인 불가")
+    return confirmed
+
+
+async def check_single_caller(es: EvidenceSet, incident: Incident, now: datetime, reuse_s: float | None, window: dict,
+                              recent_s: float | None = None) -> dict | None:
     """(12/02 #67) 자기 구간 EV-12 의 서로 다른 caller 가 정확히 1곳이면 그 caller 의 다른 하위 구간이 느린지 보고, 정상이면 EV-13(basis single_caller) 을 es 에 넣는다.
-    돌려주는 값(incident.single_caller_check 에 남는다): {caller, result, reason, trace_query, received_cards, other_segments}
+    돌려주는 값(incident.single_caller_check 에 남는다): {caller, result, reason, trace_query, received_cards, other_segments, recent_s, stale_segments}
     또는 None(해당 없음 — 자기 구간 EV-12 가 없거나 caller 2곳 이상, 또는 그 callee 의 EV-13 이 이미 있음).
-    result: isolated(EV-13 만듦) · caller_slow(다른 구간도 느림, 보강 없음) · unavailable(보조 조회 확인 불가, 보강 없음)
-            · skipped(장애 서비스가 caller 인 하위 구간 EV-12 가 있어 network_delay 가 반증됨 — 조회 안 함). 모양은 모듈 머리 주석 (12/02 #67)."""
+    result: isolated(EV-13 만듦) · caller_slow(다른 구간도 느림, 보강 없음) · unavailable(보조 조회 또는 옛 구간 재확인이 확인 불가, 보강 없음)
+            · skipped(장애 서비스가 caller 인 하위 구간 EV-12 가 있어 network_delay 가 반증됨 — 조회 안 함). 모양은 모듈 머리 주석 (12/02 #67).
+    (12/03 #79) recent_s(policy single_caller_recent_s): 다른 구간 EV-12 는 구간 끝(data.window.to, 없으면 받은 시각)이 now − recent_s 이후인 "최근" 것만 반증.
+    최근이 아닌 것은 그 callee 로 [now − recent_s, now) 를 다시 조회해(캐시 없음) 같은 구간 EV-12 가 있어야 반증, 없으면 제외(stale_segments 에 recheck), 조회 실패면 unavailable."""
     svc = incident.service
     edges = [(i, e) for i in es.by_code("EV-12") if (e := _ev12_edge(i.data))]
     callers = sorted({e[0] for _, e in edges if e[1] == svc})
@@ -231,7 +302,8 @@ async def check_single_caller(es: EvidenceSet, incident: Incident, now: datetime
     caller = callers[0]
     if any(i.data.get("callee") == svc for i in es.by_code("EV-13")):      # 이미 EV-13 이 있으면 한 번만 센다 — 확인 안 함
         return None
-    rec = {"caller": caller, "result": None, "reason": None, "trace_query": None, "received_cards": 0, "other_segments": []}
+    rec = {"caller": caller, "result": None, "reason": None, "trace_query": None, "received_cards": 0, "other_segments": [],
+           "recent_s": recent_s, "stale_segments": []}
     down = [e for _, e in edges if e[0] == svc]
     if down:
         rec.update(result="skipped", reason=f"하위 구간 EV-12 있음 ({svc} → {down[0][1]}) — network_delay 반증 대상, 조회 안 함")
@@ -251,17 +323,32 @@ async def check_single_caller(es: EvidenceSet, incident: Incident, now: datetime
         rec["received_cards"] = len(received)
         for r in received:
             where = f" ({r['incident_id']})" if r["incident_id"] else " (Level 0 보관)"
-            rows.append({"data": r["evidence"].data, "from": f"{r['service']} 카드 {r['evidence'].id}{where}"})
-    rec["other_segments"] = _other_segments(caller, svc, rows)
+            rows.append({"data": r["evidence"].data, "from": f"{r['service']} 카드 {r['evidence'].id}{where}", "received_at": r["received_at"]})
+    segments = _other_segments(caller, svc, rows)
+    recent = [seg for seg in segments if _is_recent(seg, now, recent_s)]                                   # (12/03 #79) 최근 것만 바로 반증
+    stale = [{**seg, "window_to": iso(seg["at"]) if seg["at"] is not None else None, "recheck": None}
+             for seg in segments if not _is_recent(seg, now, recent_s)]
+    if stale and not recent:
+        recent = await _recheck_stale(incident, caller, stale, now, recent_s)                             # 옛 구간은 지금 다시 봐야 반증
+    rec["stale_segments"] = [{"caller": seg["caller"], "callee": seg["callee"], "from": seg["from"], "window_to": seg["window_to"], "recheck": seg["recheck"]}
+                             for seg in stale]
+    rec["other_segments"] = [_public_segment(seg) for seg in recent]
     if rec["other_segments"]:
         seg = rec["other_segments"][0]
         rec.update(result="caller_slow",
                    reason=f"caller {caller} 자체가 느림 — {seg['caller']} → {seg['callee']} 도 EV-12 ({seg['from']}), 보강 없음")
         return rec
+    unavailable = [seg for seg in stale if seg["recheck"] == "unavailable"]
+    if unavailable:
+        seg = unavailable[0]
+        rec.update(result="unavailable", reason=f"옛 구간 {seg['caller']} → {seg['callee']} ({seg['from']}) 의 최근 {recent_s:g}초 재확인 불가 — "
+                                                 f"caller 의 다른 구간이 아직 느린지 몰라 보강 없음 (0.7 유지)")
+        return rec
     if res is None:
         rec.update(result="unavailable", reason=f"trace.get_evidence(service={caller}) 확인 불가 — caller 의 다른 구간을 못 봐 보강 없음 (0.7 유지)")
         return rec
-    rec.update(result="isolated", reason=f"caller {caller} 의 다른 구간은 정상 — 지연이 {caller} → {svc} 구간에 한정 (EV-13 자리 보강)")
+    excluded = f", 오래된 구간 {len(stale)}개 제외" if stale else ""
+    rec.update(result="isolated", reason=f"caller {caller} 의 다른 구간은 정상 — 지연이 {caller} → {svc} 구간에 한정 (EV-13 자리 보강{excluded})")
     es.add(DERIVED_SOURCE, f"rca-ev13-{svc}", "EV-13",
            f"{svc} 로 향하는 호출자 1곳({caller}) — caller 의 다른 구간은 정상, 지연이 이 구간에 한정",
            {"callee": svc, "callers": [caller], "derived_from": "EV-12", "basis": BASIS_SINGLE_CALLER,
@@ -275,11 +362,15 @@ def derived_view(es: EvidenceSet) -> list[dict]:
             for i in es.items if i.source == DERIVED_SOURCE]
 
 
-async def collect(incident: Incident, now=None, reuse_s: float | None = None) -> EvidenceSet:
-    """reuse_s: 캐시 응답·앞 장애 카드를 쓰는 시간(초). None 이면 policy.yaml evidence_reuse_s (그것도 없으면 둘 다 안 씀)."""
+async def collect(incident: Incident, now=None, reuse_s: float | None = None, recent_s: float | None = None) -> EvidenceSet:
+    """reuse_s: 캐시 응답·앞 장애 카드를 쓰는 시간(초). None 이면 policy.yaml evidence_reuse_s (그것도 없으면 둘 다 안 씀).
+    recent_s: (12/03 #79) 단일 호출자 확인에서 caller 의 다른 구간 EV-12 를 "최근" 으로 보는 시간(초). None 이면 policy.yaml single_caller_recent_s (그것도 없으면 전부 최근)."""
     now = now or datetime.now(timezone.utc)
+    policy = load_policy() if reuse_s is None or recent_s is None else {}
     if reuse_s is None:
-        reuse_s = load_policy().get("evidence_reuse_s")
+        reuse_s = policy.get("evidence_reuse_s")
+    if recent_s is None:
+        recent_s = policy.get("single_caller_recent_s")
     es = EvidenceSet()
     _add_cards(es, list(incident.cards))
     prev_cards = _previous_cards(incident, reuse_s)
@@ -313,10 +404,11 @@ async def collect(incident: Incident, now=None, reuse_s: float | None = None) ->
 
     for item in derive_ev13(es):              # 수집이 끝난 뒤 — 카드·Trace 응답의 EV-12 를 모두 본 다음
         say(f"{incident.incident_id} EV-13 생성: {item.detail}")
-    check = await check_single_caller(es, incident, now, reuse_s, window)       # (12/02 #67) 호출자 1곳이면 그 caller 의 다른 구간을 본다
+    check = await check_single_caller(es, incident, now, reuse_s, window, recent_s)   # (12/02 #67) 호출자 1곳이면 그 caller 의 다른 구간을 본다
     incident.single_caller_check = check
     if check is not None:
-        extra = "" if check["result"] == "skipped" else f" · trace_query={check['trace_query']} 받은 Trace 카드 {check['received_cards']}장"
+        stale = f" 오래된 구간 {len(check['stale_segments'])}개" if check["stale_segments"] else ""
+        extra = "" if check["result"] == "skipped" else f" · trace_query={check['trace_query']} 받은 Trace 카드 {check['received_cards']}장{stale}"
         say(f"{incident.incident_id} 단일 호출자 확인 ({check['result']}): {check['reason']}{extra}")
         if check["result"] == "isolated":
             say(f"{incident.incident_id} EV-13 생성 (single_caller): {es.by_code('EV-13')[-1].detail}")

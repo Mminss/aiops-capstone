@@ -590,7 +590,7 @@ async def run(inc: Incident, now: datetime | None = None) -> Incident:
     inc.llm = None
     _cancel_timer(inc, "llm_task")             # 앞 실행의 설명이 아직 도는 중이면 — 이번 실행 결과에 맞는 설명으로 다시 (덮는다)
 
-    es = await evidence.collect(inc, now=now, reuse_s=pol.get("evidence_reuse_s"))
+    es = await evidence.collect(inc, now=now, reuse_s=pol.get("evidence_reuse_s"), recent_s=pol.get("single_caller_recent_s"))
     result = await _llm_pick(inc, cause.infer(es, inc), es)
     inc.cause, inc.confidence, inc.cause_reason = result.cause, result.confidence, result.reason
     inc.refuted_causes, inc.silent_agents = result.rejected, es.silent_agents
