@@ -310,7 +310,7 @@ PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.server
 tmux send-keys -t knowledge 'source ~/mins/env.sh && cd ~/mins/aiops-capstone && \
   KNOWLEDGE_RETRIEVAL=hybrid KNOWLEDGE_EMBED_CACHE=$HOME/mins/models HF_HOME=$HOME/mins/.cache/huggingface \
   KNOWLEDGE_HOST=127.0.0.1 KNOWLEDGE_PORT=8104 DATA_DIR=$HOME/mins/knowledge-data \
-  KNOWLEDGE_DB_URL=sqlite:////home/ubuntu244/mins/knowledge-data/rehearsal.db \
+  KNOWLEDGE_DB_URL=sqlite:///$HOME/mins/knowledge-data/rehearsal.db \
   PYTHONPATH=.:agents/knowledge .venv/bin/python -m knowledge_agent.server' Enter
 ```
 

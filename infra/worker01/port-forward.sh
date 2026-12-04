@@ -3,7 +3,7 @@
 #   bash ~/mins/aiops-infra/port-forward.sh start   # tmux 세션 pf 생성 (창 3개)
 #   bash ~/mins/aiops-infra/port-forward.sh stop    # 세션 종료
 #   tmux attach -t pf                               # 상태 보기 (빠져나오기: Ctrl-b d)
-# 팀원은 SSH 터널로 접속: ssh -p 7877 -L 19090:127.0.0.1:19090 -L 13100:127.0.0.1:13100 -L 13200:127.0.0.1:13200 <계정>@<서버>
+# 팀원은 SSH 터널로 접속: ssh -p <포트> -L 19090:127.0.0.1:19090 -L 13100:127.0.0.1:13100 -L 13200:127.0.0.1:13200 <계정>@<서버>
 set -u
 ENV=${MINS_ENV:-$HOME/mins/env.sh}
 SELF=$(readlink -f "$0")
