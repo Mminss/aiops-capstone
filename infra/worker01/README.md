@@ -8,7 +8,7 @@
 
 ## 공용 서버 규칙 (요약)
 - 모든 파일은 `~/mins` 안에. `~/.kube/config`·`~/.bashrc`·`~/.gitconfig` 수정 금지 → 항상 `source env.sh`
-- 기존 kind 클러스터 `sregym-ubuntu244`, nginx, PostgreSQL, sshd, sysctl 은 건드리지 않음. sudo 안 씀
+- 기존 kind 클러스터 `sregym-<계정>`, nginx, PostgreSQL, sshd, sysctl 은 건드리지 않음. sudo 안 씀
 - 포트는 전부 127.0.0.1. k8s Service 는 ClusterIP, 밖에서는 `kubectl port-forward --address 127.0.0.1` + SSH 터널
 
 ## 구성
@@ -180,7 +180,7 @@ bash ~/mins/aiops-infra/port-forward.sh stop    # 종료
 
 ```bash
 # 팀원 PC 에서 (Xshell 이면 연결 속성 → 터널링에 같은 3개 추가)
-ssh -p 7877 -L 19090:127.0.0.1:19090 -L 13100:127.0.0.1:13100 -L 13200:127.0.0.1:13200 <계정>@<서버>
+ssh -p <포트> -L 19090:127.0.0.1:19090 -L 13100:127.0.0.1:13100 -L 13200:127.0.0.1:13200 <계정>@<서버>
 # Tempo 검색 예
 curl -s "127.0.0.1:13200/api/search?q=%7Bresource.service.name%3D%22ts-order-service%22%7D&limit=3"
 # Grafana 는 상시로 띄우지 않음. 필요하면 수동으로:
