@@ -1,0 +1,707 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>에이전트 협력 재생</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;600;700&family=Noto+Sans+KR:wght@400;500;700&display=swap">
+<style>
+/* VOICE work: 발표장에서 띄우는 운영 관제 화면, 차분하지만 살아 움직이게
+   IDEA 관제실 상황판: 장치(에이전트)가 회로처럼 연결되고 신호가 빛으로 흐른다
+   PICTURE 에이전트 8개 노드와 연결선, 메시지가 빛나는 점으로 선을 타고 흐르고 위에 한 줄 설명
+   COLOUR 흰 바탕 한 가지로 고정, 에이전트마다 고유 신호색, 장애·조치만 경보 빨강
+   TYPE Inter Tight(시각·숫자) + Noto Sans KR(본문)
+   LAYOUT 상황판이 화면 폭 전체, 그 아래 자막·타임라인, 흐름 기록은 맨 아래 / 폰도 같은 순서 */
+:root{color-scheme:light;--bg:#ffffff;--bg2:#ffffff;--panel:#ffffff;--line:#e3e8ee;--line2:#cfd7e0;--ink:#0f1720;--mute:#5b6b7c}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+.card2{transition:opacity .5s}
+.card2.wait{opacity:.28}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 "Noto Sans KR",system-ui,sans-serif;overflow-x:clip}
+.wrap{max-width:1360px;margin:0 auto;padding:clamp(16px,2.6vw,32px) max(2.6vw,16px) 40px}
+h1{font:700 clamp(24px,3vw,38px)/1.12 "Inter Tight","Noto Sans KR",sans-serif;letter-spacing:-.02em;margin:0;text-wrap:balance}
+.sub{color:var(--mute);font-size:14px;margin:8px 0 18px;max-width:900px}
+.tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.tab{position:relative;text-align:left;background:var(--panel);border:1px solid var(--line);color:var(--ink);border-radius:12px;padding:12px 14px;font:inherit;cursor:pointer;min-height:56px;transition:border-color .2s,background .2s}
+.tab b{display:block;font-size:15px}
+.tab span{display:block;font-size:12.5px;color:var(--mute)}
+.tab:hover{border-color:var(--line2)}
+.tab[aria-pressed=true]{background:#f2f7ff;border-color:#1f6feb;box-shadow:inset 0 0 0 1px #1f6feb}
+.tab i{position:absolute;top:12px;right:12px;font-style:normal}
+.badge{display:inline-block;font-size:12px;padding:1px 9px;border-radius:99px;font-style:normal}
+.ok{background:#e3f6ea;color:#16793f}
+.hm{background:#fff1dc;color:#a35a00}
+.stagewrap{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
+.stage{background:#fff;border:1px solid var(--line);border-radius:18px;overflow:hidden;box-shadow:0 1px 2px rgba(15,23,32,.04),0 8px 24px rgba(15,23,32,.05)}
+.fig{position:relative;height:clamp(540px,70vh,760px);overflow:hidden}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+svg text{font-family:"Noto Sans KR",sans-serif}
+.top{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:16px 20px 4px}
+.views{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;padding:5px;background:#f3f6f9;border-radius:14px;width:fit-content;max-width:100%}
+.views button{font:inherit;font-size:15px;font-weight:500;border:0;background:none;color:var(--mute);padding:9px 16px;border-radius:10px;cursor:pointer;display:flex;align-items:center;gap:8px;min-height:42px}
+.views button i{width:9px;height:9px;border-radius:50%}
+.views button[aria-pressed=true]{background:#fff;color:var(--ink);font-weight:700;box-shadow:0 1px 3px rgba(15,23,32,.12)}
+.clock{font:600 34px/1 "Inter Tight",sans-serif;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.since{margin-top:6px;font-size:13px;color:var(--mute)}
+.skip{display:inline-block;margin-top:6px;font-size:12px;color:#1f5fc4;background:#eef4ff;border:1px solid #c8daf8;border-radius:99px;padding:1px 9px;opacity:0;transition:opacity .3s}
+.skip.on{opacity:1}
+.steps{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end}
+.steps i{font-style:normal;font-size:12.5px;padding:4px 10px;border-radius:99px;border:1px solid var(--line2);color:var(--mute);transition:all .4s}
+.steps i.on{color:var(--ink);border-color:#9fb2c6;background:#f1f5f9}
+.steps i.now{color:#fff;background:var(--ink);border-color:var(--ink)}
+.lbl{position:absolute;left:0;top:0;max-width:280px;padding:7px 13px;border-radius:10px;background:#fff;border:1.5px solid currentColor;box-shadow:0 4px 14px rgba(15,23,32,.12);font-size:14px;font-weight:500;line-height:1.35;text-align:center;pointer-events:none;opacity:0;will-change:transform,opacity}
+.lbl span{color:var(--ink)}
+.cap{border-top:1px solid var(--line);padding:16px 20px;min-height:96px;background:#fafbfc}
+.cap .who{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12.5px;color:var(--mute)}
+.chip{display:inline-block;padding:1px 9px;border-radius:99px;font-size:12px;font-weight:700;color:#fff}
+.cap h2{font-size:clamp(17px,1.7vw,21px);line-height:1.35;margin:6px 0 2px;font-weight:700}
+.cap p{margin:0;color:var(--mute);font-size:14px;overflow-wrap:anywhere}
+.cap.swap{animation:swap .5s ease}
+@keyframes swap{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.ctl{display:flex;align-items:center;gap:10px;padding:10px 14px;border-top:1px solid var(--line)}
+.ctl button,.ctl select{font:inherit;font-size:14px;height:40px;border-radius:9px;border:1px solid var(--line2);background:var(--panel);color:var(--ink);cursor:pointer;padding:0 12px}
+.ctl .go{width:46px;height:46px;padding:0;display:grid;place-items:center;background:var(--ink);border-color:var(--ink);border-radius:50%}
+.track{position:relative;flex:1;height:40px}
+.track input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+.rail{position:absolute;left:0;right:0;top:18px;height:4px;border-radius:4px;background:var(--line2);overflow:hidden}
+.rail b{display:block;height:100%;width:0;background:#1f6feb}
+.ticks i{position:absolute;top:11px;width:3px;height:18px;border-radius:2px;transform:translateX(-50%);opacity:.7}
+.knob{position:absolute;top:13px;width:14px;height:14px;border-radius:50%;background:var(--ink);transform:translateX(-50%);box-shadow:0 0 0 4px rgba(31,111,235,.18)}
+.track:focus-within .knob{box-shadow:0 0 0 4px #1f6feb}
+button:focus-visible,select:focus-visible,.tab:focus-visible,.feed li:focus-visible{outline:2px solid #1f6feb;outline-offset:2px}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;padding:10px 16px;border-top:1px solid var(--line);font-size:12.5px;color:var(--mute)}
+.legend svg{vertical-align:middle;margin-right:5px}
+.feedbox{background:var(--panel);border:1px solid var(--line);border-radius:16px;display:flex;flex-direction:column;max-height:380px}
+.feedbox h3{margin:0;padding:14px 16px 10px;font-size:14px;color:var(--mute);font-weight:500;border-bottom:1px solid var(--line)}
+.feed{list-style:none;margin:0;padding:6px;overflow:auto;flex:1}
+.feed li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 10px;padding:8px 10px;border-radius:10px;font-size:13.5px;line-height:1.4;cursor:pointer}
+.feed li:hover{background:#f4f7fa}
+.feed li time{font:500 12.5px "Inter Tight",sans-serif;font-variant-numeric:tabular-nums;color:var(--mute);padding-top:1px}
+.feed li em{font-style:normal;font-weight:700}
+.feed li.new{animation:slide .5s ease}
+.feed li.cur{background:#eef4ff}
+@keyframes slide{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
+h3.sec{font-size:17px;margin:28px 0 10px}
+.scroll{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:14px}
+table{border-collapse:collapse;width:100%;font-size:14.5px}
+th,td{text-align:left;padding:11px 14px;border-bottom:1px solid var(--line);white-space:nowrap}
+tr:last-child td{border-bottom:0}
+th{font-size:12.5px;color:var(--mute);font-weight:500}
+td.n{font:600 15px "Inter Tight",sans-serif;font-variant-numeric:tabular-nums}
+details{margin-top:14px;font-size:13.5px;color:var(--mute)}
+details code{overflow-wrap:anywhere;color:#334155}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.5}}
+.hot{animation:pulse 1.2s ease-in-out infinite}
+.av{padding:6px 20px 20px}
+.avhead{display:flex;flex-wrap:wrap;gap:14px 28px;align-items:flex-end;justify-content:space-between;margin-bottom:16px}
+.avhead h2{margin:0;font:700 26px/1.2 "Inter Tight","Noto Sans KR",sans-serif;letter-spacing:-.01em}
+.avhead p{margin:4px 0 0;color:var(--mute);font-size:14.5px;max-width:560px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(110px,1fr));gap:8px}
+.stat{border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+.stat b{display:block;font:700 22px/1.15 "Inter Tight","Noto Sans KR",sans-serif;white-space:nowrap}
+.stat span{font-size:12.5px;color:var(--mute)}
+.pipe{display:flex;align-items:stretch;gap:0;margin-bottom:16px;overflow-x:auto;padding:4px 2px}
+.pipe .st{flex:1 1 0;min-width:120px;border:1.5px solid var(--line2);border-radius:12px;padding:10px 12px;background:#fff;transition:background .4s,border-color .4s,box-shadow .4s}
+.pipe .st b{display:block;font-size:14.5px}
+.pipe .st small{display:block;font-size:12.5px;color:var(--mute);min-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pipe .st.done{border-color:color-mix(in srgb,var(--ac) 45%,#fff);background:color-mix(in srgb,var(--ac) 6%,#fff)}
+.pipe .st.on{border-color:var(--ac);background:color-mix(in srgb,var(--ac) 14%,#fff);box-shadow:0 0 0 4px color-mix(in srgb,var(--ac) 14%,transparent)}
+.pipe .st.on b{color:var(--ac)}
+.pipe .ar{flex:none;width:26px;display:grid;place-items:center;color:var(--line2)}
+.avgrid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:14px}
+.card2{border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.card2 h4{margin:0 0 8px;font-size:15px}
+.chart{position:relative;height:clamp(300px,42vh,440px)}
+.chart svg{position:absolute;inset:0;width:100%;height:100%}
+.chart svg text{font-size:12px;fill:#6b7a8b}
+.mk{transition:opacity .4s}
+.note{margin:8px 0 0;font-size:13.5px;color:var(--mute)}
+.keys{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12.5px;color:var(--mute);margin-bottom:6px}
+.keys i{display:inline-block;width:16px;height:3px;border-radius:2px;vertical-align:middle;margin-right:5px}
+.alog{list-style:none;margin:0;padding:0;max-height:clamp(330px,46vh,480px);overflow:auto}
+.alog li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;padding:7px 4px;border-bottom:1px solid var(--line);font-size:13.5px;line-height:1.4}
+.alog li time{font:500 12.5px "Inter Tight",sans-serif;color:var(--mute);font-variant-numeric:tabular-nums}
+.alog li.ctx{color:var(--mute)}
+.alog li.new{animation:slide .5s ease}
+.rows{display:grid;gap:6px}
+.row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;align-items:start;border:1px solid var(--line);border-radius:10px;padding:9px 12px;transition:opacity .5s,background .5s,border-color .5s}
+.row.wait{opacity:.35}
+.row b{font-size:14px}
+.row small{display:block;font-size:12.5px;color:var(--mute)}
+.row .tag{font-size:12px;font-weight:700;padding:2px 9px;border-radius:99px;white-space:nowrap;background:#f1f5f9;color:#5b6b7c}
+.row.pass .tag{background:#e3f6ea;color:#16793f}
+.row.no .tag{background:#fdecec;color:#b42318}
+.row.no2 .tag{background:#fff1dc;color:#a35a00}
+.row.no b{text-decoration:line-through;text-decoration-color:#d0d5dc;color:#5b6b7c}
+.row.pick{border-color:#0f1720;background:#f8fafc}
+.row.pick .tag{background:#0f1720;color:#fff}
+.bar2{height:6px;border-radius:3px;background:#e6ebf0;margin-top:6px;overflow:hidden}
+.bar2 i{display:block;height:100%;background:#0f1720;width:0;transition:width .9s ease}
+.cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.case{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 10px;padding:6px 0;border-top:1px dashed var(--line);font-size:13.5px}
+.case:first-of-type{border-top:0}
+.case em{font-style:normal;font-weight:700}
+@media(max-width:1000px){.avgrid,.cols{grid-template-columns:minmax(0,1fr)}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:640px){.tabs{grid-template-columns:minmax(0,1fr)}.tab i{position:static;display:inline-block;margin-top:6px}.fig{height:520px}.clock{font-size:22px}.steps{display:none}.lbl{font-size:12px;max-width:160px;padding:4px 7px}.ctl{flex-wrap:wrap}.track{flex-basis:100%;order:-1}}
+@media(prefers-reduced-motion:reduce){.feed li.new,.cap.swap,.hot{animation:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>장애 3건, 다섯 에이전트가 주고받으며 원인을 모두 맞혔다</h1>
+<p class="sub">12/03 밤 최종 통합 테스트(integ-1203c) 실제 기록을 그대로 다시 흘려 봅니다. 빛나는 점 하나가 에이전트 사이를 오간 메시지 하나이고, 메시지 없는 긴 구간은 빨리 감습니다.</p>
+<nav class="views" id="views" aria-label="보기"></nav>
+<div class="tabs" id="tabs"></div>
+<div class="stagewrap">
+  <div class="stage">
+    <div class="top">
+      <div><div class="clock" id="clock">--:--:--</div><div class="since" id="since">&nbsp;</div><span class="skip" id="skip"></span></div>
+      <div class="steps" id="steps"></div>
+    </div>
+    <div class="fig" id="fig">
+      <svg id="svg" aria-label="에이전트 상황판"></svg>
+    </div>
+    <div class="av" id="av" hidden></div>
+    <div class="cap" id="cap"></div>
+    <div class="ctl">
+      <button class="go" id="play" type="button" aria-label="재생"></button>
+      <div class="track"><div class="rail"><b id="fill"></b></div><div class="ticks" id="ticks"></div><div class="knob" id="knob"></div><input id="seek" type="range" min="0" max="1000" value="0" aria-label="재생 위치"></div>
+      <select id="speed" aria-label="재생 속도"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+    </div>
+    <div class="legend" id="legend">
+      <span><svg width="28" height="8"><line x1="0" y1="4" x2="28" y2="4" stroke="#1f6feb" stroke-width="3"/></svg>카드 · 응답 (보낸 쪽 색)</span>
+      <span><svg width="28" height="8"><line x1="0" y1="4" x2="28" y2="4" stroke="#7b8a9a" stroke-width="3" stroke-dasharray="5 4"/></svg>요청</span>
+      <span><svg width="28" height="8"><line x1="0" y1="4" x2="28" y2="4" stroke="#e5261b" stroke-width="3"/></svg>장애 주입 · 조치</span>
+      <span><svg width="28" height="8"><line x1="0" y1="4" x2="28" y2="4" stroke="#b8c4d1" stroke-width="2" stroke-dasharray="2 4"/></svg>평소 관측</span>
+    </div>
+  </div>
+  <div class="feedbox" id="feedbox"><h3>흐름 기록 · 누르면 그 순간으로</h3><ol class="feed" id="feed"></ol></div>
+</div>
+<h3 class="sec">세 장애 한눈에</h3>
+<div class="scroll"><table><thead><tr><th>장애</th><th>주입한 장애</th><th>주입 → 장애 열림</th><th>RCA 원인 · 신뢰도</th><th>조치</th><th>결과</th></tr></thead><tbody id="sum"></tbody></table></div>
+<details><summary>기록 출처와 그리는 방식</summary><p>장애 주입 <code>integ-1203c.log</code> · RCA 처리 <code>rca/rca.log</code>, <code>rca/INC-*.json</code> · Metric 카드 <code>agents/metric-run-1203c.log</code> · Trace 카드·구간 <code>trace/events.jsonl</code> · Knowledge 검색 <code>knowledge/knowledge-requests.log</code>. 시계는 실제 한국 시각이고, 메시지 사이 실제 간격이 길수록 재생 간격도 길어지되 최대 4초로 줄였습니다. 증거 요청은 Trace 가 get_evidence 를 받은 시각에 맞췄고, 3초 안에 같은 내용이 다시 오면 한 번만 그렸습니다.</p></details>
+</div>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+{
+const INC = JSON.parse(document.getElementById('data').textContent);
+const NODE = {
+  inj:{n:'장애 주입',r:'Chaos Mesh',c:'#e5261b',ic:'M11 2 4 12h5l-1 8 7-10h-5z'},
+  tt:{n:'train-ticket',r:'쿠버네티스 서비스',c:'#64748b',ic:'M10 2 3 6v8l7 4 7-4V6zM3 6l7 4 7-4M10 10v8'},
+  metric:{n:'Metric',r:'지표 · 예측 · 검증',c:'#1f6feb',ic:'M2 17h16M3 13l4-5 4 3 6-8'},
+  log:{n:'Log',r:'로그 템플릿',c:'#16a34a',ic:'M3 4h14M3 8h10M3 12h14M3 16h8'},
+  trace:{n:'Trace',r:'호출 구간',c:'#7c4ddb',ic:'M3 3h5v5H3zM12 12h5v5h-5zM5.5 8v6.5H12M14.5 12V5.5H8'},
+  rca:{n:'RCA',r:'원인 판단 · 조치',c:'#0f1720',ic:'M10 3a7 7 0 1 0 .01 0M10 7a3 3 0 1 0 .01 0M10 0v4M10 16v4M0 10h4M16 10h4'},
+  kn:{n:'Knowledge',r:'과거 사례',c:'#e07a0b',ic:'M4 2h9l3 3v13H4zM7 8h6M7 11h6M7 14h4'},
+  op:{n:'운영자',r:'사람 확인',c:'#b7860b',ic:'M10 3a3.5 3.5 0 1 0 .01 0M3 18c1-4 4-6 7-6s6 2 7 6'}
+};
+const STEPS = ['주입','감지','원인','조치','검증','기록'];
+const KIND = {card:'카드',req:'요청',resp:'응답',act:'조치',inject:'장애 주입',think:'판단',done:'완료'};
+const FLY = .95, SHOW = 2.6, LEAD = 1.2;
+const $ = id => document.getElementById(id), NS = 'http://www.w3.org/2000/svg';
+const svg = $('svg'), fig = $('fig');
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const hms = t => new Date(t + 9*3600e3).toISOString().slice(11,19);
+const dur = ms => { const s = Math.round(Math.abs(ms)/1000); return s < 60 ? s+'초' : s < 3600 ? Math.floor(s/60)+'분 '+(s%60)+'초' : Math.floor(s/3600)+'시간 '+Math.floor(s%3600/60)+'분'; };
+const col = e => e.k === 'act' || e.k === 'inject' ? '#e5261b' : NODE[e.f].c;
+const ease = x => x < .5 ? 4*x*x*x : 1 - (-2*x+2)**3/2;
+const el = (tag, at, par) => { const n = document.createElementNS(NS, tag); for (const k in at) n.setAttribute(k, at[k]); if (par) par.append(n); return n; };
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// 재생 시간표: 실제 간격을 줄여 이어 붙임 (짧으면 0.8초, 길어도 4초)
+INC.forEach(I => {
+  let p = LEAD;
+  I.ev.forEach((e,i) => { if (i){ const g = (e.t - I.ev[i-1].t)/1000; p += g <= 1.5 ? .8 : Math.min(4, .8 + .5*Math.log2(g)); } e.p = p; });
+  I.total = p + 3.5;
+});
+
+let view = 'all', inc = 0, T = 0, playing = false, speed = 1, W = 0, H = 0, P = {}, E = {}, N = {}, lastIdx = -2, labels = [], dash = 0;
+
+function layout(){
+  W = fig.clientWidth; H = fig.clientHeight;
+  const nar = W < 640, bw = nar ? Math.max(72, W*.21) : Math.min(250, W*.175), m = bw/2 + (nar ? 8 : 36);
+  const x = i => m + i*(W-2*m)/3, top = nar ? 16 : 30, h = H - top - 30, y = f => top + h*f;
+  const bh = nar ? 46 : 104;
+  P = { nar, bw,
+    inj:{x:x(0),y:y(.08),h:bh}, tt:{x:x(0),y:y(.54),h:nar?92:168},
+    metric:{x:x(1),y:y(.08),h:bh}, log:{x:x(1),y:y(.47),h:bh}, trace:{x:x(1),y:y(.86),h:bh},
+    rca:{x:x(2),y:y(.47),h:nar?86:196,w:bw*(nar?1:1.2)}, kn:{x:x(3),y:y(.16),h:bh}, op:{x:x(3),y:y(.8),h:bh} };
+}
+function edgePt(a, tx, ty){
+  const dx = tx-a.x, dy = ty-a.y, k = Math.min((a.w||P.bw)/2/Math.abs(dx||1e-9), a.h/2/Math.abs(dy||1e-9));
+  return [a.x+dx*k, a.y+dy*k];
+}
+function pathD(f, t){
+  const A = P[f], B = P[t], o = f < t ? 6 : -6;
+  if ([f,t].sort().join() === 'rca,tt'){ // 아래로 크게 돌아 클러스터로
+    const yb = H - 4, a = [A.x+o*2, A.y+A.h/2], b = [B.x+o*2, B.y+B.h/2];
+    return `M${a} C${a[0]},${yb} ${b[0]},${yb} ${b}`;
+  }
+  if (f === 'kn' && ['metric','log','trace'].includes(t)){ // 위로 넘어 오른쪽 옆구리로
+    const xr = B.x + P.bw/2 + 30, ty = B.y + 20, yt = P.nar ? 8 : 12;
+    return `M${A.x-24},${A.y-A.h/2} C${A.x-24},${yt} ${xr},${yt} ${xr},${yt+50} L${xr},${ty} L${B.x+P.bw/2},${ty}`;
+  }
+  const a = edgePt(A, B.x, B.y), b = edgePt(B, A.x, A.y);
+  const dx = b[0]-a[0], dy = b[1]-a[1], L = Math.hypot(dx,dy)||1, nx = -dy/L*o, ny = dx/L*o;
+  return `M${a[0]+nx},${a[1]+ny} L${b[0]+nx},${b[1]+ny}`;
+}
+
+function build(){
+  layout(); svg.innerHTML = ''; E = {}; N = {};
+  const defs = el('defs', {}, svg);
+  const pat = el('pattern', {id:'grid', width:28, height:28, patternUnits:'userSpaceOnUse'}, defs);
+  el('path', {d:'M28 0H0V28', fill:'none', stroke:'#f0f3f6', 'stroke-width':1}, pat);
+  el('rect', {width:'100%', height:'100%', fill:'url(#grid)'}, svg);
+  for (const c of new Set([...Object.values(NODE).map(n => n.c)]))
+    el('path', {d:'M0,0L10,5L0,10z', fill:c}, el('marker', {id:'m'+c.slice(1), viewBox:'0 0 10 10', refX:8, refY:5, markerWidth:5.5, markerHeight:5.5, orient:'auto-start-reverse'}, defs));
+  const gE = el('g', {}, svg), gN = el('g', {}, svg);
+  ['metric','log','trace'].forEach(t => {
+    const a = edgePt(P.tt, P[t].x, P[t].y), b = edgePt(P[t], P.tt.x, P.tt.y);
+    el('path', {d:`M${a}L${b}`, stroke:'#bcc7d3', 'stroke-width':1.6, 'stroke-dasharray':'2 7', fill:'none', class:'obs'}, gE);
+  });
+  if (!P.nar){
+    const a = edgePt(P.tt, P.log.x, P.log.y);
+    el('text', {x:(a[0]+P.log.x-P.bw/2)/2, y:P.log.y+22, 'font-size':13, fill:'#8a97a6', 'text-anchor':'middle'}, gE).textContent = '평소 관측';
+  }
+  const pairs = new Set();
+  INC[inc].ev.forEach(e => e.to.forEach(t => pairs.add(e.f+'>'+t)));
+  pairs.forEach(k => {
+    const [f,t] = k.split('>'), d = pathD(f,t);
+    const base = el('path', {d, stroke:'#e6ebf0', 'stroke-width':1.6, fill:'none'}, gE);
+    const glow = el('path', {d, stroke:'#fff', 'stroke-width':2.4, fill:'none', opacity:0}, gE);
+    const comet = el('path', {d, stroke:'#fff', 'stroke-width':5.5, fill:'none', 'stroke-linecap':'round', opacity:0}, gE);
+    const halo = el('circle', {r:15, fill:'#fff', opacity:0}, gE);
+    const head = el('circle', {r:7, fill:'#fff', stroke:'#ffffff', 'stroke-width':2.5, opacity:0}, gE);
+    E[k] = {base, glow, comet, head, halo, L: base.getTotalLength()};
+  });
+  for (const k in NODE){
+    const b = P[k], n = NODE[k], bw = b.w || P.bw, x = b.x-bw/2, y = b.y-b.h/2, g = el('g', {}, gN);
+    const ring = el('rect', {x:x-7, y:y-7, width:bw+14, height:b.h+14, rx:20, fill:'none', stroke:n.c, 'stroke-width':2, opacity:0}, g);
+    const pulse = el('rect', {x, y, width:bw, height:b.h, rx:14, fill:'none', stroke:n.c, 'stroke-width':2, opacity:0}, g);
+    el('rect', {x, y:y+4, width:bw, height:b.h, rx:14, fill:'rgba(15,23,32,.06)'}, g);
+    el('rect', {x, y, width:bw, height:b.h, rx:14, fill:'#ffffff', stroke:'#d5dde6', 'stroke-width':1.3}, g);
+    const box = el('rect', {x, y, width:bw, height:b.h, rx:14, fill:n.c, 'fill-opacity':k==='rca'?.04:.08, stroke:n.c, 'stroke-width':2, 'stroke-opacity':.3}, g);
+    const ic = el('g', {transform:`translate(${x+(P.nar?10:16)},${y+(P.nar?12:16)}) scale(${P.nar?.8:1.1})`}, g);
+    el('path', {d:n.ic, fill:'none', stroke:n.c, 'stroke-width':1.8, 'stroke-linecap':'round', 'stroke-linejoin':'round'}, ic);
+    el('text', {x:x+(P.nar?32:46), y:y+(P.nar?26:35), 'font-size':P.nar?12.5:19, 'font-weight':700, fill:'#0f1720'}, g).textContent = P.nar ? ({tt:'서비스', kn:'지식', inj:'주입'}[k] || n.n) : n.n;
+    const lines = [];
+    if (!P.nar){
+      el('text', {x:x+18, y:y+58, 'font-size':13, fill:'#7a8899'}, g).textContent = n.r;
+      const nl = k === 'rca' ? 4 : 1;
+      for (let j=0;j<nl;j++) lines.push(el('text', {x:x+18, y:y+(k==='rca'?90:84)+j*23, 'font-size':k==='rca'?15:14, fill:k==='rca'&&j===1?'#0f1720':'#334155', 'font-weight':k==='rca'&&j===1?700:400}, g));
+    }
+    const chips = {};
+    if (k === 'tt') ['order','auth','route'].forEach((s,j) => {
+      const cw = (P.bw-(P.nar?28:36))/3, cx = x+(P.nar?10:14)+j*(cw+4), cy = y+b.h-(P.nar?30:44);
+      const r = el('rect', {x:cx, y:cy, width:cw, height:P.nar?22:30, rx:8, fill:'#f3f6f9', stroke:'#d5dde6'}, g);
+      const t = el('text', {x:cx+cw/2, y:cy+(P.nar?15:20), 'font-size':P.nar?10:13.5, 'text-anchor':'middle', fill:'#5b6b7c'}, g); t.textContent = s;
+      chips[s] = {r, t};
+    });
+    let conf = null;
+    if (k === 'rca' && !P.nar){
+      el('rect', {x:x+18, y:y+b.h-20, width:bw-36, height:5, rx:2.5, fill:'#e6ebf0'}, g);
+      conf = el('rect', {x:x+18, y:y+b.h-20, width:0, height:5, rx:2.5, fill:'#0f1720'}, g);
+    }
+    N[k] = {ring, pulse, box, lines, chips, conf, x, y, w:bw, cw:0};
+  }
+  lastIdx = -2;
+}
+
+function clip(s, px){
+  let a = 0, i = 0;
+  for (const ch of s){ a += ch.charCodeAt(0) > 0x2e80 ? 15 : 8.4; if (a > px) return s.slice(0, Math.max(1, i-1)) + '…'; i += ch.length; }
+  return s;
+}
+
+function stateAt(idx){
+  const st = {}, on = {}, steps = new Set(), r = {};
+  INC[inc].ev.slice(0, idx+1).forEach(e => {
+    if (e.k === 'inject'){ on[e.svc] = e.on; st.inj = e.s; steps.add('주입'); }
+    if (e.stage) steps.add(e.stage);
+    if (e.k === 'card') st[e.f] = e.s.split(' · ')[0] + ' 보냄';
+    if (e.k === 'req') e.to.forEach(t => st[t] = e.s.split(' (')[0] + ' 받음');
+    if (e.k === 'resp') st[e.f] = e.s;
+    if (e.k === 'act'){ if (e.to[0] === 'tt') st.tt = 'A3 적용 · 롤아웃 중'; else st.op = '확인 요청 받음'; }
+    if (e.k === 'resp' && e.f === 'tt') st.tt = '새 파드로 교체 끝';
+    const o = e.d.match(/새 장애 (INC-\d+) 열림 \((L\d)\)/); if (o) r.inc = o[1] + ' · ' + o[2] + ' 열림';
+    if (e.s.startsWith('원인 판단')){ r.cause = e.s.split(' · ')[1]; r.conf = parseFloat(r.cause.split(' ').pop()); }
+    if (e.s.startsWith('EV-13')) r.ev = e.s.split(' · ')[1];
+    if (e.s.startsWith('안전 게이트')) r.act = '게이트 통과 → 자동 실행';
+    if (e.k === 'act') r.act = e.to[0] === 'tt' ? '조치 A3 실행 · 롤아웃' : '사람 확인 요청';
+    if (e.s.startsWith('조치 효과')) r.act = '조치 효과 검증 중';
+    if (e.k === 'done') r.act = e.s.includes('해결') ? '해결 (검증 +1)' : '장애 닫음';
+    if (e.s.startsWith('사례 KN')) r.act = '해결 · ' + e.s.replace('사례 ', '');
+  });
+  return {st, on, steps, r};
+}
+
+function frame(){
+  const I = INC[inc], ev = I.ev;
+  let idx = -1; while (idx+1 < ev.length && ev[idx+1].p <= T) idx++;
+  if (idx !== lastIdx){
+    const {st, on, steps, r} = stateAt(idx), cur = ev[idx];
+    for (const k in N){
+      const n = N[k];
+      if (n.lines.length){
+        const txt = k === 'rca' ? (r.inc ? [r.inc, r.cause ? '원인 · ' + r.cause : '원인 찾는 중…', r.ev || '', r.act || ''] : ['대기 중']) : [st[k] || '대기 중'];
+        n.lines.forEach((t,j) => { const v = clip(txt[j] || '', n.w-36); if (t.textContent !== v){ t.textContent = v; if (!still && lastIdx > -2) t.animate([{opacity:0},{opacity:1}], 600); } });
+      }
+      for (const s in n.chips){
+        const bad = !!on[s], c = n.chips[s];
+        c.r.setAttribute('fill', bad ? '#e5261b' : '#f3f6f9'); c.r.setAttribute('stroke', bad ? '#e5261b' : '#d5dde6');
+        c.t.setAttribute('fill', bad ? '#fff' : '#5b6b7c'); c.r.classList.toggle('hot', bad);
+      }
+      if (n.conf) n.cw = (n.w-36) * (r.conf || 0);
+    }
+    const now = cur ? STEPS.indexOf(cur.stage || (cur.k === 'inject' && cur.on ? '주입' : '')) : -1;
+    $('steps').innerHTML = STEPS.map((s,i) => `<i class="${steps.has(s) ? 'on' : ''} ${now === i ? 'now' : ''}">${s}</i>`).join('');
+    caption(cur);
+    feed(idx, idx === lastIdx + 1 && lastIdx >= -1);
+    lastIdx = idx;
+  }
+  if (view === 'all'){
+  // 신뢰도 막대는 부드럽게 따라감
+  const cf = N.rca.conf; if (cf){ const w = +cf.getAttribute('width'); cf.setAttribute('width', w + (N.rca.cw - w) * .12); }
+  // 연결선 · 날아가는 점 · 노드 빛
+  const heat = {}, nheat = {}, act = [];
+  for (let i = idx; i >= 0 && T - ev[i].p < 6; i--) act.push(ev[i]);
+  for (const k in E){ heat[k] = 0; const x = E[k]; x.comet.setAttribute('opacity', 0); x.head.setAttribute('opacity', 0); x.halo.setAttribute('opacity', 0); }
+  act.forEach(e => {
+    const dt = T - e.p, c = col(e);
+    nheat[e.f] = Math.max(nheat[e.f] || 0, 1 - dt/2.6);
+    e.to.forEach(t => {
+      const k = e.f+'>'+t, x = E[k]; if (!x) return;
+      const fly = dt / FLY;
+      if (fly >= .85) nheat[t] = Math.max(nheat[t] || 0, 1 - (dt - FLY*.85)/2.6);
+      const h = fly < 1 ? 1 : Math.max(0, 1 - (dt - FLY)/2.2);
+      if (h > heat[k]){ heat[k] = h; x.glow.setAttribute('stroke', c); x.glow.setAttribute('stroke-dasharray', e.k === 'req' ? '7 6' : 'none'); x.glow.setAttribute('marker-end', `url(#m${c.slice(1)})`); }
+      if (fly < 1){
+        const q = still ? 1 : ease(fly), L = x.L, pt = x.base.getPointAtLength(L*q), seg = Math.min(80, L*.4);
+        x.comet.setAttribute('stroke', c); x.comet.setAttribute('opacity', .85);
+        x.comet.setAttribute('stroke-dasharray', `${seg} ${L+seg}`); x.comet.setAttribute('stroke-dashoffset', seg - L*q);
+        x.head.setAttribute('fill', c); x.head.setAttribute('opacity', 1); x.head.setAttribute('cx', pt.x); x.head.setAttribute('cy', pt.y);
+        x.halo.setAttribute('fill', c); x.halo.setAttribute('opacity', .2); x.halo.setAttribute('cx', pt.x); x.halo.setAttribute('cy', pt.y);
+      }
+    });
+  });
+  for (const k in E){ const h = heat[k]; E[k].glow.setAttribute('opacity', h*.95); }
+  for (const k in N){ const h = Math.max(0, nheat[k] || 0), n = N[k]; n.box.setAttribute('stroke-opacity', .3 + h*.7); n.box.setAttribute('fill-opacity', k === 'rca' ? .04 + h*.03 : .08 + h*.08); n.ring.setAttribute('opacity', h*.3); }
+  const th = act.find(e => !e.to.length && T - e.p < 1.3), pn = N.rca.pulse;
+  if (th){ const k = (T - th.p)/1.3, g = 16*ease(k); pn.setAttribute('x', N.rca.x-g); pn.setAttribute('y', N.rca.y-g); pn.setAttribute('width', N.rca.w+2*g); pn.setAttribute('height', P.rca.h+2*g); pn.setAttribute('rx', 12+g); pn.setAttribute('opacity', (1-k)*.8); }
+  else pn.setAttribute('opacity', 0);
+  // 떠 있는 설명 (최대 3개, 겹치면 위로 쌓음)
+  const live = act.filter(e => T - e.p < SHOW).slice(0, 3);
+  while (labels.length < 3){ const d = document.createElement('div'); d.className = 'lbl'; d.append(document.createElement('span')); fig.append(d); labels.push(d); }
+  const used = [];
+  labels.forEach((d,i) => {
+    const e = live[i]; if (!e){ d.style.opacity = 0; return; }
+    const dt = T - e.p, op = Math.max(0, Math.min(1, dt/.25, (SHOW - dt)/.6));
+    let x, y;
+    if (!e.to.length){ x = P.rca.x; y = P.rca.y - P.rca.h/2 - 26; }
+    else {
+      const ed = E[e.f+'>'+e.to[0]], pair = [e.f, e.to[0]].sort().join();
+      const rt = pair === 'rca,tt' ? (e.f === 'tt' ? .82 : .18) : e.f === 'kn' && e.to.length > 1 ? .25 : e.to.length > 1 ? .35 : .5;
+      const pt = ed.base.getPointAtLength(ed.L*rt); x = pt.x; y = pt.y;
+    }
+    const half = (P.nar ? 160 : 280)/2 + 6;
+    x = Math.max(half, Math.min(W - half, x));
+    for (const u of used) if (Math.abs(u[0]-x) < half*2 && Math.abs(u[1]-y) < 44) y = u[1] - 46;
+    y = Math.max(P.nar ? 24 : 30, Math.min(H - 26, y));
+    used.push([x,y]);
+    d.style.color = col(e); if (d.firstChild.textContent !== e.s) d.firstChild.textContent = e.s;
+    d.style.opacity = op; d.style.transform = `translate(${x}px,${y - (1 - Math.min(1, dt/.35))*8}px) translate(-50%,-50%)`;
+  });
+  }
+  // 시계: 이벤트 사이를 이어서 흘림
+  const a = ev[Math.max(0, idx)], b = ev[idx+1];
+  let rt = idx < 0 ? ev[0].t - (ev[0].p - T)*1000 : b ? a.t + (b.t - a.t) * Math.min(1, (T - a.p)/(b.p - a.p)) : a.t + (T - a.p)*1000;
+  $('clock').textContent = hms(rt);
+  const inj = ev.find(e => e.k === 'inject' && e.on);
+  $('since').textContent = inj ? (rt >= inj.t ? '장애 주입 후 +' + dur(rt - inj.t) : '장애 주입 전') : ' ';
+  const gap = b && idx >= 0 ? b.t - a.t : 0, sk = $('skip');
+  sk.classList.toggle('on', gap > 60000 && T - a.p > .6 && b.p - T > .3);
+  if (gap > 60000) sk.textContent = '빨리 감는 중 · 실제 ' + dur(gap);
+  const f = Math.min(1, T / I.total);
+  $('fill').style.width = f*100 + '%'; $('knob').style.left = f*100 + '%';
+  if (document.activeElement !== $('seek')) $('seek').value = Math.round(f*1000);
+  if (view !== 'all') agentFrame(rt);
+}
+
+function caption(e){
+  const c = $('cap'), I = INC[inc];
+  const chip = k => `<span class="chip" style="background:${NODE[k].c}">${esc(NODE[k].n)}</span>`;
+  if (!e) c.innerHTML = `<div class="who">${esc(I.id)} · 시작 전</div><h2></h2><p>재생하면 장애 주입부터 에이전트들이 메시지를 주고받는 과정이 이어서 흐릅니다.</p>`;
+  else c.innerHTML = `<div class="who">${chip(e.f)}${e.to.length ? ' → ' + e.to.map(chip).join(' ') : ''}<span>· ${KIND[e.k]} · ${hms(e.t)}</span></div><h2></h2><p></p>`;
+  c.querySelector('h2').textContent = e ? e.s : `${I.svc} 서비스에 ${I.fault} 장애를 넣습니다`;
+  if (e) c.querySelector('p').textContent = e.d;
+  if (!still){ c.classList.remove('swap'); void c.offsetWidth; c.classList.add('swap'); }
+}
+function feed(idx, fresh){
+  const ev = INC[inc].ev;
+  $('feed').innerHTML = ev.slice(0, idx+1).map((e,i) => [e,i]).reverse().map(([e,i]) =>
+    `<li tabindex="0" data-i="${i}" class="${i === idx ? 'cur' : ''} ${fresh && i === idx ? 'new' : ''}"><time>${hms(e.t)}</time><span><em style="color:${col(e)}">${esc(NODE[e.f].n)}</em>${e.to.length ? ' → ' + e.to.map(t => esc(NODE[t].n)).join(' · ') : ''}<br>${esc(e.s)}</span></li>`).join('')
+    || '<li style="cursor:default;color:var(--mute)">아직 오간 메시지가 없습니다.</li>';
+  $('feed').scrollTop = 0;
+}
+function setPlay(v){
+  playing = v;
+  $('play').innerHTML = v ? '<svg width="16" height="16"><rect x="3" y="2" width="3.6" height="12" rx="1" fill="#fff"/><rect x="9.4" y="2" width="3.6" height="12" rx="1" fill="#fff"/></svg>' : '<svg width="16" height="16"><path d="M4.5 2l10 6-10 6z" fill="#fff"/></svg>';
+  $('play').setAttribute('aria-label', v ? '일시정지' : '재생');
+}
+function pick(i, auto){
+  inc = i; T = 0; $('tabs').querySelectorAll('.tab').forEach((b,j) => b.setAttribute('aria-pressed', j === i));
+  build(); const I = INC[i];
+  $('ticks').innerHTML = I.ev.map(e => `<i style="left:${e.p/I.total*100}%;background:${col(e)}"></i>`).join('');
+  setPlay(auto); if (view !== 'all') buildAgent(); frame();
+}
+function seekTo(t){ T = Math.max(0, Math.min(INC[inc].total, t)); frame(); }
+const evIdx = () => { const ev = INC[inc].ev; let i = -1; while (i+1 < ev.length && ev[i+1].p <= T) i++; return i; };
+
+$('tabs').innerHTML = INC.map(I => `<button class="tab" type="button"><b>${esc(I.svc)} · ${esc(I.fault)}</b><span>${esc(I.id)}</span><i class="badge ${I.status === 'resolved' ? 'ok' : 'hm'}">${I.status === 'resolved' ? '자동 조치로 해결' : '원인 찾고 사람에게'}</i></button>`).join('');
+$('tabs').querySelectorAll('.tab').forEach((b,i) => b.addEventListener('click', () => pick(i, !still)));
+$('play').addEventListener('click', () => { if (!playing && T >= INC[inc].total) seekTo(0); setPlay(!playing); });
+$('speed').addEventListener('change', e => speed = +e.target.value);
+$('seek').addEventListener('input', e => seekTo(e.target.value/1000 * INC[inc].total));
+const jump = li => { if (li) seekTo(INC[inc].ev[+li.dataset.i].p + .01); };
+$('feed').addEventListener('click', e => jump(e.target.closest('li[data-i]')));
+$('feed').addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' '){ e.preventDefault(); jump(e.target.closest('li[data-i]')); } });
+document.addEventListener('keydown', e => {
+  if (e.target.closest('select,input,li,button')) return;
+  const ev = INC[inc].ev, i = evIdx();
+  if (e.key === ' '){ e.preventDefault(); $('play').click(); }
+  else if (e.key === 'ArrowRight' && ev[i+1]) seekTo(ev[i+1].p + .01);
+  else if (e.key === 'ArrowLeft') seekTo(i > 0 ? ev[i-1].p + .01 : 0);
+});
+$('sum').innerHTML = INC.map(I => {
+  const inj = I.ev.find(x => x.k === 'inject' && x.on), open = I.ev.find(x => x.stage === '감지'), act = I.ev.find(x => x.k === 'act');
+  return `<tr><td>${esc(I.id)}</td><td>${esc(I.svc)} ${esc(I.fault)}</td><td class="n">${inj && open ? dur(open.t - inj.t) : '-'}</td><td>${esc(I.cause)} ${I.conf}</td><td>${act && act.to[0] === 'tt' ? 'A3 메모리 한도 올림 (자동)' : '사람 확인 요청 (추천만)'}</td><td><span class="badge ${I.status === 'resolved' ? 'ok' : 'hm'}">${I.status === 'resolved' ? '해결' : '원인 찾음 · 사람에게'}</span></td></tr>`;
+}).join('');
+
+// ───────── 에이전트별 보기 ─────────
+const VIEWS = [['all','전체 협력','#0f1720'],['metric','Metric','#1f6feb'],['log','Log','#16a34a'],['trace','Trace','#7c4ddb'],['rca','RCA','#0f1720'],['knowledge','Knowledge','#e07a0b']];
+const AGK = {metric:'metric', log:'log', trace:'trace', rca:'rca', knowledge:'kn'};
+const GATE = {level:'단계 허용', impact:'영향 범위', dry_run:'dry-run', repeat:'반복 제한', policy:'정책'};
+const PIPE = {
+  metric:['Prometheus 수집','PatchTST 15분 예측','판정','카드 보냄','조치 검증'],
+  log:['Loki 수집','Drain3 템플릿','10분 ERROR 집계','판정','증거 응답'],
+  trace:['Tempo 구간 조회','호출 구간 p95','기준선 비교','카드 보냄','증거 응답'],
+  rca:['카드 수신','증거 · 사례 수집','원인 판단','안전 게이트','조치 · 추천','검증 · 기록'],
+  kn:['검색 요청','하이브리드 검색','사례 회신','결과 저장','정리 자료 수집']
+};
+const ROLE = {
+  metric:'1분마다 최근 60분 지표로 다음 15분을 예측합니다. 확률이 0.3을 넘으면 카드를 보내고(0.7 미만은 2분 연속일 때만), 장애가 지나가 회복 중이면 보내지 않습니다. 조치 뒤에는 효과를 검증합니다.',
+  log:'1분마다 새 로그를 템플릿으로 묶고, 10분 동안 ERROR·FATAL 템플릿이 5회 이상이면서 평소의 3배일 때만 카드를 보냅니다.',
+  trace:'Tempo 에서 10초(auth 는 60초) 구간마다 호출 구간별 p95 를 재고, 기준선의 2.5배를 2구간 연속 넘으면 카드를 보냅니다.',
+  rca:'카드를 받으면 세 에이전트에 증거를 묻고 Knowledge 에서 비슷한 사례를 찾은 뒤, 원인 후보 9개를 필수·반증 증거로 거르고 고른 원인의 조치를 안전 게이트 5단계에 통과시킵니다.',
+  kn:'RCA 가 증상 문장을 보내면 벡터 검색과 정형 검색을 섞어 비슷한 과거 사례 3건을 돌려주고, 장애가 해결되면 결과를 새 사례로 저장합니다.'
+};
+let AG = null;
+const nice = v => { const p = 10**Math.floor(Math.log10(v)), f = v/p; return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p; };
+function r2p(t){
+  const ev = INC[inc].ev;
+  if (t <= ev[0].t) return ev[0].p - (ev[0].t - t)/1000;
+  for (let i = 1; i < ev.length; i++) if (t <= ev[i].t) return ev[i-1].p + (ev[i].p - ev[i-1].p) * (t - ev[i-1].t) / Math.max(1, ev[i].t - ev[i-1].t);
+  return ev[ev.length-1].p + (t - ev[ev.length-1].t)/1000;
+}
+function setView(v, quiet){
+  if (!VIEWS.some(x => x[0] === v)) v = 'all';
+  view = v;
+  if (!quiet){ try { if (location.hash !== '#'+v) location.hash = v; } catch(e){} }
+  $('views').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === v));
+  const all = v === 'all';
+  fig.hidden = !all; $('cap').hidden = !all; $('legend').hidden = !all; $('feedbox').hidden = !all; $('av').hidden = all;
+  if (!all) buildAgent(); else if (fig.clientWidth) build();
+  lastIdx = -2; frame();
+}
+$('views').innerHTML = VIEWS.map(([k,n,c]) => `<button type="button" data-v="${k}"><i style="background:${c}"></i>${n}</button>`).join('');
+$('views').addEventListener('click', e => { const b = e.target.closest('button'); if (b) setView(b.dataset.v); });
+addEventListener('hashchange', () => { const v = location.hash.slice(1); if (v !== view) setView(v, true); });
+
+function buildAgent(){
+  const I = INC[inc], k = AGK[view], c = NODE[k].c, d = I.ag, ev = I.ev;
+  const inj = ev.find(e => e.k === 'inject' && e.on), rem = ev.find(e => e.k === 'inject' && !e.on);
+  const ctx = ev.filter(e => e.k === 'inject').map(e => ({t:e.t, step:-1, s:e.s, key:1, ctx:1}));
+  const involve = e => e.f === k || e.to.includes(k);
+  let ae = [], stats = [], board = '';
+  if (k === 'metric'){
+    const m = d.metric, cards = ev.filter(e => e.f === 'metric' && e.k === 'card');
+    m.mem.forEach(([t,v],i) => { const q = m.p99[i] ? m.p99[i][1] : 0, mx = Math.max(v,q);
+      ae.push({t:t-1500, step:0, s:'최근 60분 지표 읽음'}, {t, step:1, s:`메모리 ${v.toFixed(2)} · p99 ${q.toFixed(2)}`},
+              {t:t+400, step:2, s: m.quiet.includes(t) ? '회복 중 → 보내지 않음' : mx >= .3 ? `확률 ${mx.toFixed(2)} → 카드 후보` : '0.3 미만 → 보내지 않음'}); });
+    let run = false; m.p99.forEach(([t]) => { const qn = m.quiet.includes(t); if (qn && !run) ae.push({t:t+401, step:2, s:'장애가 지나가 회복 중 → 카드 안 보냄', key:1}); run = qn; });
+    cards.forEach(e => ae.push({t:e.t, step: e.s.startsWith('검증') ? 4 : 3, s:e.s, key:1}));
+    m.verify.filter(v => v[1] === '시작').forEach(v => ae.push({t:v[0], step:4, s:'조치 효과 검증 시작 (메모리 기울기 비교)', key:1}));
+    const first = cards.find(e => !e.s.startsWith('검증')), mx = Math.max(...m.mem.map(x => x[1]), ...m.p99.map(x => x[1]));
+    stats = [[cards.length+'장', '보낸 카드'], [first && inj ? '+'+dur(first.t - inj.t) : '-', '주입 → 첫 카드'], [mx.toFixed(2), '최고 예측 확률'], [cards.some(e => e.s.startsWith('검증')) ? '+1' : '없음', '조치 검증']];
+  }
+  if (k === 'log'){
+    d.log.forEach(([t,n,er]) => ae.push({t:t-1500, step:0, s:`새 줄 ${n}`}, {t:t-1000, step:1, s:'템플릿으로 묶음'}, {t:t-500, step:2, s:`ERROR·FATAL ${er}개`}, {t, step:3, s: er >= 5 ? '기준 넘음' : '기준 미달 → 카드 없음'}));
+    const asks = ev.filter(e => e.to.includes('log'));
+    asks.forEach(e => ae.push({t:e.t, step:4, s: e.f === 'kn' ? 'Knowledge 정리 자료 요청에 응답' : 'RCA 증거 요청에 응답 (최근 20분)', key:1}));
+    const avg = d.log.length ? Math.round(d.log.reduce((a,x) => a+x[1], 0)/d.log.length) : 0;
+    stats = [['0장', '보낸 카드'], [Math.max(0, ...d.log.map(x => x[2]))+'개', 'ERROR 템플릿 최고'], [avg.toLocaleString(), '분당 새 로그'], [asks.length+'번', '증거 응답']];
+  }
+  if (k === 'trace'){
+    const tr = d.trace, byT = {};
+    for (const cl in tr.edges) tr.edges[cl].forEach(([t,v,st,tn]) => { (byT[t] = byT[t] || []).push([cl,v,st,tn]); });
+    Object.keys(byT).map(Number).sort((a,b) => a-b).forEach(t => {
+      const xs = byT[t], bad = xs.filter(x => x[2] === 'l');
+      ae.push({t:t-1200, step:0, s:'구간 span 읽음'}, {t:t-600, step:1, s: xs.filter(x => x[1]).map(x => `${x[0]} ${Math.round(x[1])}ms`).join(' · ') || '표본 부족'},
+              {t, step:2, s: bad.length ? `${bad.map(x => x[0]).join('·')} 기준선 넘음` : '기준선 안'});
+      xs.forEach(x => { if (x[3] === 'latenc') ae.push({t:t+1, step:2, s:`${x[0]}→${I.svc} 지연 시작 · p95 ${Math.round(x[1])}ms (기준 ${Math.round(tr.base[x[0]] || 0)}ms)`, key:1});
+                        if (x[3] === 'latenc' && false) 0; });
+    });
+    for (const cl in tr.edges) tr.edges[cl].forEach(([t,v,st,tn]) => { if (tn === 'latenc' && st === 'w') ae.push({t:t+1, step:2, s:`${cl}→${I.svc} 기준선 안으로 회복`, key:1}); });
+    ev.filter(e => e.f === 'trace' && e.k === 'card').forEach(e => ae.push({t:e.t, step:3, s:e.s, key:1}));
+    const asks = ev.filter(e => e.to.includes('trace'));
+    asks.forEach(e => ae.push({t:e.t, step:4, s: e.f === 'kn' ? 'Knowledge 보고서용 요약 요청에 응답' : e.s.startsWith('호출자') ? 'RCA: 호출자의 다른 구간도 확인' : 'RCA 증거 요청에 응답', key:1}));
+    let peak = 0, pc = '';
+    for (const cl in tr.edges) tr.edges[cl].forEach(([t,v]) => { if (v && v/(tr.base[cl]||1) > peak){ peak = v/(tr.base[cl]||1); pc = `${Math.round(v)}ms`; } });
+    stats = [[ev.filter(e => e.f === 'trace' && e.k === 'card').length+'장', '보낸 카드'], [pc || '-', '최고 p95'], [peak ? '×'+peak.toFixed(1) : '-', '기준선 대비'], [asks.length+'번', '증거 응답']];
+  }
+  if (k === 'rca' || k === 'kn'){
+    const stepOf = k === 'rca'
+      ? e => e.f !== 'rca' && e.to.includes('rca') && e.k === 'card' && !e.s.startsWith('검증') ? 0 : e.to.some(t => ['metric','log','trace','kn'].includes(t)) && e.k === 'req' && !e.s.startsWith('결과') && !e.s.startsWith('조치 효과') && !e.s.startsWith('닫기') || e.f === 'kn' && e.s.startsWith('사례') && !e.s.includes('KN') ? 1 : e.s.startsWith('원인') || e.s.startsWith('EV-13') ? 2 : e.s.startsWith('안전') ? 3 : e.k === 'act' || e.f === 'tt' ? 4 : 5
+      : e => e.s.startsWith('비슷한') ? 0 : e.f === 'kn' && e.s.startsWith('사례') && !e.s.includes('KN') ? 2 : e.s.startsWith('결과 저장') || e.s.includes('KN-') ? 3 : 4;
+    ev.filter(involve).forEach(e => { if (k === 'kn' && e.s.startsWith('비슷한')) ae.push({t:e.t+150, step:1, s:'벡터 + 정형 검색'}); ae.push({t:e.t, step:stepOf(e), s:e.s, key:1, who:e.f === k ? e.to : [e.f]}); });
+  }
+  if (k === 'rca'){
+    const r = d.rca, T1 = (ev.find(e => e.s.startsWith('원인 판단')) || {}).t, ev13 = ev.find(e => e.s.startsWith('EV-13'));
+    const gateE = ev.find(e => e.s.startsWith('안전 게이트')), esc1 = ev.find(e => e.k === 'act' && e.to[0] === 'op');
+    const open = ev.find(e => e.stage === '감지');
+    const causes = `<div class="row" data-t="${T1}" data-c="pick" data-tag="선택 ${I.conf}"><span class="tag">대기</span><div><b>${esc(I.cause)}</b><small>${ev13 ? esc(ev13.s.split(' · ')[1]) : '필수 증거가 모두 있고 반증이 없음'}</small><div class="bar2"><i style="--w:${I.conf*100}%"></i></div></div></div>`
+      + r.refuted.map(x => `<div class="row" data-t="${T1}" data-c="no" data-tag="탈락"><span class="tag">대기</span><div><b>${esc(x.c)}</b><small>${esc(x.r)}</small></div></div>`).join('');
+    const gates = r.gates.length
+      ? r.gates.map(g => `<div class="row" data-t="${gateE.t}" data-c="pass" data-tag="${g.r === 'auto' ? '자동' : '통과'}"><span class="tag">대기</span><div><b>${g.g}. ${GATE[g.n] || g.n}</b><small>${esc(g.why)}</small></div></div>`).join('')
+      : `<div class="row" data-t="${esc1 ? esc1.t : 0}" data-c="no2" data-tag="건너뜀"><span class="tag">대기</span><div><b>실행할 조치 없음</b><small>${esc(I.cause)} 는 정의된 자동 조치가 없어 게이트를 거치지 않고 사람에게 추천만 합니다.</small></div></div>`;
+    const acts = ev.filter(e => e.k === 'act' || e.f === 'tt' || e.s.startsWith('조치 효과') || e.s.startsWith('검증 카드') || e.s.startsWith('조치 점수표') || e.s.includes('KN-') || e.k === 'done' || e.s.startsWith('닫기 전'))
+      .filter((e,i,a) => !(e.k === 'act' && e.to[0] === 'op' && a.findIndex(x => x.k === 'act' && x.to[0] === 'op') !== i))
+      .map(e => `<div class="row" data-t="${e.t}" data-c="pass" data-tag="${hms(e.t)}"><span class="tag">대기</span><div><b>${esc(e.s)}</b><small>${esc(e.d)}</small></div></div>`).join('');
+    board = `<div class="card2" style="margin-bottom:12px" data-t="${open ? open.t : 0}"><h4>들어온 증상</h4><p class="note" style="margin:0;color:var(--ink)">${esc(r.symptom.split(' · ').slice(0,3).join(' · '))}</p></div>
+      <div class="cols"><div class="card2"><h4>① 원인 후보 9개</h4><div class="rows">${causes}</div></div><div class="card2"><h4>② 안전 게이트 5단계</h4><div class="rows">${gates}</div></div><div class="card2"><h4>③ 조치 · 검증 · 기록</h4><div class="rows">${acts}</div></div></div>`;
+    const act = ev.find(e => e.k === 'act');
+    stats = [[I.cause, '판단한 원인'], [String(I.conf), '신뢰도'], [act && act.to[0] === 'tt' ? 'A3 자동' : '사람에게', '조치'], [I.status === 'resolved' ? '해결' : '넘김 · 닫힘', '결과']];
+  }
+  if (k === 'kn'){
+    const store = ev.find(e => e.s.includes('KN-')), sum = ev.find(e => e.s.startsWith('보고서용'));
+    board = `<div class="cols" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))">` + d.kn.map((s,i) => {
+      const same = s.hy.some(h => h.cause === I.cause);
+      return `<div class="card2" data-t="${s.t2}"><h4>검색 ${i+1} · ${hms(s.t)} · ${s.ms.toLocaleString()}ms</h4><p class="note" style="margin:0 0 6px">하이브리드(벡터 + 정형) 상위 3건${s.st.join() === s.hy.map(h => h.id).join() ? ' · 정형 검색과 같은 순서' : ''}</p>`
+        + s.hy.map(h => `<div class="case"><em>${esc(h.id.slice(4))}</em><span>${esc(h.svc || '')} · ${esc(h.cause || '')}</span><span>${esc(h.act || '')}</span></div>`).join('')
+        + (same ? '' : `<p class="note">같은 원인(${esc(I.cause)})의 과거 사례가 아직 없어 가까운 다른 원인 사례가 나왔습니다.</p>`) + `</div>`;
+    }).join('')
+      + (store ? `<div class="card2" data-t="${store.t}"><h4>결과 저장 · ${hms(store.t)}</h4><p class="note" style="margin:0;color:var(--ink)">${esc(store.s)}</p><p class="note">원인 · 조치 · 검증 결과 · 보상을 새 사례로 남겨 다음 검색에 쓰입니다.</p></div>` : '')
+      + (sum ? `<div class="card2" data-t="${sum.t}"><h4>보고서용 정리 자료 · ${hms(sum.t)}</h4><p class="note" style="margin:0;color:var(--ink)">${esc(sum.d)}</p></div>` : '')
+      + `</div>`;
+    const avg = d.kn.length ? Math.round(d.kn.reduce((a,x) => a + x.ms, 0)/d.kn.length) : 0;
+    stats = [[d.kn.length+'번', '사례 검색'], [avg+'ms', '평균 응답'], [store ? store.s.split(' ')[1] : '없음', '저장한 사례'], [d.kn.length ? d.kn.length*3+'건' : '0건', '돌려준 사례']];
+  }
+  ae = ae.concat(ctx).sort((a,b) => a.t - b.t);
+  const steps = PIPE[k];
+  const chart = ['metric','log','trace'].includes(k);
+  const keys = k === 'metric' ? `<i style="background:#1f6feb"></i>메모리 초과 확률 <i style="background:#0d9488"></i>p99 지연 초과 확률 <i style="background:#e5261b;opacity:.3;height:10px"></i>장애 주입 구간`
+    : k === 'log' ? `<i style="background:#16a34a;opacity:.5;height:10px"></i>분당 새 로그 줄 <i style="background:#e5261b"></i>ERROR·FATAL 템플릿 수 <i style="background:#e5261b;opacity:.3;height:10px"></i>장애 주입 구간`
+    : k === 'trace' ? Object.keys(d.trace.edges).map((cl,i) => `<i style="background:${TC[i%3]}"></i>${esc(cl)} → ${esc(I.svc)} p95`).join(' ') + ` <i style="background:#9aa5b1"></i>기준선 (점선) <i style="background:#e5261b;opacity:.3;height:10px"></i>장애 주입 구간` : '';
+  $('av').innerHTML = `<div class="avhead"><div><h2 style="color:${c}">${esc(NODE[k].n)} 에이전트</h2><p>${esc(ROLE[k])}</p></div><div class="stats">${stats.map(s => `<div class="stat"><b>${esc(s[0])}</b><span>${esc(s[1])}</span></div>`).join('')}</div></div>
+    <div class="pipe" style="--ac:${c}">${steps.map((s,i) => `${i ? '<div class="ar"><svg width="18" height="12"><path d="M0 6h14M10 1l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></div>' : ''}<div class="st" data-i="${i}"><b>${s}</b><small>&nbsp;</small></div>`).join('')}</div>
+    <div class="avgrid"><div>${chart ? `<div class="card2"><h4>${k === 'metric' ? '15분 안 기준 초과 확률 (1분마다)' : k === 'log' ? `${esc(I.svc)} 로그 (1분마다)` : `${esc(I.svc)} 로 들어오는 호출 구간 p95 (로그 눈금)`}</h4><div class="keys">${keys}</div><div class="chart" id="chart"></div></div>` : board}</div>
+    <div class="card2"><h4>${esc(NODE[k].n)} 기록</h4><ol class="alog" id="alog"></ol></div></div>`;
+  AG = {k, c, ae, li:-2, nlog:-1, inj, rem, rows:[...$('av').querySelectorAll('[data-t]')]};
+  if (chart) drawChart();
+}
+const TC = ['#7c4ddb','#c026d3','#4f46e5'];
+function drawChart(){
+  if (!AG || !['metric','log','trace'].includes(AG.k)) return;
+  const box = $('chart'); if (!box || !box.clientWidth) return;
+  const I = INC[inc], d = I.ag, ev = I.ev, W = box.clientWidth, H = box.clientHeight, L = 52, Rr = 16, Tp = 26, B = 26;
+  const x0 = ev[0].t - 60e3, x1 = ev[ev.length-1].t + 60e3, X = t => L + (t - x0)/(x1 - x0)*(W - L - Rr);
+  let Y, yt = [], yl = v => v, g = '', lines = '';
+  const s = el('svg', {}); box.innerHTML = ''; box.append(s);
+  if (AG.k === 'metric'){
+    Y = v => Tp + (1 - v)*(H - Tp - B); yt = [0, .3, .7, 1];
+    const pth = (arr) => arr.map(([t,v],i) => (i ? 'L' : 'M') + X(t).toFixed(1) + ',' + Y(v).toFixed(1)).join('');
+    lines = `<path d="${pth(d.metric.p99)}" fill="none" stroke="#0d9488" stroke-width="2.5"/><path d="${pth(d.metric.mem)}" fill="none" stroke="#1f6feb" stroke-width="2.8"/>`
+      + d.metric.mem.map(([t,v]) => `<circle cx="${X(t)}" cy="${Y(v)}" r="2.6" fill="#1f6feb"/>`).join('') + d.metric.p99.map(([t,v]) => `<circle cx="${X(t)}" cy="${Y(v)}" r="2.4" fill="#0d9488"/>`).join('');
+    g += `<line x1="${L}" x2="${W-Rr}" y1="${Y(.3)}" y2="${Y(.3)}" stroke="#94a3b8" stroke-dasharray="5 4"/><text x="${W-Rr}" y="${Y(.3)-6}" text-anchor="end">카드 하한 0.3</text>`
+       + `<line x1="${L}" x2="${W-Rr}" y1="${Y(.7)}" y2="${Y(.7)}" stroke="#94a3b8" stroke-dasharray="2 4"/><text x="${W-Rr}" y="${Y(.7)-6}" text-anchor="end">RCA 가중 0.7</text>`;
+  }
+  if (AG.k === 'log'){
+    const mx = nice(Math.max(10, ...d.log.map(x => x[1]))); Y = v => Tp + (1 - v/mx)*(H - Tp - B); yt = [0, mx/2, mx];
+    const bw = Math.max(2, X(x0 + 60e3) - X(x0) - 2);
+    lines = d.log.map(([t,n]) => `<rect x="${X(t)-bw}" y="${Y(n)}" width="${bw}" height="${Y(0)-Y(n)}" rx="1.5" fill="#16a34a" opacity=".45"/>`).join('')
+      + `<path d="${d.log.map(([t,n,er],i) => (i ? 'L' : 'M') + X(t) + ',' + (Y(0) - er*6)).join('')}" fill="none" stroke="#e5261b" stroke-width="2.5"/>`;
+    g += `<text x="${L+8}" y="${Y(0)-10}" fill="#b42318" style="fill:#b42318">ERROR·FATAL 템플릿 내내 0개 (카드 기준: 10분 5회 이상 · 평소 3배)</text>`;
+  }
+  if (AG.k === 'trace'){
+    const all = Object.values(d.trace.edges).flat().map(x => x[1]).filter(Boolean), lo = 5, hi = Math.max(50, ...all)*1.4;
+    Y = v => Tp + (1 - (Math.log10(Math.max(lo, v)) - Math.log10(lo))/(Math.log10(hi) - Math.log10(lo)))*(H - Tp - B);
+    yt = [10, 30, 100, 300, 1000, 3000].filter(v => v > lo && v < hi);
+    Object.entries(d.trace.edges).forEach(([cl, arr], i) => {
+      let p = '', up = false;
+      arr.forEach(([t,v]) => { if (v == null){ up = false; return; } p += (up ? 'L' : 'M') + X(t).toFixed(1) + ',' + Y(v).toFixed(1); up = true; });
+      lines += `<path d="${p}" fill="none" stroke="${TC[i%3]}" stroke-width="2" stroke-linejoin="round" opacity=".9"/>`;
+      const b = d.trace.base[cl]; if (b) g += `<line x1="${L}" x2="${W-Rr}" y1="${Y(b)}" y2="${Y(b)}" stroke="${TC[i%3]}" stroke-dasharray="5 5" opacity=".55"/><text x="${L+6}" y="${Y(b)-5-i*14}">${esc(cl)} 기준선 ${Math.round(b)}ms</text>`;
+    });
+  }
+  // 축 · 주입 구간
+  const fmt = v => AG.k === 'metric' ? v.toFixed(1) : AG.k === 'trace' ? v + 'ms' : v >= 1000 ? (v/1000) + 'k' : v;
+  let ax = yt.map(v => `<line x1="${L}" x2="${W-Rr}" y1="${Y(v)}" y2="${Y(v)}" stroke="#eef2f6"/><text x="${L-8}" y="${Y(v)+4}" text-anchor="end">${fmt(v)}</text>`).join('');
+  const step = (x1 - x0) > 50*60e3 ? 10*60e3 : 5*60e3;
+  for (let t = Math.ceil(x0/step)*step; t < x1; t += step) ax += `<line x1="${X(t)}" x2="${X(t)}" y1="${Tp}" y2="${H-B}" stroke="#f3f6f9"/><text x="${X(t)}" y="${H-6}" text-anchor="middle">${hms(t).slice(0,5)}</text>`;
+  const ia = AG.inj ? X(AG.inj.t) : null, ib = AG.rem ? X(AG.rem.t) : W - Rr;
+  if (ia != null) ax += `<rect x="${ia}" y="${Tp}" width="${Math.max(0, ib - ia)}" height="${H-Tp-B}" fill="#e5261b" opacity=".05"/><text x="${ia+6}" y="${Tp-8}" style="fill:#b42318">장애 주입 ${hms(AG.inj.t).slice(0,5)}${AG.rem ? ' ~ ' + hms(AG.rem.t).slice(0,5) : ''}</text>`;
+  // 표시점: 카드 · 요청
+  const mks = ev.filter(e => (e.f === AG.k && e.k === 'card') || e.to.includes(AG.k)).map(e => ({t:e.t, c: e.f === AG.k ? NODE[AG.k].c : '#94a3b8', s: e.f === AG.k ? (e.s.startsWith('검증') ? '검증 +1' : e.s.split(' · ')[0].replace('구간 지연 ', '')) : e.f === 'kn' ? '정리 요청' : '증거 요청'}));
+  let lastX = -99, lane = 0;
+  const mk = mks.map(m => { const x = X(m.t); lane = x - lastX < 64 ? (lane + 1) % 3 : 0; lastX = x; const y = Tp + 4 + lane*16;
+    return `<g class="mk" data-t="${m.t}" opacity="0"><line x1="${x}" x2="${x}" y1="${y+6}" y2="${H-B}" stroke="${m.c}" stroke-width="1.5" stroke-dasharray="${m.c === '#94a3b8' ? '3 3' : 'none'}"/><circle cx="${x}" cy="${y+6}" r="4" fill="${m.c}"/><text x="${x+7}" y="${y+10}" style="fill:${m.c};font-weight:700">${esc(m.s)}</text></g>`; }).join('');
+  s.innerHTML = `<defs><clipPath id="rev"><rect id="revr" x="${L}" y="0" width="0" height="${H}"/></clipPath></defs>${ax}${g}<g clip-path="url(#rev)">${lines}</g>${mk}<g id="nowl"><line y1="${Tp}" y2="${H-B}" stroke="#0f1720" stroke-width="1.5"/><text y="${Tp-8}" text-anchor="middle" style="fill:#0f1720;font-weight:700" id="nowt"></text></g>`;
+  AG.X = X; AG.L = L; AG.x0 = x0; AG.x1 = x1; AG.mk = [...s.querySelectorAll('.mk')];
+}
+function agentFrame(rt){
+  if (!AG) return;
+  const ae = AG.ae; let i = -1; while (i+1 < ae.length && ae[i+1].t <= rt) i++;
+  if (i !== AG.li){
+    const seen = new Set(), last = {};
+    ae.slice(0, i+1).forEach(a => { if (a.step >= 0){ seen.add(a.step); last[a.step] = a.s; } });
+    const cur = [...ae.slice(0, i+1)].reverse().find(a => a.step >= 0);
+    $('av').querySelectorAll('.pipe .st').forEach(st => { const n = +st.dataset.i, on = cur && cur.step === n;
+      if (on && !st.classList.contains('on') && !still) st.animate([{transform:'scale(1)'},{transform:'scale(1.035)'},{transform:'scale(1)'}], 450);
+      st.classList.toggle('on', !!on); st.classList.toggle('done', seen.has(n) && !on); st.querySelector('small').textContent = last[n] || ' '; });
+    const keys = ae.slice(0, i+1).filter(a => a.key);
+    if (keys.length !== AG.nlog){
+      const fresh = keys.length === AG.nlog + 1;
+      $('alog').innerHTML = keys.slice().reverse().map((a,j) => `<li class="${a.ctx ? 'ctx' : ''} ${fresh && !j ? 'new' : ''}"><time>${hms(a.t)}</time><span>${esc(a.s)}</span></li>`).join('') || `<li class="ctx"><time></time><span>아직 기록이 없습니다.</span></li>`;
+      AG.nlog = keys.length;
+    }
+    AG.li = i;
+  }
+  AG.rows.forEach(r => { const on = rt >= +r.dataset.t; if (r.classList.contains('row')){ r.classList.toggle('wait', !on); r.classList.toggle(r.dataset.c, on); const tg = r.querySelector('.tag'); const v = on ? r.dataset.tag : '대기'; if (tg.textContent !== v) tg.textContent = v; const b = r.querySelector('.bar2 i'); if (b) b.style.width = on ? b.style.getPropertyValue('--w') : '0'; } else r.classList.toggle('wait', !on); });
+  if (AG.X){
+    const x = AG.X(Math.max(AG.x0, Math.min(rt, AG.x1)));
+    const rr = $('revr'); if (rr) rr.setAttribute('width', Math.max(0, x - AG.L));
+    const nl = $('nowl'); if (nl) nl.setAttribute('transform', `translate(${x},0)`);
+    const nt = $('nowt'); if (nt) nt.textContent = hms(rt).slice(0,5);
+    AG.mk.forEach(m => { const v = rt >= +m.dataset.t ? 1 : 0; if (+m.getAttribute('opacity') !== v) m.setAttribute('opacity', v); });
+  }
+}
+
+let prev = performance.now();
+function loop(now){
+  const dt = Math.min(.1, (now - prev)/1000); prev = now;
+  if (playing){ T += dt*speed; if (T >= INC[inc].total){ T = INC[inc].total; setPlay(false); } }
+  frame();
+  if (!still){ dash += dt*10; svg.querySelectorAll('.obs').forEach(p => p.setAttribute('stroke-dashoffset', -dash)); }
+  requestAnimationFrame(loop);
+}
+const ro = new ResizeObserver(() => { if (fig.clientWidth){ build(); frame(); } }); ro.observe(fig);
+const ro2 = new ResizeObserver(() => { if (view !== 'all' && $('av').clientWidth) drawChart(); }); ro2.observe($('av'));
+setView(location.hash.slice(1), true);
+pick(0, !still);
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
